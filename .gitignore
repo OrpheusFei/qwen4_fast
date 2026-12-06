@@ -1,0 +1,11 @@
+*.q4b
+*.safetensors
+*.bin
+qwen4_fast
+*.o
+*.so
+__pycache__/
+*.pyc
+.env
+*api_key*
+*secret*
