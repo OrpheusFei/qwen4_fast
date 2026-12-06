@@ -609,7 +609,9 @@ __global__ void k_ple_uva_hash_and_gather(
     const uint8_t* __restrict__ host_ple_table,    // [160003584, 128] F8_E4M3 in mapped pinned RAM!
     float weight_scale,
     __nv_bfloat16* __restrict__ ple_embed_out,     // [B, 2048]
-    int B
+    int B,
+    uint8_t* __restrict__ ple_mxfp8_w = nullptr,   // optional inline MXFP8 [B, 2048]!
+    uint8_t* __restrict__ ple_mxfp8_s = nullptr    // optional inline MXFP8 [B, 64]
 ) {
     int b = blockIdx.x;
     int h = blockIdx.y; // 0..15 (0..7 = bigram, 8..15 = trigram)
@@ -619,15 +621,9 @@ __global__ void k_ple_uva_hash_and_gather(
     int64_t t0 = token_ids[b];
     int64_t t1 = (b >= 1) ? token_ids[b - 1] : prev_ctx[1];
     int64_t t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_ctx[1] : prev_ctx[0]);
-    // Fix b==1 t2: prev_ctx[0] is t_{-2}, prev_ctx[1] is t_{-1}.
-    // For b==0: t0=tok[0], t1=prev_ctx[1], t2=prev_ctx[0]
-    // For b==1: t0=tok[1], t1=tok[0],      t2=prev_ctx[1]
-    // For b>=2: t0=tok[b], t1=tok[b-1],    t2=tok[b-2]
     if (b == 1) t2 = prev_ctx[1];
     else if (b == 0) t2 = prev_ctx[0];
 
-    // EOS segment boundary reset (_shift_right_ignore_eos)
-    // Shift 1 is masked to EOS if t1 == EOS; Shift 2 is masked to EOS if t1 == EOS or t2 == EOS.
     if (t1 == PLE_EOS_TOKEN_ID) {
         t2 = PLE_EOS_TOKEN_ID;
     }
@@ -641,7 +637,6 @@ __global__ void k_ple_uva_hash_and_gather(
         mixed = mixed ^ (t2 * m2);
     }
     int64_t vs = vocab_sizes[h];
-    // Python torch.remainder matches Euclidean mod (always in [0, vs-1])
     int64_t rem = mixed % vs;
     if (rem < 0) rem += vs;
     int64_t row = rem + offsets[h];
@@ -649,7 +644,13 @@ __global__ void k_ple_uva_hash_and_gather(
     // Direct zero-copy PCIe UVA read (128 bytes coalesced across 128 threads = 1 cacheline x 2!)
     uint8_t fp8_bits = host_ple_table[(size_t)row * PLE_HEAD_DIM + d];
     float val = fp8_e4m3_to_f32(fp8_bits) * weight_scale;
-    ple_embed_out[(size_t)b * PLE_EMBED_DIM + h * PLE_HEAD_DIM + d] = __float2bfloat16(val);
+    __nv_bfloat16 bf = __float2bfloat16(val);
+    size_t idx = (size_t)b * PLE_EMBED_DIM + h * PLE_HEAD_DIM + d;
+    ple_embed_out[idx] = bf;
+    if (ple_mxfp8_w != nullptr) {
+        warp_store_mxfp8(__bfloat162float(bf), ple_mxfp8_w, ple_mxfp8_s, idx, idx >> 5, d & 31);
+        PDL_LAUNCH_DEPENDENTS();
+    }
 }
 
 // PLE gate + norm_conv + dilated causal conv1d (k=4, d=3, state_len=9) + residual add
@@ -868,6 +869,28 @@ __global__ void k_gdn_conv_state_commit(
     conv_state_out[2 * GDN_CONV_DIM + c] = h[acc_len + 2];
 }
 
+// Wave 17: Batched 1-Kernel GDN conv_state commit for ALL 30 GDN layers at once (-55 us on commit+rb!)
+// Grid: dim3(GDN_CONV_DIM / 256 = 32, 30), Block: (256)
+__global__ void k_gdn_conv_state_commit_all30(
+    __nv_bfloat16* const* __restrict__ conv_states,   // [30] -> [3, 8192]
+    __nv_bfloat16* const* __restrict__ preconv_saves, // [30] -> [MAX_B, 8192]
+    int acc_len
+) {
+    int c  = blockIdx.x * blockDim.x + threadIdx.x;
+    int gi = blockIdx.y;
+    if (c >= GDN_CONV_DIM) return;
+    __nv_bfloat16* cs = conv_states[gi];
+    const __nv_bfloat16* ps = preconv_saves[gi];
+    __nv_bfloat16 h[3 + 8];
+    h[0] = cs[0 * GDN_CONV_DIM + c];
+    h[1] = cs[1 * GDN_CONV_DIM + c];
+    h[2] = cs[2 * GDN_CONV_DIM + c];
+    for (int b = 0; b < acc_len; ++b) h[3 + b] = ps[(size_t)b * GDN_CONV_DIM + c];
+    cs[0 * GDN_CONV_DIM + c] = h[acc_len + 0];
+    cs[1 * GDN_CONV_DIM + c] = h[acc_len + 1];
+    cs[2 * GDN_CONV_DIM + c] = h[acc_len + 2];
+}
+
 // ============================================================================
 // 6. HIGH-SPEED FUSED GATED DELTANET RECURRENT KERNEL (B = 1..16)
 //    Grid: (32 V-heads, 4 V-tiles of 32 cols = 128 blocks -> saturates ALL SMs!)
@@ -1002,9 +1025,8 @@ __global__ void k_fused_gdn_recurrent(
 
 // ============================================================================
 // 6b. ULTRA-FAST TRANSPOSED GATED DELTANET RECURRENT KERNEL v2 (B = 1..16)
-//     State layout: [32, V=128, K=128] FP32 (private to this kernel -> 100% LDG.128!)
-//     Wave 10: Grid (32 V-heads, 16 V-tiles of 8 cols = 512 blocks -> 3.01 PERFECT waves on 170-SM RTX 5090!)
-//     Block: (64 threads = 8 v-cols x 8 k-lanes/col; each thread holds ONLY 16 S regs!)
+//     Wave 17: 2x OCCUPANCY! Grid (32 V-heads, 16 V-tiles = 512 CTAs), Block (128 = 4 warps)!
+//     8 v-cols x 16 k-lanes -> ONLY 8 S regs/thread (2x warps/SM!), 1 load/thread q/k, hoisted SMEM ba!
 // ============================================================================
 __global__ void k_fused_gdn_recurrent_v2(
     const __nv_bfloat16* __restrict__ qkvz,      // [B, 12288]
@@ -1022,27 +1044,25 @@ __global__ void k_fused_gdn_recurrent_v2(
     const int vh      = blockIdx.x;        // 0..31
     const int vtile   = blockIdx.y;        // 0..15 -> 8 v-cols
     const int kh      = vh >> 1;           // 0..15 (2:1 GVA)
-    const int tid     = threadIdx.x;       // 0..63
-    const int v_local = tid >> 3;          // 0..7
-    const int k_lane  = tid & 7;           // 0..7 -> k = k_lane*16 .. k_lane*16+15
+    const int tid     = threadIdx.x;       // 0..127
+    const int v_local = tid >> 4;          // 0..7
+    const int k_lane  = tid & 15;          // 0..15 -> k = k_lane*8 .. k_lane*8+7
     const int v_idx   = vtile * 8 + v_local;
-    const int k0      = k_lane * 16;
+    const int k0      = k_lane * 8;
 
     const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
     const float4* s_in_p = reinterpret_cast<const float4*>(state_in + s_off);
-    float S[16];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float4 f4 = s_in_p[j];
-        S[j*4 + 0] = f4.x; S[j*4 + 1] = f4.y; S[j*4 + 2] = f4.z; S[j*4 + 3] = f4.w;
+    float S[8];
+    {
+        float4 f0 = s_in_p[0], f1 = s_in_p[1];
+        S[0] = f0.x; S[1] = f0.y; S[2] = f0.z; S[3] = f0.w;
+        S[4] = f1.x; S[5] = f1.y; S[6] = f1.z; S[7] = f1.w;
     }
 
     if (state_backup != nullptr) {
         float4* bk_p = reinterpret_cast<float4*>(state_backup + s_off);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            bk_p[j] = make_float4(S[j*4 + 0], S[j*4 + 1], S[j*4 + 2], S[j*4 + 3]);
-        }
+        bk_p[0] = make_float4(S[0], S[1], S[2], S[3]);
+        bk_p[1] = make_float4(S[4], S[5], S[6], S[7]);
     }
 
     const float nA  = neg_A[vh];
@@ -1052,51 +1072,17 @@ __global__ void k_fused_gdn_recurrent_v2(
     __shared__ float s_q[128];
     __shared__ float s_k[128];
     __shared__ float s_v[8];
-    __shared__ float smem_q[2];
-    __shared__ float smem_k[2];
+    __shared__ float s_beta[16];
+    __shared__ float s_decay[16];
+    __shared__ float smem_q[4];
+    __shared__ float smem_k[4];
 
-    for (int b = 0; b < B; ++b) {
-        if (b > 0) __syncthreads();
-        const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
-        float q0 = __bfloat162float(row[kh * 128 + tid]);
-        float q1 = __bfloat162float(row[kh * 128 + tid + 64]);
-        float k0_v = __bfloat162float(row[2048 + kh * 128 + tid]);
-        float k1_v = __bfloat162float(row[2048 + kh * 128 + tid + 64]);
-        s_q[tid]      = q0;
-        s_q[tid + 64] = q1;
-        s_k[tid]      = k0_v;
-        s_k[tid + 64] = k1_v;
-        if (tid < 8) {
-            s_v[tid] = __bfloat162float(row[4096 + vh * 128 + vtile * 8 + tid]);
-        }
-
-        float qsq = warp_reduce_sum(q0 * q0 + q1 * q1);
-        float ksq = warp_reduce_sum(k0_v * k0_v + k1_v * k1_v);
-        if ((tid & 31) == 0) {
-            smem_q[tid >> 5] = qsq;
-            smem_k[tid >> 5] = ksq;
-        }
-        __syncthreads();
-
-        float q_inv = rsqrtf(smem_q[0] + smem_q[1] + 1e-6f) * Q_SCALE;
-        float k_inv = rsqrtf(smem_k[0] + smem_k[1] + 1e-6f);
-
-        // Load our 16 k and q elements from SMEM (4 x float4!)
-        float kt[16], qt[16];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float4 kf = reinterpret_cast<const float4*>(s_k + k0)[j];
-            float4 qf = reinterpret_cast<const float4*>(s_q + k0)[j];
-            kt[j*4 + 0] = kf.x * k_inv; kt[j*4 + 1] = kf.y * k_inv;
-            kt[j*4 + 2] = kf.z * k_inv; kt[j*4 + 3] = kf.w * k_inv;
-            qt[j*4 + 0] = qf.x * q_inv; qt[j*4 + 1] = qf.y * q_inv;
-            qt[j*4 + 2] = qf.z * q_inv; qt[j*4 + 3] = qf.w * q_inv;
-        }
-
+    // Hoist ALL B tokens' beta & decay computation ONCE before the loop (eliminates redundant ba reads & expf!)
+    if (tid < B) {
         float b_raw, a_raw;
         if (ba_part16 != nullptr) {
-            const float4* bp = reinterpret_cast<const float4*>(ba_part16 + ((size_t)b * 64 + vh) * 16);
-            const float4* ap = reinterpret_cast<const float4*>(ba_part16 + ((size_t)b * 64 + 32 + vh) * 16);
+            const float4* bp = reinterpret_cast<const float4*>(ba_part16 + ((size_t)tid * 64 + vh) * 16);
+            const float4* ap = reinterpret_cast<const float4*>(ba_part16 + ((size_t)tid * 64 + 32 + vh) * 16);
             float bs = 0.0f, as = 0.0f;
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -1108,39 +1094,79 @@ __global__ void k_fused_gdn_recurrent_v2(
             __nv_bfloat16 a_bf = __float2bfloat16(as);
             b_raw = __bfloat162float(b_bf);
             a_raw = __bfloat162float(a_bf);
-            if (ba_save != nullptr && vtile == 0 && tid == 0) {
-                ba_save[b * 64 + vh]      = b_bf;
-                ba_save[b * 64 + 32 + vh] = a_bf;
+            if (ba_save != nullptr && vtile == 0) {
+                ba_save[tid * 64 + vh]      = b_bf;
+                ba_save[tid * 64 + 32 + vh] = a_bf;
             }
         } else {
-            b_raw = __bfloat162float(ba[b * 64 + vh]);
-            a_raw = __bfloat162float(ba[b * 64 + 32 + vh]);
+            b_raw = __bfloat162float(ba[tid * 64 + vh]);
+            a_raw = __bfloat162float(ba[tid * 64 + 32 + vh]);
         }
-        float beta_t = sigmoid_f32(b_raw);
-        float sp_in  = a_raw + dtb;
-        float sp     = (sp_in > 20.0f) ? sp_in : log1pf(__expf(sp_in));
-        float decay_t = __expf(nA * sp);
+        s_beta[tid] = sigmoid_f32(b_raw);
+        float sp_in = a_raw + dtb;
+        float sp    = (sp_in > 20.0f) ? sp_in : log1pf(__expf(sp_in));
+        s_decay[tid] = __expf(nA * sp);
+    }
 
-        // 1. Decay S and dot with kt (ONLY 3 warp shuffles, 0 barriers!)
+    for (int b = 0; b < B; ++b) {
+        if (b > 0) __syncthreads();
+        const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
+        float qv = __bfloat162float(row[kh * 128 + tid]);
+        float kv = __bfloat162float(row[2048 + kh * 128 + tid]);
+        s_q[tid] = qv;
+        s_k[tid] = kv;
+        if (tid < 8) {
+            s_v[tid] = __bfloat162float(row[4096 + vh * 128 + vtile * 8 + tid]);
+        }
+
+        float qsq = warp_reduce_sum(qv * qv);
+        float ksq = warp_reduce_sum(kv * kv);
+        if ((tid & 31) == 0) {
+            smem_q[tid >> 5] = qsq;
+            smem_k[tid >> 5] = ksq;
+        }
+        __syncthreads();
+
+        float q_inv = rsqrtf((smem_q[0] + smem_q[1]) + (smem_q[2] + smem_q[3]) + 1e-6f) * Q_SCALE;
+        float k_inv = rsqrtf((smem_k[0] + smem_k[1]) + (smem_k[2] + smem_k[3]) + 1e-6f);
+
+        float kt[8], qt[8];
+        {
+            float4 kf0 = reinterpret_cast<const float4*>(s_k + k0)[0];
+            float4 kf1 = reinterpret_cast<const float4*>(s_k + k0)[1];
+            float4 qf0 = reinterpret_cast<const float4*>(s_q + k0)[0];
+            float4 qf1 = reinterpret_cast<const float4*>(s_q + k0)[1];
+            kt[0] = kf0.x * k_inv; kt[1] = kf0.y * k_inv; kt[2] = kf0.z * k_inv; kt[3] = kf0.w * k_inv;
+            kt[4] = kf1.x * k_inv; kt[5] = kf1.y * k_inv; kt[6] = kf1.z * k_inv; kt[7] = kf1.w * k_inv;
+            qt[0] = qf0.x * q_inv; qt[1] = qf0.y * q_inv; qt[2] = qf0.z * q_inv; qt[3] = qf0.w * q_inv;
+            qt[4] = qf1.x * q_inv; qt[5] = qf1.y * q_inv; qt[6] = qf1.z * q_inv; qt[7] = qf1.w * q_inv;
+        }
+
+        float beta_t  = s_beta[b];
+        float decay_t = s_decay[b];
+
+        // 1. Decay S and dot with kt (16-lane XOR reduction, 0 barriers!)
         float kv_mem = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < 8; ++j) {
             S[j] *= decay_t;
             kv_mem = fmaf(S[j], kt[j], kv_mem);
         }
+        kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
         kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
         kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
         kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
 
         float delta_v = (s_v[v_local] - kv_mem) * beta_t;
 
-        // 2. Rank-1 update S += kt * delta_v and dot with qt (ONLY 3 warp shuffles, 0 barriers!)
+        // 2. Rank-1 update S += kt * delta_v and dot with qt (16-lane XOR reduction!)
         float out_v = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < 8; ++j) {
             S[j] = fmaf(kt[j], delta_v, S[j]);
             out_v = fmaf(S[j], qt[j], out_v);
         }
+        out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 8);
         out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
         out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
         out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
@@ -1152,10 +1178,8 @@ __global__ void k_fused_gdn_recurrent_v2(
 
     if (state_out != nullptr) {
         float4* s_out_p = reinterpret_cast<float4*>(state_out + s_off);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            s_out_p[j] = make_float4(S[j*4 + 0], S[j*4 + 1], S[j*4 + 2], S[j*4 + 3]);
-        }
+        s_out_p[0] = make_float4(S[0], S[1], S[2], S[3]);
+        s_out_p[1] = make_float4(S[4], S[5], S[6], S[7]);
     }
 }
 

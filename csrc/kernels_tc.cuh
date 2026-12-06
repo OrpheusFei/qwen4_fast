@@ -542,8 +542,12 @@ __global__ void k_moe_topk_and_pack_fast(
         for (int i = tid; i < total_f4; i += 256) mp[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    __shared__ int   s_topk_id[8][8];
-    __shared__ float s_topk_w[8][8];
+    __shared__ uint8_t s_hit[8][256];
+    __shared__ float   s_topk_w[8][8];
+
+    // Zero s_hit[0..B-1][tid] = 0xFF in parallel (1 store/token/thread!)
+    for (int b = 0; b < B; ++b) s_hit[b][tid] = 0xFFu;
+    __syncthreads();
 
     if (wid < B) {
         // Each lane loads its 8 experts' logits (deterministic 16-split sum if router_part16 != nullptr!)
@@ -563,7 +567,7 @@ __global__ void k_moe_topk_and_pack_fast(
             }
             mx = fmaxf(mx, v[j]);
         }
-        // Warp-reduce max
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
 
         float sum = 0.0f;
@@ -572,13 +576,15 @@ __global__ void k_moe_topk_and_pack_fast(
             v[j] = __expf(v[j] - mx);
             sum += v[j];
         }
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
         float inv_s = 1.0f / sum;
         #pragma unroll
         for (int j = 0; j < 8; ++j) v[j] *= inv_s;
 
-        // 8 warp-parallel argmax passes (32 lanes in parallel, 0 syncthreads, ~150 cycles total!)
+        // 8 warp-parallel argmax passes using __shfl_down_sync + 1 broadcast (48 shfls vs 80!)
         float wsum = 0.0f;
+        #pragma unroll
         for (int k = 0; k < TOP_K; ++k) {
             float bv = v[0]; int bj = 0;
             #pragma unroll
@@ -586,42 +592,40 @@ __global__ void k_moe_topk_and_pack_fast(
                 if (v[j] > bv) { bv = v[j]; bj = j; }
             }
             int beid = lane + bj * 32;
-            // Warp reduce max (bv, beid)
             float gv = bv; int ge = beid;
+            #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
-                float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
-                int   oe = __shfl_xor_sync(0xFFFFFFFFu, ge, off);
+                float ov = __shfl_down_sync(0xFFFFFFFFu, gv, off);
+                int   oe = __shfl_down_sync(0xFFFFFFFFu, ge, off);
                 if (ov > gv || (ov == gv && oe < ge)) { gv = ov; ge = oe; }
             }
+            ge = __shfl_sync(0xFFFFFFFFu, ge, 0);
             if (lane == 0) {
-                s_topk_id[wid][k] = ge;
-                s_topk_w[wid][k]  = gv;
+                s_hit[wid][ge]   = static_cast<uint8_t>(k);
+                s_topk_w[wid][k] = gv;
+                wsum += gv;
             }
-            wsum += gv;
             if (beid == ge) v[bj] = -1.0f;
         }
+        wsum = __shfl_sync(0xFFFFFFFFu, wsum, 0);
         if (lane < TOP_K) {
             s_topk_w[wid][lane] = __bfloat162float(__float2bfloat16(s_topk_w[wid][lane] / wsum));
         }
     }
-
-    if (tid == 0) wl->num_active = 0;
     __syncthreads();
 
-    // All 256 threads in parallel check expert `tid` across all B tokens
+    // O(B) direct SMEM lookup per expert (8x fewer SMEM reads & branches than B*8 scan!)
     int hit_cnt = 0;
     int my_toks[8];
     float my_ws[8];
     uint8_t my_kidx[8];
     for (int b = 0; b < B; ++b) {
-        #pragma unroll
-        for (int k = 0; k < TOP_K; ++k) {
-            if (s_topk_id[b][k] == tid) {
-                my_toks[hit_cnt] = b;
-                my_ws[hit_cnt]   = s_topk_w[b][k];
-                my_kidx[hit_cnt] = static_cast<uint8_t>(k);
-                hit_cnt++;
-            }
+        uint8_t k = s_hit[b][tid];
+        if (k < TOP_K) {
+            my_toks[hit_cnt] = b;
+            my_ws[hit_cnt]   = s_topk_w[b][k];
+            my_kidx[hit_cnt] = k;
+            hit_cnt++;
         }
     }
     // Wave 13: Deterministic Zero-Atomic 8-Warp Ballot Prefix Sum!
@@ -4039,7 +4043,7 @@ __global__ void k_nvfp4_moe_down_scatter_v2(
 //       |<x, w_j> - <x_hat, w_hat_j>| <= ||x_hat|| * ||w_j - w_hat_j|| + ||x - x_hat|| * ||w_j||
 //     Prunes >99.9% of all 248,320 vocab rows mathematically, running exact BF16 ONLY on survivors!
 // ============================================================================
-constexpr int JM_MAX_SURV = 16384;
+constexpr int JM_MAX_SURV = 32768;
 
 // Startup one-time bound precomputation (MUST run BEFORE interleave_fp8_weights_inplace!)
 // Grid: (VOCAB_SIZE), Block: (128 = 4 warps -> 16 elems/thread)
@@ -4368,6 +4372,7 @@ __global__ void k_jm_lmhead_prune_filter(
 
 // Stage 3: Exact BF16 Dot Product ONLY on the ~1-30 surviving rows per token (~5-15 us)!
 // Grid: (B, 64), Block: (128 = 4 warps -> 256 warps/token)
+// Wave 17: Final-tau re-pruning via surv_ub skips 99.8% of cold-seed stale survivors in 1 cycle!
 __global__ void k_jm_lmhead_exact_bf16_verify(
     const __nv_bfloat16* __restrict__ X,      // [B, 2048]
     const __nv_bfloat16* __restrict__ W_bf16, // [248320, 2048]
@@ -4376,7 +4381,9 @@ __global__ void k_jm_lmhead_exact_bf16_verify(
     const float* __restrict__ tau_arr,        // [B]
     const int64_t* __restrict__ seed_ids,     // [B]
     float* __restrict__ part_val,             // [B, 64]
-    int* __restrict__ part_id                 // [B, 64]
+    int* __restrict__ part_id,                // [B, 64]
+    const float* __restrict__ surv_ub = nullptr, // optional [B, JM_MAX_SURV] upper bounds!
+    const int* __restrict__ tau_ord = nullptr    // optional [B] final tightened lower bound!
 ) {
     const int b       = blockIdx.x;
     const int blk     = blockIdx.y;
@@ -4386,6 +4393,7 @@ __global__ void k_jm_lmhead_exact_bf16_verify(
     const int raw_cnt = surv_cnt[b];
     const bool ovf    = (raw_cnt > JM_MAX_SURV);
     const int limit   = ovf ? VOCAB_SIZE : raw_cnt;
+    const float f_tau = (tau_ord != nullptr) ? fmaxf(tau_arr[b], ordered_int_to_float(tau_ord[b])) : tau_arr[b];
 
     float best_v = (blk == 0 && warp_id == 0) ? tau_arr[b] : -1e30f;
     int   best_i = (blk == 0 && warp_id == 0) ? (int)seed_ids[b] : 0;
@@ -4393,10 +4401,12 @@ __global__ void k_jm_lmhead_exact_bf16_verify(
     if (limit > 0) {
         const uint4* x_row = reinterpret_cast<const uint4*>(X + (size_t)b * HIDDEN_SIZE);
         const int* s_ids   = surv_ids + (size_t)b * JM_MAX_SURV;
+        const float* s_ub  = (surv_ub != nullptr) ? (surv_ub + (size_t)b * JM_MAX_SURV) : nullptr;
         const int total_w  = gridDim.y * 4;
         const int gw       = blk * 4 + warp_id;
 
         for (int idx = gw; idx < limit; idx += total_w) {
+            if (!ovf && s_ub != nullptr && s_ub[idx] < f_tau) continue;
             int row = ovf ? idx : s_ids[idx];
             const uint4* w_row = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * HIDDEN_SIZE);
             float acc = 0.0f;
