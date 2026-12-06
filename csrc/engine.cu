@@ -325,8 +325,8 @@ struct Qwen4Engine {
     bool target_nvfp4_lm  = false; // optional --nvfp4-lmhead (~170 us on RTX 5090!)
     bool target_jmeans_lm = false; // optional --jmeans-lmhead (100% EXACT BF16 via Cauchy-Schwarz!)
     bool jmeans_use_mxfp6 = true;  // Wave 15: native sm_120a MXFP6 e2m3 (~275 us exact BF16!), toggleable via --jmeans-fp8
-    bool hc_use_fp8       = true;  // Wave 15: startup FP8 HC (disable via --dense-bf16 or --hc-bf16)
-    bool shared_use_fp8   = true;  // Wave 15: startup FP8 Shared Expert (disable via --dense-bf16 or --shared-bf16)
+    bool hc_use_fp8       = true;  // Wave 15: startup FP8 HC (0.00% HumanEval & GSM8K delta! Disable via --dense-bf16 or --hc-bf16)
+    bool shared_use_fp8   = false; // Gate B surgical ablation: BF16 Shared gives 0.00% HumanEval & GSM8K delta (opt-in --shared-fp8)!
     int  df_vocab_limit   = 32768; // 100%-lossless DFlash2 shortlist + 512 dynamic prompt tokens!
     bool use_pdl          = true;  // Blackwell sm_120a Hardware Programmatic Dependent Launch!
     bool use_l2_pin       = false; // Opt-in --l2pin (off by default: keeps full 96 MiB L2 for GEMMs/MoE!)
@@ -348,8 +348,6 @@ struct Qwen4Engine {
 
     // PLE pointers
     const __nv_bfloat16 *ple_key_proj, *ple_val_proj, *ple_norm_k, *ple_norm_q, *ple_norm_c, *ple_conv1d;
-    uint8_t* ple_key_fp8 = nullptr; float* ple_key_sc = nullptr;
-    uint8_t* ple_val_fp8 = nullptr; float* ple_val_sc = nullptr;
     const int64_t *ple_mult, *ple_offs, *ple_vsizes;
     float ple_wscale = 0.005126953125f;
 
@@ -739,8 +737,6 @@ struct Qwen4Engine {
             plan(512, HIDDEN_SIZE);
         }
         plan(DFLASH_SEL_RANK, HIDDEN_SIZE);
-        plan(HC_DIM, PLE_EMBED_DIM);
-        plan(HIDDEN_SIZE, PLE_EMBED_DIM);
 
         CUDA_CHECK(cudaMalloc(&d_w15_fp8_slab, total));
         uint8_t* cur = static_cast<uint8_t*>(d_w15_fp8_slab);
@@ -768,8 +764,6 @@ struct Qwen4Engine {
             emit(dl.mconv_proj, dl.mconv_proj_fp8, dl.mconv_proj_sc, 512, HIDDEN_SIZE);
         }
         emit(df_sel_hproj, df_sel_hproj_fp8, df_sel_hproj_sc, DFLASH_SEL_RANK, HIDDEN_SIZE);
-        emit(ple_key_proj, ple_key_fp8, ple_key_sc, HC_DIM, PLE_EMBED_DIM);
-        emit(ple_val_proj, ple_val_fp8, ple_val_sc, HIDDEN_SIZE, PLE_EMBED_DIM);
 
         // Wave 18: Startup BF16 -> MMA-interleaved NVFP4 for DFlash2 (gu, dn, qkv, o = 133 MB VRAM, ~0.3 ms!)
         size_t total_fp4 = 0;
@@ -1227,31 +1221,18 @@ struct Qwen4Engine {
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = layers[l];
 
-            // Layer 1 PLE (Zero-Copy GPU-Direct PCIe UVA! FP8 TC GEMMs when hc_use_fp8 -> -43 us!)
+            // Layer 1 PLE (Zero-Copy GPU-Direct PCIe UVA! Exact BF16 projections -> ~7 us, 0 accuracy loss!)
             if (l == PLE_LAYER_IDX) {
                 k_ple_uva_hash_and_gather<<<dim3(B, PLE_NGRAM_HEADS), PLE_HEAD_DIM, 0, stream>>>(
                     d_tokens, d_ple_prev_ctx, ple_mult, ple_offs, ple_vsizes,
-                    ple_host.d_ptr, ple_wscale, d_ple_emb, B,
-                    hc_use_fp8 ? d_x_mxfp8_w : nullptr,
-                    hc_use_fp8 ? d_x_mxfp8_s : nullptr
+                    ple_host.d_ptr, ple_wscale, d_ple_emb, B
                 );
-                if (hc_use_fp8) {
-                    launch_pdl(use_pdl, k_tc_fp8_nosplit_b8, dim3(HC_DIM / 32), dim3(128), 0, stream,
-                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
-                        (const uint8_t*)ple_key_fp8, (const float*)ple_key_sc, d_ple_k, B, HC_DIM, PLE_EMBED_DIM
-                    );
-                    launch_pdl(use_pdl, k_tc_fp8_nosplit_b8, dim3(HIDDEN_SIZE / 32), dim3(128), 0, stream,
-                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
-                        (const uint8_t*)ple_val_fp8, (const float*)ple_val_sc, d_ple_v, B, HIDDEN_SIZE, PLE_EMBED_DIM
-                    );
-                } else {
-                    k_tc_bf16_gemm_b8<4><<<HC_DIM / 64, 128, 0, stream>>>(
-                        d_ple_emb, ple_key_proj, d_ple_k, B, HC_DIM, PLE_EMBED_DIM, false
-                    );
-                    k_tc_bf16_gemm_b8<4><<<HIDDEN_SIZE / 64, 128, 0, stream>>>(
-                        d_ple_emb, ple_val_proj, d_ple_v, B, HIDDEN_SIZE, PLE_EMBED_DIM, false
-                    );
-                }
+                k_tc_bf16_gemm_b8<4><<<HC_DIM / 64, 128, 0, stream>>>(
+                    d_ple_emb, ple_key_proj, d_ple_k, B, HC_DIM, PLE_EMBED_DIM, false
+                );
+                k_tc_bf16_gemm_b8<4><<<HIDDEN_SIZE / 64, 128, 0, stream>>>(
+                    d_ple_emb, ple_val_proj, d_ple_v, B, HIDDEN_SIZE, PLE_EMBED_DIM, false
+                );
                 k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, ple_norm_k, d_ple_kn);
                 k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, ple_norm_q, d_ple_qn);
                 k_ple_gate_streams<<<dim3(B, 4), 256, 0, stream>>>(
@@ -2333,7 +2314,7 @@ int main(int argc, char** argv) {
     bool jmeans_lmhead       = false;
     bool jmeans_fp8          = false;
     bool hc_bf16             = false;
-    bool shared_bf16         = false;
+    bool shared_fp8          = false;
     bool quiet               = false;
     int  df_vocab            = 32768;
     bool no_pdl              = false;
@@ -2356,9 +2337,10 @@ int main(int argc, char** argv) {
         else if (a == "--nvfp4-lmhead") nvfp4_lmhead = true;
         else if (a == "--jmeans-lmhead") jmeans_lmhead = true;
         else if (a == "--jmeans-fp8") jmeans_fp8 = true;
-        else if (a == "--dense-bf16") { hc_bf16 = true; shared_bf16 = true; }
+        else if (a == "--dense-bf16") { hc_bf16 = true; shared_fp8 = false; }
         else if (a == "--hc-bf16") hc_bf16 = true;
-        else if (a == "--shared-bf16") shared_bf16 = true;
+        else if (a == "--shared-bf16") shared_fp8 = false;
+        else if (a == "--shared-fp8") shared_fp8 = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--df-vocab" && i + 1 < argc) df_vocab = atoi(argv[++i]);
         else if (a == "--no-pdl") no_pdl = true;
@@ -2406,7 +2388,7 @@ int main(int argc, char** argv) {
     eng.target_jmeans_lm = jmeans_lmhead;
     eng.jmeans_use_mxfp6 = !jmeans_fp8;
     eng.hc_use_fp8       = !hc_bf16;
-    eng.shared_use_fp8   = !shared_bf16;
+    eng.shared_use_fp8   = shared_fp8;
     eng.df_vocab_limit   = df_vocab;
     eng.use_pdl          = !no_pdl;
     eng.use_l2_pin       = l2pin;

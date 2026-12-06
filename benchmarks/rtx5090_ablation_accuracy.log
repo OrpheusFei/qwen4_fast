@@ -1,0 +1,13 @@
+Tokenizer loaded. Stop IDs: [248044, 248046]
+
+[HumanEval-164] Running HC_BF16 (--hc-bf16 --jmeans-lmhead) ...
+  => HC_BF16: pass@1 = 152/164 (92.68%) | exact_vs_ref = 164/164 | avg_tps = 1210.1 tok/s (avg_accept=7.021, wall=49.7s)
+
+[HumanEval-164] Running SH_BF16 (--shared-bf16 --jmeans-lmhead) ...
+  => SH_BF16: pass@1 = 152/164 (92.68%) | exact_vs_ref = 97/164 | avg_tps = 1216.0 tok/s (avg_accept=6.947, wall=48.5s)
+
+[GSM8K-200] Running HC_BF16 (--hc-bf16 --jmeans-lmhead) ...
+  => HC_BF16: accuracy = 197/200 (98.50%) | exact_vs_ref = 200/200 | avg_tps = 991.8 tok/s (avg_accept=5.566, wall=51.0s)
+
+[GSM8K-200] Running SH_BF16 (--shared-bf16 --jmeans-lmhead) ...
+  => SH_BF16: accuracy = 198/200 (99.00%) | exact_vs_ref = 27/200 | avg_tps = 1008.8 tok/s (avg_accept=5.572, wall=50.3s)

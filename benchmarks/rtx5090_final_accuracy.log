@@ -1,0 +1,19 @@
+Tokenizer loaded. Stop IDs: [248044, 248046]
+
+[HumanEval-164] Running REF (--dense-bf16 --jmeans-lmhead) ...
+  => REF: pass@1 = 152/164 (92.68%) | exact_vs_ref = 164/164 | avg_tps = 1197.0 tok/s (avg_accept=7.040, wall=51.4s)
+
+[HumanEval-164] Running FLAGSHIP (--jmeans-lmhead) ...
+  => FLAGSHIP: pass@1 = 152/164 (92.68%) | exact_vs_ref = 99/164 | avg_tps = 1240.5 tok/s (avg_accept=7.014, wall=48.2s)
+
+[HumanEval-164] Running FAST4 (--nvfp4-lmhead) ...
+  => FAST4: pass@1 = 150/164 (91.46%) | exact_vs_ref = 90/164 | avg_tps = 1275.5 tok/s (avg_accept=7.015, wall=47.4s)
+
+[GSM8K-200] Running REF (--dense-bf16 --jmeans-lmhead) ...
+  => REF: accuracy = 198/200 (99.00%) | exact_vs_ref = 200/200 | avg_tps = 971.0 tok/s (avg_accept=5.518, wall=52.2s)
+
+[GSM8K-200] Running FLAGSHIP (--jmeans-lmhead) ...
+  => FLAGSHIP: accuracy = 195/200 (97.50%) | exact_vs_ref = 26/200 | avg_tps = 1031.5 tok/s (avg_accept=5.637, wall=48.7s)
+
+[GSM8K-200] Running FAST4 (--nvfp4-lmhead) ...
+  => FAST4: accuracy = 196/200 (98.00%) | exact_vs_ref = 18/200 | avg_tps = 1043.5 tok/s (avg_accept=5.565, wall=48.7s)
