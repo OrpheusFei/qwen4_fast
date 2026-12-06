@@ -36,6 +36,7 @@
 #include "kernels_ops.cuh"
 #include "kernels_dflash2.cuh"
 #include "kernels_tc.cuh"
+#include "kernels_w15.cuh"
 
 using namespace q4;
 
@@ -248,6 +249,9 @@ struct HCWeights {
     const __nv_bfloat16* down;
     const __nv_bfloat16* up;
     const __nv_bfloat16* inj; // nullptr for final mixer
+    // Wave 15 startup-quantized row-scaled MMA-interleaved FP8 copies:
+    uint8_t* down_fp8 = nullptr; float* down_sc = nullptr;
+    uint8_t* up_fp8   = nullptr; float* up_sc   = nullptr;
 };
 
 struct TargetLayerWeights {
@@ -271,6 +275,9 @@ struct TargetLayerWeights {
     const __nv_bfloat16* sh_gu;
     const __nv_bfloat16* sh_down;
     const __nv_bfloat16* sh_gate;
+    // Wave 15 startup-quantized FP8 Shared Expert copies:
+    uint8_t* sh_gu_fp8   = nullptr; float* sh_gu_sc   = nullptr;
+    uint8_t* sh_down_fp8 = nullptr; float* sh_down_sc = nullptr;
     const uint8_t* gu_w; const uint8_t* gu_s; const float* gu_s2;
     const uint8_t* dn_w; const uint8_t* dn_s; const float* dn_s2;
 };
@@ -281,6 +288,9 @@ struct DFlashLayerWeights {
     const uint8_t *qkv_fp8_w, *o_fp8_w, *gu_fp8_w, *dn_fp8_w;
     const float   *qkv_fp8_s, *o_fp8_s, *gu_fp8_s, *dn_fp8_s;
     const __nv_bfloat16 *aconv_base, *aconv_proj, *mconv_base, *mconv_proj;
+    // Wave 15 startup-quantized FP8 conv proj copies:
+    uint8_t* aconv_proj_fp8 = nullptr; float* aconv_proj_sc = nullptr;
+    uint8_t* mconv_proj_fp8 = nullptr; float* mconv_proj_sc = nullptr;
 };
 
 // ============================================================================
@@ -304,13 +314,25 @@ struct Qwen4Engine {
     uint8_t* d_lm_nvfp4_w = nullptr;
     uint8_t* d_lm_nvfp4_s = nullptr;
     float*   d_lm_nvfp4_s2 = nullptr;
-    bool dflash_nvfp4_lm = true;
+    bool dflash_nvfp4_lm  = true;
     bool target_fp8_lm    = false; // optional --fp8-lmhead (exact BF16 by default!)
     bool target_nvfp4_lm  = false; // optional --nvfp4-lmhead (~170 us on RTX 5090!)
     bool target_jmeans_lm = false; // optional --jmeans-lmhead (100% EXACT BF16 via Cauchy-Schwarz!)
-    int  df_vocab_limit  = 49152; // 100%-lossless DFlash2 shortlist + dynamic prompt tokens!
-    bool use_pdl         = true;  // Blackwell sm_120a Hardware Programmatic Dependent Launch!
-    bool use_l2_pin      = false; // Opt-in --l2pin (off by default: keeps full 96 MiB L2 for GEMMs/MoE!)
+    bool jmeans_use_mxfp6 = true;  // Wave 15: native sm_120a MXFP6 e2m3 (~275 us exact BF16!), toggleable via --jmeans-fp8
+    bool hc_use_fp8       = true;  // Wave 15: startup FP8 HC (disable via --dense-bf16 or --hc-bf16)
+    bool shared_use_fp8   = true;  // Wave 15: startup FP8 Shared Expert (disable via --dense-bf16 or --shared-bf16)
+    int  df_vocab_limit   = 32768; // 100%-lossless DFlash2 shortlist + 512 dynamic prompt tokens!
+    bool use_pdl          = true;  // Blackwell sm_120a Hardware Programmatic Dependent Launch!
+    bool use_l2_pin       = false; // Opt-in --l2pin (off by default: keeps full 96 MiB L2 for GEMMs/MoE!)
+    bool quiet_mode       = false;
+    std::unordered_set<int64_t> stop_ids = {PLE_EOS_TOKEN_ID};
+    void* d_w15_fp8_slab  = nullptr; // single contiguous VRAM slab for Wave 15 startup FP8 dense weights!
+    // Wave 15: Native Blackwell MXFP6 (e2m3) lm_head + Cauchy-Schwarz bounds (397.3 MB VRAM!)
+    uint8_t* d_lm_fp6_lo4 = nullptr;
+    uint8_t* d_lm_fp6_hi2 = nullptr;
+    uint8_t* d_lm_fp6_sc  = nullptr;
+    float*   d_lm_fp6_eps = nullptr;
+    int*     d_jm_tau_ord = nullptr;
     HCWeights hc_mixer;
     TargetLayerWeights layers[NUM_LAYERS];
 
@@ -324,6 +346,8 @@ struct Qwen4Engine {
     const uint8_t *df_fc_fp8_w;
     const float   *df_fc_fp8_s;
     const __nv_bfloat16 *df_sel_hproj, *df_sel_pred_cb, *df_sel_succ_cb;
+    uint8_t* df_sel_hproj_fp8 = nullptr;
+    float*   df_sel_hproj_sc  = nullptr;
     DFlashLayerWeights df_layers[DFLASH_NUM_LAYERS];
     bool dflash_use_fp8 = true;
 
@@ -413,6 +437,19 @@ struct Qwen4Engine {
     float*         d_splitk_f32 = nullptr;     // [MAX_B, 2560] self-zeroing Split-K scratch for MXFP8/FP8/BF16!
     uint8_t*       d_x_mxfp8_w = nullptr;      // [MAX_B, 10240] pre-quantized MXFP8 activation!
     uint8_t*       d_x_mxfp8_s = nullptr;      // [MAX_B, 320] pre-quantized MXFP8 UE8M0 scales!
+    uint8_t*       d_hyper_mxfp8_w = nullptr;  // Wave 15: [MAX_B, 8192] inline MXFP8 normed hyper state!
+    uint8_t*       d_hyper_mxfp8_s = nullptr;  // Wave 15: [MAX_B, 256]
+    // Wave 15 ZERO-ATOMIC L2-resident deterministic partial buffers:
+    float*         d_hc_down_part32 = nullptr; // [MAX_B, 256, 32] (256 KB)
+    float*         d_hc_inj_part32  = nullptr; // [MAX_B, 4, 32]   (4 KB)
+    float*         d_qkvz_part      = nullptr; // [MAX_B, 9216, 4] (1.18 MB: shared by GDN 12288x2 & QSA 9216x4)
+    float*         d_ba_part16      = nullptr; // [MAX_B, 64, 16]  (32 KB)
+    float*         d_out_part8      = nullptr; // [MAX_B, 2048, 8] (512 KB)
+    float*         d_router_part16  = nullptr; // [MAX_B, 256, 16] (128 KB)
+    float*         d_moe_part8      = nullptr; // [MAX_B, 8, 2048] (512 KB)
+    float*         d_sh_gu_part4    = nullptr; // [MAX_B, 1024, 4] (128 KB)
+    float*         d_sh_gate_part4  = nullptr; // [MAX_B, 4]       (128 B)
+    float*         d_df_part        = nullptr; // [MAX_B, 12288, 2] (768 KB: reused across all DFlash2 split-K ops!)
     uint8_t*       d_df_x_nvfp4_w = nullptr;   // [7, 1024] pre-quantized interleaved NVFP4 DFlash X!
     uint8_t*       d_df_x_nvfp4_s = nullptr;   // [7, 128]
     float*         d_df_x_nvfp4_s2 = nullptr;  // [7]
@@ -610,6 +647,16 @@ struct Qwen4Engine {
         k_precompute_lmhead_fp8_bounds<<<VOCAB_SIZE, 128, 0, stream>>>(
             lm_head, lm_head_fp8_w, lm_head_fp8_s, d_lm_w_norm, d_lm_fp8_eps
         );
+        // Wave 15: Quantize lm_head -> Native Blackwell MXFP6 (e2m3) + exact Cauchy-Schwarz bounds (397.3 MB!)
+        CUDA_CHECK(cudaMalloc(&d_lm_fp6_lo4, (size_t)VOCAB_SIZE * (HIDDEN_SIZE / 2)));
+        CUDA_CHECK(cudaMalloc(&d_lm_fp6_hi2, (size_t)VOCAB_SIZE * (HIDDEN_SIZE / 4)));
+        CUDA_CHECK(cudaMalloc(&d_lm_fp6_sc,  (size_t)VOCAB_SIZE * (HIDDEN_SIZE / 32)));
+        CUDA_CHECK(cudaMalloc(&d_lm_fp6_eps, (size_t)VOCAB_SIZE * sizeof(float)));
+        k_quantize_lmhead_bf16_to_mxfp6_bounds<<<VOCAB_SIZE, 128, 0, stream>>>(
+            lm_head, d_lm_fp6_lo4, d_lm_fp6_hi2, d_lm_fp6_sc, d_lm_w_norm, d_lm_fp6_eps
+        );
+        // Wave 15: Startup BF16 -> MMA-interleaved FP8 quantization for HC, Shared Expert, and DFlash2 dense projections (~458 MB, < 5 ms!)
+        quantize_w15_dense_fp8();
         // In-place 64B chunk interleaving of ALL MXFP8 & FP8 weights for ZERO-SHUFFLE LDG.128 MMA (< 3 ms!)
         interleave_fp8_weights_inplace();
         reset_state();
@@ -640,6 +687,55 @@ struct Qwen4Engine {
         if (ev_rb_fork) cudaEventDestroy(ev_rb_fork);
         if (ev_rb_join) cudaEventDestroy(ev_rb_join);
         if (stream_aux) cudaStreamDestroy(stream_aux);
+        if (d_w15_fp8_slab) cudaFree(d_w15_fp8_slab);
+    }
+
+    void quantize_w15_dense_fp8() {
+        auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
+        size_t total = 0;
+        auto plan = [&](int M, int K) {
+            total += align256((size_t)M * K);
+            total += align256((size_t)M * sizeof(float));
+        };
+        // 81x HC (hc_mixer + 40 ahc + 40 mhc)
+        plan(HC_LOWRANK, HC_DIM); plan(HC_DIM, HC_LOWRANK);
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            plan(HC_LOWRANK, HC_DIM); plan(HC_DIM, HC_LOWRANK);
+            plan(HC_LOWRANK, HC_DIM); plan(HC_DIM, HC_LOWRANK);
+            plan(2 * SHARED_INTER, HIDDEN_SIZE); plan(HIDDEN_SIZE, SHARED_INTER);
+        }
+        for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
+            plan(512, HIDDEN_SIZE);
+            plan(512, HIDDEN_SIZE);
+        }
+        plan(DFLASH_SEL_RANK, HIDDEN_SIZE);
+
+        CUDA_CHECK(cudaMalloc(&d_w15_fp8_slab, total));
+        uint8_t* cur = static_cast<uint8_t*>(d_w15_fp8_slab);
+        auto emit = [&](const __nv_bfloat16* W_bf16, uint8_t*& out_w, float*& out_s, int M, int K) {
+            out_w = cur;
+            cur += align256((size_t)M * K);
+            out_s = reinterpret_cast<float*>(cur);
+            cur += align256((size_t)M * sizeof(float));
+            k_quantize_bf16_to_fp8_intl<<<M, 256, 0, stream>>>(W_bf16, out_w, out_s, M, K);
+        };
+        emit(hc_mixer.down, hc_mixer.down_fp8, hc_mixer.down_sc, HC_LOWRANK, HC_DIM);
+        emit(hc_mixer.up,   hc_mixer.up_fp8,   hc_mixer.up_sc,   HC_DIM, HC_LOWRANK);
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            auto& lw = layers[l];
+            emit(lw.ahc.down, lw.ahc.down_fp8, lw.ahc.down_sc, HC_LOWRANK, HC_DIM);
+            emit(lw.ahc.up,   lw.ahc.up_fp8,   lw.ahc.up_sc,   HC_DIM, HC_LOWRANK);
+            emit(lw.mhc.down, lw.mhc.down_fp8, lw.mhc.down_sc, HC_LOWRANK, HC_DIM);
+            emit(lw.mhc.up,   lw.mhc.up_fp8,   lw.mhc.up_sc,   HC_DIM, HC_LOWRANK);
+            emit(lw.sh_gu,    lw.sh_gu_fp8,    lw.sh_gu_sc,    2 * SHARED_INTER, HIDDEN_SIZE);
+            emit(lw.sh_down,  lw.sh_down_fp8,  lw.sh_down_sc,  HIDDEN_SIZE, SHARED_INTER);
+        }
+        for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
+            auto& dl = df_layers[l];
+            emit(dl.aconv_proj, dl.aconv_proj_fp8, dl.aconv_proj_sc, 512, HIDDEN_SIZE);
+            emit(dl.mconv_proj, dl.mconv_proj_fp8, dl.mconv_proj_sc, 512, HIDDEN_SIZE);
+        }
+        emit(df_sel_hproj, df_sel_hproj_fp8, df_sel_hproj_sc, DFLASH_SEL_RANK, HIDDEN_SIZE);
     }
 
     void interleave_one(const uint8_t* ptr, size_t M, size_t K) {
@@ -749,6 +845,19 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMalloc(&d_splitk_f32,    MAX_B * 2560 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_x_mxfp8_w,     MAX_B * 10240 * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_x_mxfp8_s,     MAX_B * 320 * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_hyper_mxfp8_w, MAX_B * HC_DIM * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_hyper_mxfp8_s, MAX_B * (HC_DIM / 32) * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_hc_down_part32, MAX_B * HC_LOWRANK * 32 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_hc_inj_part32,  MAX_B * HC_COUNT * 32 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_qkvz_part,      MAX_B * 9216 * 4 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ba_part16,      MAX_B * 64 * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_out_part8,      MAX_B * HIDDEN_SIZE * 8 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_router_part16,  MAX_B * NUM_EXPERTS * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_moe_part8,      MAX_B * TOP_K * HIDDEN_SIZE * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_sh_gu_part4,    MAX_B * 2 * SHARED_INTER * 4 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_sh_gate_part4,  MAX_B * 4 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_df_part,        MAX_B * 2 * DFLASH_INTER * 2 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_jm_tau_ord,     MAX_B * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_w,  MAX_B * 1024 * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_s,  MAX_B * 128 * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_s2, MAX_B * sizeof(float)));
@@ -814,6 +923,7 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMemsetAsync(d_router_f32,  0, MAX_B * NUM_EXPERTS * sizeof(float), stream));
         CUDA_CHECK(cudaMemsetAsync(d_moe_out_f32, 0, MAX_B * HIDDEN_SIZE * sizeof(float), stream));
         CUDA_CHECK(cudaMemsetAsync(d_splitk_f32,  0, MAX_B * 2560 * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_df_cand_i,   0, 7 * 16 * sizeof(int64_t), stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -966,48 +1076,67 @@ struct Qwen4Engine {
         }
     }
 
-    // Run FUSED 2-Kernel Hyper-Connection Mix (eliminates separate W_inj & finalize -> 160 fewer kernels!)
-    // pp = ping-pong buffer index (0 for ahc & hc_mixer, 1 for mhc)
+    // Wave 15: ZERO-ATOMIC Deterministic 2-Kernel Hyper-Connection Mix (unified B=1 & B=8!)
+    // Cuts HC weights 684 -> 342 MB in FP8 mode (toggleable via --dense-bf16 / --hc-bf16).
     template<int B_T>
-    void run_hc_mix(const HCWeights& hc, int B, bool has_inj, int pp) {
-        int prev = pp ^ 1;
-        launch_pdl(use_pdl, k_hc_down_inj_fused_b8, dim3(has_inj ? 5 : 4, 32), dim3(128), 0, stream,
-            (const __nv_bfloat16*)d_hyper_norm, hc.down, has_inj ? hc.inj : (const __nv_bfloat16*)nullptr,
-            d_hc_down_f32[pp], has_inj ? d_hc_inj_f32[pp] : (float*)nullptr,
-            d_hc_down_f32[prev], d_hc_inj_f32[prev], B
-        );
-        launch_pdl(use_pdl, k_hc_fused_up_mix_from_f32_tc, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
-            (const float*)d_hc_down_f32[pp], hc.up, (const __nv_bfloat16*)d_hyper_norm, d_x_in, B
-        );
+    void run_hc_mix(const HCWeights& hc, int B, bool has_inj) {
+        if (hc_use_fp8) {
+            launch_pdl(use_pdl, k_hc_down_inj_fp8_noatomic_b8, dim3(16, 32), dim3(128), 0, stream,
+                (const uint8_t*)d_hyper_mxfp8_w, (const uint8_t*)d_hyper_mxfp8_s, (const __nv_bfloat16*)d_hyper_norm,
+                (const uint8_t*)hc.down_fp8, (const float*)hc.down_sc,
+                has_inj ? hc.inj : (const __nv_bfloat16*)nullptr,
+                d_hc_down_part32, has_inj ? d_hc_inj_part32 : (float*)nullptr, B
+            );
+            launch_pdl(use_pdl, k_hc_up_mix_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(256), 0, stream,
+                (const float*)d_hc_down_part32, (const uint8_t*)hc.up_fp8, (const float*)hc.up_sc,
+                (const __nv_bfloat16*)d_hyper_norm, d_x_in, B
+            );
+        } else {
+            launch_pdl(use_pdl, k_hc_down_inj_bf16_noatomic_b8, dim3(16, 32), dim3(128), 0, stream,
+                (const __nv_bfloat16*)d_hyper_norm, hc.down,
+                has_inj ? hc.inj : (const __nv_bfloat16*)nullptr,
+                d_hc_down_part32, has_inj ? d_hc_inj_part32 : (float*)nullptr, B
+            );
+            launch_pdl(use_pdl, k_hc_up_mix_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(256), 0, stream,
+                (const float*)d_hc_down_part32, hc.up,
+                (const __nv_bfloat16*)d_hyper_norm, d_x_in, B
+            );
+        }
     }
 
-    // Core target forward pass for B tokens (B_T = 1 for decode, B_T = 8 for verify/chunked prefill)
-    // If save_backup=true, snapshots GDN & PLE conv/recurrent state before modifying so partial
-    // acceptance can cleanly roll back in < 0.15 ms!
+    // Core target forward pass for B tokens (UNIFIED zero-atomic kernels for BOTH B=1 and B=8 -> 0-diff parity!)
     template<int B_T>
     void forward_target(
         const int64_t* d_tokens, int B, const int* d_start_pos,
         bool capture_aux, bool save_backup, bool run_lm_head
     ) {
-        // 0. Embed + widen to 4 streams (also clears HC ping-pong slot 0 for FREE!)
+        // 0. Embed + widen to 4 streams
         k_embed_and_widen<<<dim3(B, 8), 256, 0, stream>>>(
-            d_tokens, embed_tokens, d_hyper, d_hc_down_f32[0], d_hc_inj_f32[0]
+            d_tokens, embed_tokens, d_hyper, nullptr, nullptr
         );
-        // Layer 0 input norm
-        k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc.norm, d_hyper_norm);
+        // Layer 0 input norm (+ inline MXFP8 when FP8 HC!)
+        k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(
+            d_hyper, layers[0].ahc.norm, d_hyper_norm,
+            hc_use_fp8 ? d_hyper_mxfp8_w : nullptr,
+            hc_use_fp8 ? d_hyper_mxfp8_s : nullptr
+        );
 
         int gdn_i = 0, qsa_i = 0;
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = layers[l];
 
-            // Layer 1 PLE (Zero-Copy GPU-Direct PCIe UVA!)
+            // Layer 1 PLE (Zero-Copy GPU-Direct PCIe UVA! Unified TC GEMMs for B=1 & B=8!)
             if (l == PLE_LAYER_IDX) {
                 k_ple_uva_hash_and_gather<<<dim3(B, PLE_NGRAM_HEADS), PLE_HEAD_DIM, 0, stream>>>(
                     d_tokens, d_ple_prev_ctx, ple_mult, ple_offs, ple_vsizes,
                     ple_host.d_ptr, ple_wscale, d_ple_emb, B
                 );
-                launch_bf16_gemm<B_T>(d_ple_emb, ple_key_proj, d_ple_k, B, HC_DIM, PLE_EMBED_DIM);
-                launch_bf16_gemm<B_T>(d_ple_emb, ple_val_proj, d_ple_v, B, HIDDEN_SIZE, PLE_EMBED_DIM);
+                k_tc_bf16_gemm_b8<4><<<HC_DIM / 64, 128, 0, stream>>>(
+                    d_ple_emb, ple_key_proj, d_ple_k, B, HC_DIM, PLE_EMBED_DIM, false
+                );
+                k_tc_bf16_gemm_b8<4><<<HIDDEN_SIZE / 64, 128, 0, stream>>>(
+                    d_ple_emb, ple_val_proj, d_ple_v, B, HIDDEN_SIZE, PLE_EMBED_DIM, false
+                );
                 k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, ple_norm_k, d_ple_kn);
                 k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, ple_norm_q, d_ple_qn);
                 k_ple_gate_streams<<<dim3(B, 4), 256, 0, stream>>>(
@@ -1018,18 +1147,21 @@ struct Qwen4Engine {
                     d_hyper, d_ple_gv, d_ple_gvn, ple_conv1d,
                     d_ple_conv_state, save_backup ? nullptr : d_ple_conv_state, B, save_backup ? 0 : B
                 );
-                // Now normalize updated d_hyper with L1.ahc.norm
-                k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, lw.ahc.norm, d_hyper_norm);
+                // Now normalize updated d_hyper with L1.ahc.norm (+ inline MXFP8 when FP8 HC!)
+                k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(
+                    d_hyper, lw.ahc.norm, d_hyper_norm,
+                    hc_use_fp8 ? d_hyper_mxfp8_w : nullptr,
+                    hc_use_fp8 ? d_hyper_mxfp8_s : nullptr
+                );
             }
 
-            // Attention Hyper-Connection Mix (pp=0) -> d_x_in [B, 2048]
-            run_hc_mix<B_T>(lw.ahc, B, true, 0);
+            // Attention Hyper-Connection Mix -> d_x_in [B, 2048]
+            run_hc_mix<B_T>(lw.ahc, B, true);
 
-            // Capture aux hidden state for DFlash2 at layers {19, 23, 27, 31, 35}!
+            // Capture aux hidden state for DFlash2 at layers {20, 24, 28, 32, 36}!
             if (capture_aux) {
                 for (int slot = 0; slot < 5; ++slot) {
                     if (l == DFLASH_TARGET_LAYERS[slot]) {
-                        // Copy d_x_in[b, 2048] -> d_aux_hidden[b, slot*2048 .. (slot+1)*2048]
                         CUDA_CHECK(cudaMemcpy2DAsync(
                             d_aux_hidden + slot * HIDDEN_SIZE, 5 * HIDDEN_SIZE * sizeof(__nv_bfloat16),
                             d_x_in, HIDDEN_SIZE * sizeof(__nv_bfloat16),
@@ -1040,76 +1172,80 @@ struct Qwen4Engine {
                 }
             }
 
-            // Attention / GDN Block
+            // Attention / GDN Block (100% UNIFIED zero-atomic kernels for BOTH B=1 and B=8!)
             if (!lw.is_full_attn) {
                 __nv_bfloat16* qkvz_buf = save_backup ? d_gdn_qkvz_saved[gdn_i] : d_qkvz;
-                __nv_bfloat16* ba_buf   = save_backup ? d_gdn_ba_saved[gdn_i]   : d_ba;
-                if constexpr (B_T > 1) {
-                    // Overlap Tensor-Core gdn_ba [64, 2048] on stream_aux || gdn_qkvz + conv1d on stream!
-                    CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-                    k_bf16_gemm_smallb<B_T, 1><<<64, 32, 0, stream_aux>>>(d_x_in, lw.gdn_ba_w, ba_buf, B, 64, HIDDEN_SIZE, 1.0f);
-                    CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
-                    launch_mxfp8_gemm<B_T>(d_x_in, lw.gdn_qkvz_w, lw.gdn_qkvz_s, qkvz_buf, B, 12288, HIDDEN_SIZE);
-                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(
-                        qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gdn_i],
-                        save_backup ? nullptr : d_gdn_conv_state[gdn_i],
-                        save_backup ? d_gdn_preconv_saved[gdn_i] : nullptr,
-                        B, save_backup ? 0 : B, nullptr
-                    );
-                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
-                } else {
-                    launch_mxfp8_gemm<B_T>(d_x_in, lw.gdn_qkvz_w, lw.gdn_qkvz_s, qkvz_buf, B, 12288, HIDDEN_SIZE);
-                    launch_bf16_gemm<B_T>(d_x_in, lw.gdn_ba_w, ba_buf, B, 64, HIDDEN_SIZE);
-                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(
-                        qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gdn_i],
-                        save_backup ? nullptr : d_gdn_conv_state[gdn_i],
-                        save_backup ? d_gdn_preconv_saved[gdn_i] : nullptr,
-                        B, save_backup ? 0 : B, nullptr
-                    );
-                }
-                // Wave 13: Read-only 60 MiB GDN state during verify (180 -> 60 MiB = 3x less traffic!)
+                // Overlap zero-atomic 64-CTA gdn.ba on stream_aux || gdn.qkvz + conv1d on main stream!
+                CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+                k_tc_bf16_splitk_noatomic<<<dim3(4, 16), 32, 0, stream_aux>>>(
+                    d_x_in, lw.gdn_ba_w, d_ba_part16, B, 64, HIDDEN_SIZE
+                );
+                CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+
+                k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(
+                    d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE
+                );
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<1024>, dim3(12288 / 16, 2), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    lw.gdn_qkvz_w, lw.gdn_qkvz_s, d_qkvz_part, (__nv_bfloat16*)nullptr, B, 12288, HIDDEN_SIZE
+                );
+                k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(
+                    qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gdn_i],
+                    save_backup ? nullptr : d_gdn_conv_state[gdn_i],
+                    save_backup ? d_gdn_preconv_saved[gdn_i] : nullptr,
+                    B, save_backup ? 0 : B, nullptr, d_qkvz_part
+                );
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+
+                // Read-only 60 MiB GDN state during verify; consumes d_ba_part16 inline!
                 k_fused_gdn_recurrent_v2<<<dim3(32, 16), 64, 0, stream>>>(
-                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                    qkvz_buf, nullptr, lw.gdn_neg_A, lw.gdn_dt_bias,
                     d_gdn_state[gdn_i],
                     save_backup ? nullptr : d_gdn_state[gdn_i],
-                    nullptr, d_core_out, B
+                    nullptr, d_core_out, B,
+                    d_ba_part16, save_backup ? d_gdn_ba_saved[gdn_i] : nullptr
                 );
-                if constexpr (B_T > 1) {
-                    k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, qkvz_buf, lw.gdn_norm, d_x_mxfp8_w, d_x_mxfp8_s);
-                    launch_mxfp8_gemm<B_T>(d_core_out, lw.gdn_out_w, lw.gdn_out_s, d_block_out, B, HIDDEN_SIZE, GDN_VAL_DIM, true);
-                } else {
-                    k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, qkvz_buf, lw.gdn_norm);
-                    launch_mxfp8_gemm<B_T>(d_core_out, lw.gdn_out_w, lw.gdn_out_s, d_block_out, B, HIDDEN_SIZE, GDN_VAL_DIM);
-                }
+                k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(
+                    d_core_out, nullptr, lw.gdn_norm, d_x_mxfp8_w, d_x_mxfp8_s, d_qkvz_part
+                );
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 8), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    lw.gdn_out_w, lw.gdn_out_s, d_out_part8, (__nv_bfloat16*)nullptr, B, HIDDEN_SIZE, GDN_VAL_DIM
+                );
                 gdn_i++;
             } else {
-                launch_mxfp8_gemm<B_T>(d_x_in, lw.attn_qkv_w, lw.attn_qkv_s, d_qkvz, B, 9216, HIDDEN_SIZE);
-                k_qsa_qknorm_rope_kvappend<<<dim3(B, 18), 256, 0, stream>>>(
-                    d_qkvz, lw.attn_q_norm, lw.attn_k_norm, d_q_rot, d_attn_gate,
-                    d_k_cache[qsa_i], d_v_cache[qsa_i], d_start_pos
+                k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(
+                    d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE
                 );
-                if constexpr (B_T > 1) {
-                    k_qsa_attention_and_gate<<<dim3(B, 16), 256, 0, stream>>>(
-                        d_q_rot, d_attn_gate, d_k_cache[qsa_i], d_v_cache[qsa_i], d_core_out, d_start_pos, d_x_mxfp8_w, d_x_mxfp8_s
-                    );
-                    launch_mxfp8_gemm<B_T>(d_core_out, lw.attn_o_w, lw.attn_o_s, d_block_out, B, HIDDEN_SIZE, ATTN_Q_DIM, true);
-                } else {
-                    k_qsa_attention_and_gate<<<dim3(B, 16), 256, 0, stream>>>(
-                        d_q_rot, d_attn_gate, d_k_cache[qsa_i], d_v_cache[qsa_i], d_core_out, d_start_pos
-                    );
-                    launch_mxfp8_gemm<B_T>(d_core_out, lw.attn_o_w, lw.attn_o_s, d_block_out, B, HIDDEN_SIZE, ATTN_Q_DIM);
-                }
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(9216 / 16, 4), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    lw.attn_qkv_w, lw.attn_qkv_s, d_qkvz_part, (__nv_bfloat16*)nullptr, B, 9216, HIDDEN_SIZE
+                );
+                k_qsa_qknorm_rope_kvappend<<<dim3(B, 18), 256, 0, stream>>>(
+                    nullptr, lw.attn_q_norm, lw.attn_k_norm, d_q_rot, d_attn_gate,
+                    d_k_cache[qsa_i], d_v_cache[qsa_i], d_start_pos, d_qkvz_part
+                );
+                k_qsa_attention_and_gate<<<dim3(B, 16), 256, 0, stream>>>(
+                    d_q_rot, d_attn_gate, d_k_cache[qsa_i], d_v_cache[qsa_i],
+                    d_core_out, d_start_pos, d_x_mxfp8_w, d_x_mxfp8_s
+                );
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 8), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    lw.attn_o_w, lw.attn_o_s, d_out_part8, (__nv_bfloat16*)nullptr, B, HIDDEN_SIZE, ATTN_Q_DIM
+                );
                 qsa_i++;
             }
 
-            // FUSED Attn combine + MLP HC norm (reads raw d_hc_inj_f32[0] directly!)
-            k_hc_combine_and_norm_injf32<<<dim3(B, 4), 256, 0, stream>>>(
-                d_hyper, d_block_out, d_hc_inj_f32[0], lw.mhc.norm, d_hyper_norm
+            // ZERO-ATOMIC FUSED Attn combine (reduces d_out_part8 + d_hc_inj_part32) + MLP HC norm + inline MXFP8!
+            k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
+                d_hyper, d_out_part8, nullptr, d_hc_inj_part32, lw.mhc.norm, d_hyper_norm,
+                hc_use_fp8 ? d_hyper_mxfp8_w : nullptr,
+                hc_use_fp8 ? d_hyper_mxfp8_s : nullptr
             );
 
-            // MLP Hyper-Connection Mix (pp=1) -> d_x_in [B, 2048]
-            run_hc_mix<B_T>(lw.mhc, B, true, 1);
+            // MLP Hyper-Connection Mix -> d_x_in [B, 2048]
+            run_hc_mix<B_T>(lw.mhc, B, true);
 
             const __nv_bfloat16* next_nw = nullptr;
             if (l + 1 < NUM_LAYERS) {
@@ -1119,91 +1255,83 @@ struct Qwen4Engine {
             }
 
             int max_slots = std::min(MAX_ACT_SLOTS, B * TOP_K);
-            int sh_pp = l & 1;
-            int sh_prev = sh_pp ^ 1;
 
-            if constexpr (B_T > 1) {
-                // CONCURRENT CUDA GRAPH FORK/JOIN: Run Shared Expert on stream_aux || MoE on main stream!
-                CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-                CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-                k_sh_gu_gate_fused_b8<<<dim3(17, 8), 128, 0, stream_aux>>>(
-                    d_x_in, lw.sh_gu, lw.sh_gate,
-                    d_sh_gu_f32[sh_pp], d_sh_gate_f32[sh_pp],
-                    d_sh_gu_f32[sh_prev], d_sh_gate_f32[sh_prev], B
+            // UNIFIED CONCURRENT CUDA GRAPH FORK/JOIN (BOTH B=1 and B=8 -> 100% 0-diff parity!):
+            // Shared Expert (zero-atomic FP8 or BF16) on stream_aux || MoE (zero-atomic [B,8,2048]) on stream!
+            CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+            if (shared_use_fp8) {
+                launch_pdl(use_pdl, k_sh_gu_gate_fp8_noatomic_b8, dim3(64, 4), dim3(128), 0, stream_aux,
+                    (const __nv_bfloat16*)d_x_in, (const uint8_t*)lw.sh_gu_fp8, (const float*)lw.sh_gu_sc,
+                    lw.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                 );
-                k_tc_shared_down_only_b8<<<HIDDEN_SIZE / 16, 32, 0, stream_aux>>>(
-                    d_sh_gu_f32[sh_pp], lw.sh_down, d_sh_gate_f32[sh_pp], d_sh_out_bf16, B
-                );
-                CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
-
-                // Simultaneously on main stream: Router + Zero-Atomic Ballot Top-K (zeros d_moe_out_f32!) + MoE GU + SMEM-cached 32-row MoE Down!
-                k_tc_bf16_gemm_splitk_b8<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(
-                    d_x_in, lw.router, d_router_f32, B, NUM_EXPERTS, HIDDEN_SIZE
-                );
-                k_moe_topk_and_pack_fast<true><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B, d_moe_out_f32);
-                launch_pdl(use_pdl, k_nvfp4_moe_gate_up_silu_fast<4>, dim3(max_slots, MOE_INTER / 4), dim3(128), 0, stream,
-                    (const __nv_bfloat16*)d_x_in, (const MoeWorklist*)d_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_moe_inter
-                );
-                launch_pdl(use_pdl, k_nvfp4_moe_down_scatter_v2, dim3(max_slots, HIDDEN_SIZE / 32), dim3(256), 0, stream,
-                    (const __nv_bfloat16*)d_moe_inter, (const MoeWorklist*)d_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_moe_out_f32
-                );
-
-                // Join stream_aux & fuse (moe_out_f32 + sh_out_bf16) into HC combine + next RMSNorm!
-                CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
-                k_hc_combine_moe_sh_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
-                    d_hyper, d_moe_out_f32, d_sh_out_bf16, d_hc_inj_f32[1], next_nw, d_hyper_norm
+                launch_pdl(use_pdl, k_sh_down_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream_aux,
+                    (const float*)d_sh_gu_part4, (const uint8_t*)lw.sh_down_fp8, (const float*)lw.sh_down_sc,
+                    (const float*)d_sh_gate_part4, d_sh_out_bf16, B
                 );
             } else {
-                k_tc_bf16_gemm_splitk_b8<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(
-                    d_x_in, lw.router, d_router_f32, B, NUM_EXPERTS, HIDDEN_SIZE
+                launch_pdl(use_pdl, k_sh_gu_gate_bf16_noatomic_b8, dim3(64, 4), dim3(128), 0, stream_aux,
+                    (const __nv_bfloat16*)d_x_in, lw.sh_gu, lw.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                 );
-                k_moe_topk_and_pack_fast<true><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B, d_moe_out_f32);
-                launch_pdl(use_pdl, k_nvfp4_moe_gate_up_silu_fast<4>, dim3(max_slots, MOE_INTER / 4), dim3(128), 0, stream,
-                    (const __nv_bfloat16*)d_x_in, (const MoeWorklist*)d_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_moe_inter
-                );
-                launch_pdl(use_pdl, k_nvfp4_moe_down_scatter_v2, dim3(max_slots, HIDDEN_SIZE / 32), dim3(256), 0, stream,
-                    (const __nv_bfloat16*)d_moe_inter, (const MoeWorklist*)d_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_moe_out_f32
-                );
-                k_shared_expert_gate_up_silu<1, 4><<<SHARED_INTER / 4, 128, 0, stream>>>(
-                    d_x_in, lw.sh_gu, d_sh_inter, 1
-                );
-                k_tiny_m_splitk_bf16<<<dim3(1, 16), 128, 0, stream>>>(
-                    d_x_in, lw.sh_gate, d_sh_gate_f32[0], 1, 1, HIDDEN_SIZE
-                );
-                k_sh_gate_sig_zero<<<1, 32, 0, stream>>>(d_sh_gate_f32[0], d_sh_gate_sig, 1);
-                k_shared_down_and_merge_b1_zero<<<HIDDEN_SIZE / 4, 128, 0, stream>>>(
-                    d_sh_inter, lw.sh_down, d_sh_gate_sig, d_moe_out_f32, d_block_out
-                );
-                k_hc_combine_and_norm_injf32<<<dim3(B, 4), 256, 0, stream>>>(
-                    d_hyper, d_block_out, d_hc_inj_f32[1], next_nw, d_hyper_norm
+                launch_pdl(use_pdl, k_sh_down_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream_aux,
+                    (const float*)d_sh_gu_part4, lw.sh_down, (const float*)d_sh_gate_part4, d_sh_out_bf16, B
                 );
             }
+            CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+
+            // Main stream: Zero-Atomic Router + Top-K + NVFP4 MoE GU + Zero-Atomic [B,8,2048] MoE Down!
+            k_tc_bf16_splitk_noatomic<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(
+                d_x_in, lw.router, d_router_part16, B, NUM_EXPERTS, HIDDEN_SIZE
+            );
+            k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(
+                nullptr, d_wl, B, nullptr, d_router_part16
+            );
+            launch_pdl(use_pdl, k_nvfp4_moe_gate_up_silu_fast<4>, dim3(max_slots, MOE_INTER / 4), dim3(128), 0, stream,
+                (const __nv_bfloat16*)d_x_in, (const MoeWorklist*)d_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_moe_inter
+            );
+            launch_pdl(use_pdl, k_nvfp4_moe_down_noatomic_scatter_v2, dim3(max_slots, HIDDEN_SIZE / 32), dim3(256), 0, stream,
+                (const __nv_bfloat16*)d_moe_inter, (const MoeWorklist*)d_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_moe_part8
+            );
+
+            // Join stream_aux & fuse deterministic (moe_part8 + sh_out_bf16 + inj_part32) + next RMSNorm + inline MXFP8!
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+            k_hc_combine_moe_part_sh_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
+                d_hyper, d_moe_part8, d_sh_out_bf16, d_hc_inj_part32, next_nw, d_hyper_norm,
+                (next_nw && hc_use_fp8) ? d_hyper_mxfp8_w : nullptr,
+                (next_nw && hc_use_fp8) ? d_hyper_mxfp8_s : nullptr
+            );
         }
 
-        // Update PLE prev_ctx with last 2 tokens of [prev_ctx, d_tokens]
-        // (For simplicity & zero sync on prefill/decode, caller manages prev_ctx on host or small kernel)
-
         if (run_lm_head) {
-            // Final HC Mixer (pp=0) -> d_x_in [B, 2048]
-            run_hc_mix<B_T>(hc_mixer, B, false, 0);
-            // Target LM-Head Argmax -> d_tok_out [B] (Exact BF16 default, --jmeans-lmhead exact cascade, --fp8-lmhead, or --nvfp4-lmhead!)
+            // Final HC Mixer -> d_x_in [B, 2048]
+            run_hc_mix<B_T>(hc_mixer, B, false);
+            // Target LM-Head Argmax -> d_tok_out [B] (UNIFIED B=1 & B=8!)
             if (target_jmeans_lm) {
-                constexpr int TC_LM_PARTS = 510; // exact 3x170 waves on RTX 5090!
-                k_quant_act_mxfp8_with_norms<<<B, 256, 0, stream>>>(
-                    d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, d_jm_x_hat_norm, d_jm_x_err_norm, d_jm_surv_cnt
+                constexpr int JM_BLOCKS = 850; // exact 5x170 waves on RTX 5090!
+                k_jm_quant_and_preseed_bf16<<<B, 256, 0, stream>>>(
+                    d_x_in, lm_head,
+                    save_backup ? (const int64_t*)d_df_cand_i : nullptr,
+                    save_backup ? (const int64_t*)d_df_block_ids : nullptr,
+                    d_x_mxfp8_w, d_x_mxfp8_s, d_jm_x_hat_norm, d_jm_x_err_norm,
+                    d_jm_tau_ord, d_jm_tau, d_jm_seed_id, d_jm_surv_cnt, B
                 );
-                launch_pdl(use_pdl, k_tc_lmhead_jmeans_stage1_fp8, dim3(TC_LM_PARTS), dim3(128), 0, stream,
-                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s, lm_head_fp8_w, lm_head_fp8_s,
-                    d_lm_scores_f16, d_lm_part_v, d_lm_part_i, B
-                );
-                k_jm_lmhead_seed_exact_bf16<<<B, 256, 0, stream>>>(
-                    d_lm_part_v, d_lm_part_i, d_x_in, lm_head, d_jm_tau, d_jm_seed_id, TC_LM_PARTS
-                );
-                k_jm_lmhead_prune_filter<<<243, 256, 0, stream>>>(
-                    d_lm_scores_f16, d_lm_w_norm, d_lm_fp8_eps,
-                    d_jm_x_hat_norm, d_jm_x_err_norm, d_jm_tau, d_jm_seed_id,
-                    d_jm_surv_ids, d_jm_surv_cnt, B
-                );
+                if (jmeans_use_mxfp6) {
+                    launch_pdl(use_pdl, k_tc_lmhead_jmeans_mxfp6_fused, dim3(JM_BLOCKS), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        (const uint8_t*)d_lm_fp6_lo4, (const uint8_t*)d_lm_fp6_hi2, (const uint8_t*)d_lm_fp6_sc,
+                        (const float*)d_lm_w_norm, (const float*)d_lm_fp6_eps,
+                        (const float*)d_jm_x_hat_norm, (const float*)d_jm_x_err_norm,
+                        d_jm_tau_ord, (const int64_t*)d_jm_seed_id, d_jm_surv_ids, d_jm_surv_cnt, B
+                    );
+                } else {
+                    launch_pdl(use_pdl, k_tc_lmhead_jmeans_fp8_fused, dim3(JM_BLOCKS), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        lm_head_fp8_w, lm_head_fp8_s,
+                        (const float*)d_lm_w_norm, (const float*)d_lm_fp8_eps,
+                        (const float*)d_jm_x_hat_norm, (const float*)d_jm_x_err_norm,
+                        d_jm_tau_ord, (const int64_t*)d_jm_seed_id, d_jm_surv_ids, d_jm_surv_cnt, B
+                    );
+                }
                 k_jm_lmhead_exact_bf16_verify<<<dim3(B, 64), 128, 0, stream>>>(
                     d_x_in, lm_head, d_jm_surv_ids, d_jm_surv_cnt, d_jm_tau, d_jm_seed_id,
                     d_lm_part_v, d_lm_part_i
@@ -1212,7 +1340,7 @@ struct Qwen4Engine {
                     d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, 64
                 );
             } else if (target_nvfp4_lm) {
-                constexpr int TC_LM_PARTS = 510; // exact 3x170 waves on RTX 5090 (~170 us!)
+                constexpr int TC_LM_PARTS = 510;
                 k_quant_dflash_x_nvfp4_interleaved<<<B, 128, 0, stream>>>(
                     d_x_in, d_df_x_nvfp4_w, d_df_x_nvfp4_s, d_df_x_nvfp4_s2
                 );
@@ -1225,7 +1353,7 @@ struct Qwen4Engine {
                     d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, TC_LM_PARTS
                 );
             } else if (target_fp8_lm) {
-                constexpr int TC_LM_PARTS = 510; // exact 3x170 waves on RTX 5090!
+                constexpr int TC_LM_PARTS = 510;
                 k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE);
                 launch_pdl(use_pdl, k_tc_lmhead_argmax_stage1_fp8_noshfl, dim3(TC_LM_PARTS), dim3(128), 0, stream,
                     (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s, lm_head_fp8_w, lm_head_fp8_s, d_lm_part_v, d_lm_part_i, B
@@ -1233,20 +1361,13 @@ struct Qwen4Engine {
                 k_lm_head_argmax_stage2<<<B, 256, 0, stream>>>(
                     d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, TC_LM_PARTS
                 );
-            } else if constexpr (B_T > 1) {
-                constexpr int TC_LM_PARTS = 510; // exact 3x170 waves on RTX 5090!
+            } else {
+                constexpr int TC_LM_PARTS = 510; // Unified exact BF16 Tensor Core LM-Head for BOTH B=1 & B=8!
                 k_tc_lmhead_argmax_stage1_bf16<<<TC_LM_PARTS, 128, 0, stream>>>(
                     d_x_in, lm_head, d_lm_part_v, d_lm_part_i, B
                 );
                 k_lm_head_argmax_stage2<<<B, 256, 0, stream>>>(
                     d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, TC_LM_PARTS
-                );
-            } else {
-                k_lm_head_argmax_stage1_bf16<1, 4><<<LM_PARTS, 128, 0, stream>>>(
-                    d_x_in, lm_head, d_lm_part_v, d_lm_part_i, B
-                );
-                k_lm_head_argmax_stage2<<<B, 256, 0, stream>>>(
-                    d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, LM_PARTS
                 );
             }
         }
@@ -1280,83 +1401,132 @@ struct Qwen4Engine {
     }
 
     // DFlash2: Append committed target aux hidden states [N, 10240] into DFlash2's 5-layer KV cache
+    // Wave 15: ZERO-ATOMIC 10-split df_fc + fused RMSNorm/MXFP8 + 5x 4-split ctx_kv (ZERO f32_to_bf16!)
     template<int B_T>
     void dflash2_append_context(int N, const int* d_start_pos) {
         if (dflash_use_fp8) {
-            launch_fp8_gemm<B_T>(d_aux_hidden, df_fc_fp8_w, df_fc_fp8_s, d_df_ctx_h, N, HIDDEN_SIZE, 5 * HIDDEN_SIZE);
+            k_quant_act_mxfp8<<<dim3(N, (5 * HIDDEN_SIZE) / 128), 128, 0, stream>>>(
+                d_aux_hidden, d_x_mxfp8_w, d_x_mxfp8_s, 5 * HIDDEN_SIZE
+            );
+            launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<1024>, dim3(HIDDEN_SIZE / 16, 10), dim3(128), 0, stream,
+                (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                df_fc_fp8_w, df_fc_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, N, HIDDEN_SIZE, 5 * HIDDEN_SIZE
+            );
+            k_plain_rmsnorm_2048<<<N, 256, 0, stream>>>(
+                nullptr, df_hidden_norm, d_df_ctx_h, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
+            );
+            for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
+                const auto& dl = df_layers[l];
+                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(512 / 16, 4), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    dl.qkv_fp8_w + (size_t)2048 * HIDDEN_SIZE, dl.qkv_fp8_s + 2048,
+                    d_df_part, (__nv_bfloat16*)nullptr, N, 512, HIDDEN_SIZE
+                );
+                k_dflash_ctx_kv_store<<<dim3(N, 2), 128, 0, stream>>>(
+                    nullptr, dl.k_norm, d_df_k_cache[l], d_df_v_cache[l], d_start_pos, d_df_part
+                );
+            }
         } else {
             launch_bf16_gemm<B_T>(d_aux_hidden, df_fc_bf16, d_df_ctx_h, N, HIDDEN_SIZE, 5 * HIDDEN_SIZE);
-        }
-        k_plain_rmsnorm_2048<<<N, 256, 0, stream>>>(d_df_ctx_h, df_hidden_norm, d_df_ctx_h);
-
-        for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
-            const auto& dl = df_layers[l];
-            // K and V are rows [2048..2559] of qkv_proj [2560, 2048]!
-            if (dflash_use_fp8) {
-                launch_fp8_gemm<B_T>(d_df_ctx_h, dl.qkv_fp8_w + (size_t)2048 * HIDDEN_SIZE,
-                                     dl.qkv_fp8_s + 2048, d_df_ctx_kv, N, 512, HIDDEN_SIZE);
-            } else {
+            k_plain_rmsnorm_2048<<<N, 256, 0, stream>>>(d_df_ctx_h, df_hidden_norm, d_df_ctx_h);
+            for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
+                const auto& dl = df_layers[l];
                 launch_bf16_gemm<B_T>(d_df_ctx_h, dl.qkv_bf16 + (size_t)2048 * HIDDEN_SIZE,
                                       d_df_ctx_kv, N, 512, HIDDEN_SIZE);
+                k_dflash_ctx_kv_store<<<dim3(N, 2), 128, 0, stream>>>(
+                    d_df_ctx_kv, dl.k_norm, d_df_k_cache[l], d_df_v_cache[l], d_start_pos
+                );
             }
-            k_dflash_ctx_kv_store<<<dim3(N, 2), 128, 0, stream>>>(
-                d_df_ctx_kv, dl.k_norm, d_df_k_cache[l], d_df_v_cache[l], d_start_pos
-            );
         }
     }
 
-    // DFlash2: Device-only draft block (assumes d_df_mask_ids[0] = anchor_tok, [1..7] = MASK!)
-    // 100% CUDA-Graph capturable!
+    // DFlash2: Device-only draft block (Wave 15 ZERO-ATOMIC fused pipeline!)
+    // Collapses ~115 kernels -> ~61 kernels, FP8 aconv/mconv/sel.hproj, 16-warp selector!
     void dflash2_draft_block_dev(const int* d_ctx_len) {
         k_embed_lookup<<<dim3(8, 8), 256, 0, stream>>>(d_df_mask_ids, embed_tokens, d_df_res);
-        k_plain_rmsnorm_2048<<<8, 256, 0, stream>>>(d_df_res, df_layers[0].in_norm, d_df_h);
+        k_plain_rmsnorm_2048<<<8, 256, 0, stream>>>(
+            d_df_res, df_layers[0].in_norm, d_df_h,
+            dflash_use_fp8 ? d_x_mxfp8_w : nullptr,
+            dflash_use_fp8 ? d_x_mxfp8_s : nullptr
+        );
 
         for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
             const auto& dl = df_layers[l];
-            // Attention grouped conv prepare (+ fused MXFP8 quant when FP8!)
-            launch_bf16_gemm<8>(d_df_h, dl.aconv_proj, d_df_conv_c, 8, 512, HIDDEN_SIZE);
+            const __nv_bfloat16* next_n = (l + 1 < DFLASH_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
+
             if (dflash_use_fp8) {
-                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s);
-                launch_fp8_gemm<8>(d_df_tmp, dl.qkv_fp8_w, dl.qkv_fp8_s, d_df_qkv, 8, 2560, HIDDEN_SIZE, true);
-            } else {
-                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 0, 8);
-                launch_bf16_gemm<8>(d_df_tmp, dl.qkv_bf16, d_df_qkv, 8, 2560, HIDDEN_SIZE);
-            }
-            k_dflash_block_qknorm_rope<<<dim3(8, 18), 128, 0, stream>>>(
-                d_df_qkv, dl.q_norm, dl.k_norm, d_df_q, d_df_kblk, d_df_vblk, d_ctx_len
-            );
-            if (dflash_use_fp8) {
+                // Attention grouped conv prepare (FP8 4-split aconv_proj -> fused conv + inline MXFP8!)
+                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(512 / 16, 4), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    (const uint8_t*)dl.aconv_proj_fp8, (const float*)dl.aconv_proj_sc,
+                    d_df_part, (__nv_bfloat16*)nullptr, 8, 512, HIDDEN_SIZE
+                );
+                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(
+                    d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
+                );
+                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(2560 / 16, 4), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    dl.qkv_fp8_w, dl.qkv_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, 2560, HIDDEN_SIZE
+                );
+                k_dflash_block_qknorm_rope<<<dim3(8, 18), 128, 0, stream>>>(
+                    nullptr, dl.q_norm, dl.k_norm, d_df_q, d_df_kblk, d_df_vblk, d_ctx_len, d_df_part
+                );
                 k_dflash_sliding_attn<<<dim3(8, 16), 128, 0, stream>>>(
                     d_df_q, d_df_k_cache[l], d_df_v_cache[l], d_df_kblk, d_df_vblk, d_df_tmp, d_ctx_len, d_x_mxfp8_w, d_x_mxfp8_s
                 );
-                launch_fp8_gemm<8>(d_df_tmp, dl.o_fp8_w, dl.o_fp8_s, d_df_h, 8, HIDDEN_SIZE, HIDDEN_SIZE, true);
+                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 4), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    dl.o_fp8_w, dl.o_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, HIDDEN_SIZE, HIDDEN_SIZE
+                );
+                k_dflash_conv_finish_add_rmsnorm<4><<<8, 256, 0, stream>>>(
+                    d_df_part, nullptr, d_df_conv_c, dl.aconv_base, d_df_res, dl.post_norm, d_df_h, d_x_mxfp8_w, d_x_mxfp8_s
+                );
+
+                // MLP grouped conv prepare + SwiGLU MLP + fused conv finish + add + next norm (+ inline MXFP8!)
+                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(512 / 16, 4), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    (const uint8_t*)dl.mconv_proj_fp8, (const float*)dl.mconv_proj_sc,
+                    d_df_part, (__nv_bfloat16*)nullptr, 8, 512, HIDDEN_SIZE
+                );
+                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(
+                    d_df_h, d_df_conv_c, dl.mconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
+                );
+                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<1024>, dim3((2 * DFLASH_INTER) / 16, 2), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    dl.gu_fp8_w, dl.gu_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, 2 * DFLASH_INTER, HIDDEN_SIZE
+                );
+                k_dflash_swiglu<<<dim3(8, DFLASH_INTER / 256), 256, 0, stream>>>(
+                    nullptr, d_df_act, 8, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
+                );
+                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 12), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    dl.dn_fp8_w, dl.dn_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, HIDDEN_SIZE, DFLASH_INTER
+                );
+                k_dflash_conv_finish_add_rmsnorm<12><<<8, 256, 0, stream>>>(
+                    d_df_part, nullptr, d_df_conv_c, dl.mconv_base, d_df_res, next_n, d_df_h, d_x_mxfp8_w, d_x_mxfp8_s
+                );
             } else {
+                launch_bf16_gemm<8>(d_df_h, dl.aconv_proj, d_df_conv_c, 8, 512, HIDDEN_SIZE);
+                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 0, 8);
+                launch_bf16_gemm<8>(d_df_tmp, dl.qkv_bf16, d_df_qkv, 8, 2560, HIDDEN_SIZE);
+                k_dflash_block_qknorm_rope<<<dim3(8, 18), 128, 0, stream>>>(
+                    d_df_qkv, dl.q_norm, dl.k_norm, d_df_q, d_df_kblk, d_df_vblk, d_ctx_len
+                );
                 k_dflash_sliding_attn<<<dim3(8, 16), 128, 0, stream>>>(
                     d_df_q, d_df_k_cache[l], d_df_v_cache[l], d_df_kblk, d_df_vblk, d_df_tmp, d_ctx_len
                 );
                 launch_bf16_gemm<8>(d_df_tmp, dl.o_bf16, d_df_h, 8, HIDDEN_SIZE, HIDDEN_SIZE);
-            }
-            // Attention grouped conv finish + residual add + post_attention_layernorm
-            k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 1, 8);
-            k_add_plain_rmsnorm_2048<<<8, 256, 0, stream>>>(d_df_tmp, d_df_res, dl.post_norm, d_df_h);
+                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 1, 8);
+                k_add_plain_rmsnorm_2048<<<8, 256, 0, stream>>>(d_df_tmp, d_df_res, dl.post_norm, d_df_h);
 
-            // MLP grouped conv prepare + SwiGLU MLP (+ fused MXFP8 quant when FP8!)
-            launch_bf16_gemm<8>(d_df_h, dl.mconv_proj, d_df_conv_c, 8, 512, HIDDEN_SIZE);
-            if (dflash_use_fp8) {
-                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.mconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s);
-                launch_fp8_gemm<8>(d_df_tmp, dl.gu_fp8_w, dl.gu_fp8_s, d_df_gu, 8, 2 * DFLASH_INTER, HIDDEN_SIZE, true);
-                k_dflash_swiglu<<<dim3(8, DFLASH_INTER / 256), 256, 0, stream>>>(d_df_gu, d_df_act, 8, d_x_mxfp8_w, d_x_mxfp8_s);
-                launch_fp8_gemm<8>(d_df_act, dl.dn_fp8_w, dl.dn_fp8_s, d_df_h, 8, HIDDEN_SIZE, DFLASH_INTER, true);
-            } else {
+                launch_bf16_gemm<8>(d_df_h, dl.mconv_proj, d_df_conv_c, 8, 512, HIDDEN_SIZE);
                 k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.mconv_base, d_df_tmp, 0, 8);
                 launch_bf16_gemm<8>(d_df_tmp, dl.gu_bf16, d_df_gu, 8, 2 * DFLASH_INTER, HIDDEN_SIZE);
                 k_dflash_swiglu<<<dim3(8, DFLASH_INTER / 256), 256, 0, stream>>>(d_df_gu, d_df_act, 8);
                 launch_bf16_gemm<8>(d_df_act, dl.dn_bf16, d_df_h, 8, HIDDEN_SIZE, DFLASH_INTER);
+                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.mconv_base, d_df_tmp, 1, 8);
+                k_add_plain_rmsnorm_2048<<<8, 256, 0, stream>>>(d_df_tmp, d_df_res, next_n, d_df_h);
             }
-            // MLP grouped conv finish + residual add + next layer norm (or final norm)
-            k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.mconv_base, d_df_tmp, 1, 8);
-            const __nv_bfloat16* next_n = (l + 1 < DFLASH_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
-            k_add_plain_rmsnorm_2048<<<8, 256, 0, stream>>>(d_df_tmp, d_df_res, next_n, d_df_h);
         }
 
         // Proposal slots are positions 1..7 (d_df_h + HIDDEN_SIZE)!
@@ -1378,11 +1548,23 @@ struct Qwen4Engine {
         k_dflash_lmhead_topk16_stage2<<<7, 128, 0, stream>>>(
             d_df_part_v, d_df_part_i, d_df_cand_v, d_df_cand_i
         );
-        launch_bf16_gemm<8>(prop_h, df_sel_hproj, d_df_hproj, 7, DFLASH_SEL_RANK, HIDDEN_SIZE);
-        k_dflash2_selector_greedy<<<1, 256, 0, stream>>>(
-            d_df_mask_ids, d_df_cand_i, d_df_cand_v, d_df_hproj,
-            df_sel_pred_cb, df_sel_succ_cb, d_df_block_ids
-        );
+        if (dflash_use_fp8) {
+            launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(DFLASH_SEL_RANK / 16, 4), dim3(128), 0, stream,
+                (const uint8_t*)(d_x_mxfp8_w + HIDDEN_SIZE), (const uint8_t*)(d_x_mxfp8_s + (HIDDEN_SIZE >> 5)),
+                (const uint8_t*)df_sel_hproj_fp8, (const float*)df_sel_hproj_sc,
+                d_df_part, (__nv_bfloat16*)nullptr, 7, DFLASH_SEL_RANK, HIDDEN_SIZE
+            );
+            k_dflash2_selector_greedy<<<1, 512, 0, stream>>>(
+                d_df_mask_ids, d_df_cand_i, d_df_cand_v, nullptr,
+                df_sel_pred_cb, df_sel_succ_cb, d_df_block_ids, d_df_part
+            );
+        } else {
+            launch_bf16_gemm<8>(prop_h, df_sel_hproj, d_df_hproj, 7, DFLASH_SEL_RANK, HIDDEN_SIZE);
+            k_dflash2_selector_greedy<<<1, 512, 0, stream>>>(
+                d_df_mask_ids, d_df_cand_i, d_df_cand_v, d_df_hproj,
+                df_sel_pred_cb, df_sel_succ_cb, d_df_block_ids
+            );
+        }
     }
 
     // Helper: update host-tracked prev2 PLE tokens via pushbuffer immediate (zero host-DMA race!)
@@ -1423,7 +1605,7 @@ struct Qwen4Engine {
 
         auto t0 = std::chrono::high_resolution_clock::now();
         for (int step = 1; step < max_new_tokens; ++step) {
-            if (next_tok == PLE_EOS_TOKEN_ID) break;
+            if (stop_ids.count(next_tok)) break;
             sync_ple_prev2(hist);
             set_pos_async(pos);
             k_set_i64<<<1, 1, 0, stream>>>(d_tok_in, next_tok);
@@ -1504,7 +1686,7 @@ struct Qwen4Engine {
         int pending_pos = 0;
         auto t0 = std::chrono::high_resolution_clock::now();
 
-        while ((int)gen.size() < max_new_tokens && anchor_tok != PLE_EOS_TOKEN_ID) {
+        while ((int)gen.size() < max_new_tokens && !stop_ids.count(anchor_tok)) {
             // Check 4-gram suffix match over [hist..., anchor_tok] (< 2 us!)
             bool did_suffix = false;
             if (use_suffix && hist.size() >= 12) {
@@ -1579,15 +1761,17 @@ struct Qwen4Engine {
             }
             pos += acc_len;
 
+            bool hit_stop = false;
             for (int i = 1; i < acc_len && (int)gen.size() < max_new_tokens; ++i) {
                 gen.push_back(block_toks[i]);
-                if (block_toks[i] == PLE_EOS_TOKEN_ID) break;
+                if (stop_ids.count(block_toks[i])) { hit_stop = true; break; }
             }
-            if ((int)gen.size() < max_new_tokens && (gen.empty() || gen.back() != PLE_EOS_TOKEN_ID)) {
+            if (!hit_stop && (int)gen.size() < max_new_tokens) {
                 gen.push_back(next_anchor);
+                if (stop_ids.count(next_anchor)) hit_stop = true;
             }
 
-            anchor_tok = next_anchor;
+            anchor_tok = hit_stop ? PLE_EOS_TOKEN_ID : next_anchor;
             verify_steps++;
             total_accepted += acc_len;
         }
@@ -1638,91 +1822,113 @@ struct Qwen4Engine {
             const auto& gdn_l = layers[0];
             const auto& qsa_l = layers[3];
             set_pos_async(64);
-            // Prepare valid worklist for layer 0
-            k_tc_bf16_gemm_splitk_b8<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(
-                d_x_in, gdn_l.router, d_router_f32, B, NUM_EXPERTS, HIDDEN_SIZE
+            // Prepare valid worklist for layer 0 (zero-atomic Wave 15!)
+            k_tc_bf16_splitk_noatomic<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(
+                d_x_in, gdn_l.router, d_router_part16, B, NUM_EXPERTS, HIDDEN_SIZE
             );
-            k_moe_topk_and_pack_fast<true><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B);
+            k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(nullptr, d_wl, B, nullptr, d_router_part16);
             int max_slots = std::min(MAX_ACT_SLOTS, B * TOP_K);
             int num_act = 0;
             CUDA_CHECK(cudaMemcpy(&num_act, &d_wl->num_active, sizeof(int), cudaMemcpyDeviceToHost));
 
-            int hc_pp_t = 0;
             double t_hc1 = time_fn([&]() {
-                int p = hc_pp_t; hc_pp_t ^= 1;
-                run_hc_mix<BT>(gdn_l.ahc, B, true, p);
-                k_hc_combine_and_norm_injf32<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, d_block_out, d_hc_inj_f32[p], gdn_l.mhc.norm, d_hyper_norm);
+                run_hc_mix<BT>(gdn_l.ahc, B, true);
+                k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
+                    d_hyper, d_out_part8, nullptr, d_hc_inj_part32, gdn_l.mhc.norm, d_hyper_norm,
+                    hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr
+                );
             });
             double t_gdn_proj = time_fn([&]() {
-                launch_mxfp8_gemm<BT>(d_x_in, gdn_l.gdn_qkvz_w, gdn_l.gdn_qkvz_s, d_qkvz, B, 12288, HIDDEN_SIZE);
-                launch_bf16_gemm<BT>(d_x_in, gdn_l.gdn_ba_w, d_ba, B, 64, HIDDEN_SIZE);
-                launch_mxfp8_gemm<BT>(d_core_out, gdn_l.gdn_out_w, gdn_l.gdn_out_s, d_block_out, B, HIDDEN_SIZE, GDN_VAL_DIM, BT > 1);
+                k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE);
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<1024>, dim3(12288 / 16, 2), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    gdn_l.gdn_qkvz_w, gdn_l.gdn_qkvz_s, d_qkvz_part, (__nv_bfloat16*)nullptr, B, 12288, HIDDEN_SIZE
+                );
+                k_tc_bf16_splitk_noatomic<<<dim3(4, 16), 32, 0, stream>>>(d_x_in, gdn_l.gdn_ba_w, d_ba_part16, B, 64, HIDDEN_SIZE);
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 8), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    gdn_l.gdn_out_w, gdn_l.gdn_out_s, d_out_part8, (__nv_bfloat16*)nullptr, B, HIDDEN_SIZE, GDN_VAL_DIM
+                );
             });
             double t_gdn_core = time_fn([&]() {
-                k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, gdn_l.gdn_conv, d_gdn_conv_state[0], (BT > 1) ? nullptr : d_gdn_conv_state[0], nullptr, B, (BT > 1) ? 0 : B, nullptr);
-                k_fused_gdn_recurrent_v2<<<dim3(32, 16), 64, 0, stream>>>(d_qkvz, d_ba, gdn_l.gdn_neg_A, gdn_l.gdn_dt_bias, d_gdn_state[0], (BT > 1) ? nullptr : d_gdn_state[0], nullptr, d_core_out, B);
-                k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, d_qkvz, gdn_l.gdn_norm);
+                k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, gdn_l.gdn_conv, d_gdn_conv_state[0], (BT > 1) ? nullptr : d_gdn_conv_state[0], nullptr, B, (BT > 1) ? 0 : B, nullptr, d_qkvz_part);
+                k_fused_gdn_recurrent_v2<<<dim3(32, 16), 64, 0, stream>>>(d_qkvz, nullptr, gdn_l.gdn_neg_A, gdn_l.gdn_dt_bias, d_gdn_state[0], (BT > 1) ? nullptr : d_gdn_state[0], nullptr, d_core_out, B, d_ba_part16, nullptr);
+                k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, nullptr, gdn_l.gdn_norm, d_x_mxfp8_w, d_x_mxfp8_s, d_qkvz_part);
             });
             double t_qsa_proj = time_fn([&]() {
-                launch_mxfp8_gemm<BT>(d_x_in, qsa_l.attn_qkv_w, qsa_l.attn_qkv_s, d_qkvz, B, 9216, HIDDEN_SIZE);
-                launch_mxfp8_gemm<BT>(d_core_out, qsa_l.attn_o_w, qsa_l.attn_o_s, d_block_out, B, HIDDEN_SIZE, ATTN_Q_DIM);
+                k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE);
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(9216 / 16, 4), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    qsa_l.attn_qkv_w, qsa_l.attn_qkv_s, d_qkvz_part, (__nv_bfloat16*)nullptr, B, 9216, HIDDEN_SIZE
+                );
+                launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 8), dim3(128), 0, stream,
+                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                    qsa_l.attn_o_w, qsa_l.attn_o_s, d_out_part8, (__nv_bfloat16*)nullptr, B, HIDDEN_SIZE, ATTN_Q_DIM
+                );
             });
             double t_qsa_attn = time_fn([&]() {
-                k_qsa_qknorm_rope_kvappend<<<dim3(B, 18), 256, 0, stream>>>(d_qkvz, qsa_l.attn_q_norm, qsa_l.attn_k_norm, d_q_rot, d_attn_gate, d_k_cache[0], d_v_cache[0], d_pos);
-                k_qsa_attention_and_gate<<<dim3(B, 16), 256, 0, stream>>>(d_q_rot, d_attn_gate, d_k_cache[0], d_v_cache[0], d_core_out, d_pos);
+                k_qsa_qknorm_rope_kvappend<<<dim3(B, 18), 256, 0, stream>>>(nullptr, qsa_l.attn_q_norm, qsa_l.attn_k_norm, d_q_rot, d_attn_gate, d_k_cache[0], d_v_cache[0], d_pos, d_qkvz_part);
+                k_qsa_attention_and_gate<<<dim3(B, 16), 256, 0, stream>>>(d_q_rot, d_attn_gate, d_k_cache[0], d_v_cache[0], d_core_out, d_pos, d_x_mxfp8_w, d_x_mxfp8_s);
             });
             double t_moe_route = time_fn([&]() {
-                k_tc_bf16_gemm_splitk_b8<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(d_x_in, gdn_l.router, d_router_f32, B, NUM_EXPERTS, HIDDEN_SIZE);
-                k_moe_topk_and_pack_fast<true><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B);
+                k_tc_bf16_splitk_noatomic<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(d_x_in, gdn_l.router, d_router_part16, B, NUM_EXPERTS, HIDDEN_SIZE);
+                k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(nullptr, d_wl, B, nullptr, d_router_part16);
             });
             double t_moe_gu = time_fn([&]() {
                 k_nvfp4_moe_gate_up_silu_fast<4><<<dim3(max_slots, MOE_INTER / 4), 128, 0, stream>>>(d_x_in, d_wl, gdn_l.gu_w, gdn_l.gu_s, gdn_l.gu_s2, d_moe_inter);
             });
             double t_moe_dn = time_fn([&]() {
-                CUDA_CHECK(cudaMemsetAsync(d_moe_out_f32, 0, (size_t)B * HIDDEN_SIZE * sizeof(float), stream));
-                k_nvfp4_moe_down_scatter_v2<<<dim3(max_slots, HIDDEN_SIZE / 32), 256, 0, stream>>>(d_moe_inter, d_wl, gdn_l.dn_w, gdn_l.dn_s, gdn_l.dn_s2, d_moe_out_f32);
+                k_nvfp4_moe_down_noatomic_scatter_v2<<<dim3(max_slots, HIDDEN_SIZE / 32), 256, 0, stream>>>(d_moe_inter, d_wl, gdn_l.dn_w, gdn_l.dn_s, gdn_l.dn_s2, d_moe_part8);
             });
-            int sh_pp_t = 0;
             double t_shared = time_fn([&]() {
-                if constexpr (BT > 1) {
-                    int p = sh_pp_t; sh_pp_t ^= 1;
-                    k_sh_gu_gate_fused_b8<<<dim3(17, 8), 128, 0, stream>>>(d_x_in, gdn_l.sh_gu, gdn_l.sh_gate, d_sh_gu_f32[p], d_sh_gate_f32[p], d_sh_gu_f32[p^1], d_sh_gate_f32[p^1], B);
-                    k_tc_shared_down_and_merge_fused_b8<<<HIDDEN_SIZE / 32, 64, 0, stream>>>(d_sh_gu_f32[p], gdn_l.sh_down, d_sh_gate_f32[p], d_moe_out_f32, d_block_out, B);
+                if (shared_use_fp8) {
+                    launch_pdl(use_pdl, k_sh_gu_gate_fp8_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
+                        (const __nv_bfloat16*)d_x_in, (const uint8_t*)gdn_l.sh_gu_fp8, (const float*)gdn_l.sh_gu_sc,
+                        gdn_l.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
+                    );
+                    launch_pdl(use_pdl, k_sh_down_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
+                        (const float*)d_sh_gu_part4, (const uint8_t*)gdn_l.sh_down_fp8, (const float*)gdn_l.sh_down_sc,
+                        (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                    );
                 } else {
-                    k_shared_expert_gate_up_silu<1, 4><<<SHARED_INTER / 4, 128, 0, stream>>>(d_x_in, gdn_l.sh_gu, d_sh_inter, 1);
-                    k_tiny_m_splitk_bf16<<<dim3(1, 16), 128, 0, stream>>>(d_x_in, gdn_l.sh_gate, d_sh_gate_f32[0], 1, 1, HIDDEN_SIZE);
-                    k_sh_gate_sig_zero<<<1, 32, 0, stream>>>(d_sh_gate_f32[0], d_sh_gate_sig, 1);
-                    k_shared_down_and_merge_b1_zero<<<HIDDEN_SIZE / 4, 128, 0, stream>>>(d_sh_inter, gdn_l.sh_down, d_sh_gate_sig, d_moe_out_f32, d_block_out);
+                    launch_pdl(use_pdl, k_sh_gu_gate_bf16_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
+                        (const __nv_bfloat16*)d_x_in, gdn_l.sh_gu, gdn_l.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
+                    );
+                    launch_pdl(use_pdl, k_sh_down_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
+                        (const float*)d_sh_gu_part4, gdn_l.sh_down, (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                    );
                 }
             });
-            CUDA_CHECK(cudaMemsetAsync(d_moe_out_f32, 0, MAX_B * HIDDEN_SIZE * sizeof(float), stream));
-            for (int p = 0; p < 2; ++p) {
-                CUDA_CHECK(cudaMemsetAsync(d_hc_down_f32[p], 0, MAX_B * HC_LOWRANK * sizeof(float), stream));
-                CUDA_CHECK(cudaMemsetAsync(d_hc_inj_f32[p],  0, MAX_B * HC_COUNT * sizeof(float), stream));
-                CUDA_CHECK(cudaMemsetAsync(d_sh_gu_f32[p],   0, MAX_B * 2 * SHARED_INTER * sizeof(float), stream));
-                CUDA_CHECK(cudaMemsetAsync(d_sh_gate_f32[p], 0, MAX_B * sizeof(float), stream));
-            }
             double t_full_graph = time_fn([&]() {
                 CUDA_CHECK(cudaGraphLaunch((BT == 1) ? graph_b1 : graph_b8_verify, stream));
             }, 10);
             // Measure LM Head on the REAL final hc_mixer hidden state d_x_in!
             double t_lm = time_fn([&]() {
                 if (target_jmeans_lm) {
-                    k_quant_act_mxfp8_with_norms<<<B, 256, 0, stream>>>(
-                        d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, d_jm_x_hat_norm, d_jm_x_err_norm, d_jm_surv_cnt
+                    k_jm_quant_and_preseed_bf16<<<B, 256, 0, stream>>>(
+                        d_x_in, lm_head,
+                        (BT > 1) ? (const int64_t*)d_df_cand_i : nullptr,
+                        (BT > 1) ? (const int64_t*)d_df_block_ids : nullptr,
+                        d_x_mxfp8_w, d_x_mxfp8_s, d_jm_x_hat_norm, d_jm_x_err_norm,
+                        d_jm_tau_ord, d_jm_tau, d_jm_seed_id, d_jm_surv_cnt, B
                     );
-                    launch_pdl(use_pdl, k_tc_lmhead_jmeans_stage1_fp8, dim3(510), dim3(128), 0, stream,
-                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s, lm_head_fp8_w, lm_head_fp8_s,
-                        d_lm_scores_f16, d_lm_part_v, d_lm_part_i, B
-                    );
-                    k_jm_lmhead_seed_exact_bf16<<<B, 256, 0, stream>>>(
-                        d_lm_part_v, d_lm_part_i, d_x_in, lm_head, d_jm_tau, d_jm_seed_id, 510
-                    );
-                    k_jm_lmhead_prune_filter<<<243, 256, 0, stream>>>(
-                        d_lm_scores_f16, d_lm_w_norm, d_lm_fp8_eps,
-                        d_jm_x_hat_norm, d_jm_x_err_norm, d_jm_tau, d_jm_seed_id,
-                        d_jm_surv_ids, d_jm_surv_cnt, B
-                    );
+                    if (jmeans_use_mxfp6) {
+                        launch_pdl(use_pdl, k_tc_lmhead_jmeans_mxfp6_fused, dim3(850), dim3(128), 0, stream,
+                            (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                            (const uint8_t*)d_lm_fp6_lo4, (const uint8_t*)d_lm_fp6_hi2, (const uint8_t*)d_lm_fp6_sc,
+                            (const float*)d_lm_w_norm, (const float*)d_lm_fp6_eps,
+                            (const float*)d_jm_x_hat_norm, (const float*)d_jm_x_err_norm,
+                            d_jm_tau_ord, (const int64_t*)d_jm_seed_id, d_jm_surv_ids, d_jm_surv_cnt, B
+                        );
+                    } else {
+                        launch_pdl(use_pdl, k_tc_lmhead_jmeans_fp8_fused, dim3(850), dim3(128), 0, stream,
+                            (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                            lm_head_fp8_w, lm_head_fp8_s,
+                            (const float*)d_lm_w_norm, (const float*)d_lm_fp8_eps,
+                            (const float*)d_jm_x_hat_norm, (const float*)d_jm_x_err_norm,
+                            d_jm_tau_ord, (const int64_t*)d_jm_seed_id, d_jm_surv_ids, d_jm_surv_cnt, B
+                        );
+                    }
                     k_jm_lmhead_exact_bf16_verify<<<dim3(B, 64), 128, 0, stream>>>(
                         d_x_in, lm_head, d_jm_surv_ids, d_jm_surv_cnt, d_jm_tau, d_jm_seed_id,
                         d_lm_part_v, d_lm_part_i
@@ -1740,12 +1946,9 @@ struct Qwen4Engine {
                     k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE);
                     k_tc_lmhead_argmax_stage1_fp8_noshfl<<<510, 128, 0, stream>>>(d_x_mxfp8_w, d_x_mxfp8_s, lm_head_fp8_w, lm_head_fp8_s, d_lm_part_v, d_lm_part_i, B);
                     k_lm_head_argmax_stage2<<<B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, 510);
-                } else if constexpr (BT > 1) {
+                } else {
                     k_tc_lmhead_argmax_stage1_bf16<<<510, 128, 0, stream>>>(d_x_in, lm_head, d_lm_part_v, d_lm_part_i, B);
                     k_lm_head_argmax_stage2<<<B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, 510);
-                } else {
-                    k_lm_head_argmax_stage1_bf16<1, 4><<<LM_PARTS, 128, 0, stream>>>(d_x_in, lm_head, d_lm_part_v, d_lm_part_i, B);
-                    k_lm_head_argmax_stage2<<<B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_tok_out, nullptr, B, LM_PARTS);
                 }
             });
             int jm_match = 0;
@@ -1768,56 +1971,68 @@ struct Qwen4Engine {
             }
 
             // TRUE COLD 40-LAYER COMPONENT PROFILER (cycles all 40 layers' real weights -> ZERO L2 cheating!)
-            // First capture real active worklists for all 40 layers from d_x_in (representative routing!)
-            // Clear ping-pong slots before cold loops
-            for (int p = 0; p < 2; ++p) {
-                CUDA_CHECK(cudaMemsetAsync(d_hc_down_f32[p], 0, MAX_B * HC_LOWRANK * sizeof(float), stream));
-                CUDA_CHECK(cudaMemsetAsync(d_hc_inj_f32[p],  0, MAX_B * HC_COUNT * sizeof(float), stream));
-                CUDA_CHECK(cudaMemsetAsync(d_sh_gu_f32[p],   0, MAX_B * 2 * SHARED_INTER * sizeof(float), stream));
-                CUDA_CHECK(cudaMemsetAsync(d_sh_gate_f32[p], 0, MAX_B * sizeof(float), stream));
-            }
             double c_hc = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    run_hc_mix<BT>(layers[l].ahc, B, true, 0);
-                    k_hc_combine_and_norm_injf32<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, d_block_out, d_hc_inj_f32[0], layers[l].mhc.norm, d_hyper_norm);
-                    run_hc_mix<BT>(layers[l].mhc, B, true, 1);
-                    k_hc_combine_and_norm_injf32<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, d_block_out, d_hc_inj_f32[1], layers[l].ahc.norm, d_hyper_norm);
+                    run_hc_mix<BT>(layers[l].ahc, B, true);
+                    k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, d_out_part8, nullptr, d_hc_inj_part32, layers[l].mhc.norm, d_hyper_norm,
+                        hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr
+                    );
+                    run_hc_mix<BT>(layers[l].mhc, B, true);
+                    k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, d_out_part8, nullptr, d_hc_inj_part32, layers[l].ahc.norm, d_hyper_norm,
+                        hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr
+                    );
                 }
             }, 3);
             double c_gdn_p = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     if (layers[l].is_full_attn) continue;
-                    launch_mxfp8_gemm<BT>(d_x_in, layers[l].gdn_qkvz_w, layers[l].gdn_qkvz_s, d_qkvz, B, 12288, HIDDEN_SIZE);
-                    launch_bf16_gemm<BT>(d_x_in, layers[l].gdn_ba_w, d_ba, B, 64, HIDDEN_SIZE);
-                    launch_mxfp8_gemm<BT>(d_core_out, layers[l].gdn_out_w, layers[l].gdn_out_s, d_block_out, B, HIDDEN_SIZE, GDN_VAL_DIM, BT > 1);
+                    k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE);
+                    launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<1024>, dim3(12288 / 16, 2), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        layers[l].gdn_qkvz_w, layers[l].gdn_qkvz_s, d_qkvz_part, (__nv_bfloat16*)nullptr, B, 12288, HIDDEN_SIZE
+                    );
+                    k_tc_bf16_splitk_noatomic<<<dim3(4, 16), 32, 0, stream>>>(d_x_in, layers[l].gdn_ba_w, d_ba_part16, B, 64, HIDDEN_SIZE);
+                    launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 8), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        layers[l].gdn_out_w, layers[l].gdn_out_s, d_out_part8, (__nv_bfloat16*)nullptr, B, HIDDEN_SIZE, GDN_VAL_DIM
+                    );
                 }
             }, 3);
             double c_gdn_c = time_fn([&]() {
                 int gi = 0;
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     if (layers[l].is_full_attn) continue;
-                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, layers[l].gdn_conv, d_gdn_conv_state[gi], (BT > 1) ? nullptr : d_gdn_conv_state[gi], nullptr, B, (BT > 1) ? 0 : B, nullptr);
-                    k_fused_gdn_recurrent_v2<<<dim3(32, 16), 64, 0, stream>>>(d_qkvz, d_ba, layers[l].gdn_neg_A, layers[l].gdn_dt_bias, d_gdn_state[gi], (BT > 1) ? nullptr : d_gdn_state[gi], nullptr, d_core_out, B);
-                    k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, d_qkvz, layers[l].gdn_norm);
+                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, layers[l].gdn_conv, d_gdn_conv_state[gi], (BT > 1) ? nullptr : d_gdn_conv_state[gi], nullptr, B, (BT > 1) ? 0 : B, nullptr, d_qkvz_part);
+                    k_fused_gdn_recurrent_v2<<<dim3(32, 16), 64, 0, stream>>>(d_qkvz, nullptr, layers[l].gdn_neg_A, layers[l].gdn_dt_bias, d_gdn_state[gi], (BT > 1) ? nullptr : d_gdn_state[gi], nullptr, d_core_out, B, d_ba_part16, nullptr);
+                    k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, nullptr, layers[l].gdn_norm, d_x_mxfp8_w, d_x_mxfp8_s, d_qkvz_part);
                     gi++;
                 }
             }, 3);
             double c_qsa_p = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     if (!layers[l].is_full_attn) continue;
-                    launch_mxfp8_gemm<BT>(d_x_in, layers[l].attn_qkv_w, layers[l].attn_qkv_s, d_qkvz, B, 9216, HIDDEN_SIZE);
-                    launch_mxfp8_gemm<BT>(d_core_out, layers[l].attn_o_w, layers[l].attn_o_s, d_block_out, B, HIDDEN_SIZE, ATTN_Q_DIM);
+                    k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_x_mxfp8_w, d_x_mxfp8_s, HIDDEN_SIZE);
+                    launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(9216 / 16, 4), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        layers[l].attn_qkv_w, layers[l].attn_qkv_s, d_qkvz_part, (__nv_bfloat16*)nullptr, B, 9216, HIDDEN_SIZE
+                    );
+                    launch_pdl(use_pdl, k_tc_mxfp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 8), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        layers[l].attn_o_w, layers[l].attn_o_s, d_out_part8, (__nv_bfloat16*)nullptr, B, HIDDEN_SIZE, ATTN_Q_DIM
+                    );
                 }
             }, 3);
             double c_moe_r = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    k_tc_bf16_gemm_splitk_b8<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(d_x_in, layers[l].router, d_router_f32, B, NUM_EXPERTS, HIDDEN_SIZE);
-                    k_moe_topk_and_pack_fast<true><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B);
+                    k_tc_bf16_splitk_noatomic<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(d_x_in, layers[l].router, d_router_part16, B, NUM_EXPERTS, HIDDEN_SIZE);
+                    k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(nullptr, d_wl, B, nullptr, d_router_part16);
                 }
             }, 3);
             // Re-seed d_wl with layer 0's worklist
-            k_tc_bf16_gemm_splitk_b8<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(d_x_in, gdn_l.router, d_router_f32, B, NUM_EXPERTS, HIDDEN_SIZE);
-            k_moe_topk_and_pack_fast<true><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B);
+            k_tc_bf16_splitk_noatomic<<<dim3(NUM_EXPERTS / 16, 16), 32, 0, stream>>>(d_x_in, gdn_l.router, d_router_part16, B, NUM_EXPERTS, HIDDEN_SIZE);
+            k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(nullptr, d_wl, B, nullptr, d_router_part16);
             double c_moe_gu = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     k_nvfp4_moe_gate_up_silu_fast<4><<<dim3(max_slots, MOE_INTER / 4), 128, 0, stream>>>(d_x_in, d_wl, layers[l].gu_w, layers[l].gu_s, layers[l].gu_s2, d_moe_inter);
@@ -1825,28 +2040,36 @@ struct Qwen4Engine {
             }, 3);
             double c_moe_dn = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    if ((l & 3) == 0) CUDA_CHECK(cudaMemsetAsync(d_moe_out_f32, 0, (size_t)B * HIDDEN_SIZE * sizeof(float), stream));
-                    k_nvfp4_moe_down_scatter_v2<<<dim3(max_slots, HIDDEN_SIZE / 32), 256, 0, stream>>>(d_moe_inter, d_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, d_moe_out_f32);
+                    k_nvfp4_moe_down_noatomic_scatter_v2<<<dim3(max_slots, HIDDEN_SIZE / 32), 256, 0, stream>>>(d_moe_inter, d_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, d_moe_part8);
                 }
             }, 3);
-            CUDA_CHECK(cudaMemsetAsync(d_moe_out_f32, 0, MAX_B * HIDDEN_SIZE * sizeof(float), stream));
             double c_sh = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    int p = l & 1;
-                    if constexpr (BT > 1) {
-                        k_sh_gu_gate_fused_b8<<<dim3(17, 8), 128, 0, stream>>>(d_x_in, layers[l].sh_gu, layers[l].sh_gate, d_sh_gu_f32[p], d_sh_gate_f32[p], d_sh_gu_f32[p^1], d_sh_gate_f32[p^1], B);
-                        k_tc_shared_down_and_merge_fused_b8<<<HIDDEN_SIZE / 32, 64, 0, stream>>>(d_sh_gu_f32[p], layers[l].sh_down, d_sh_gate_f32[p], d_moe_out_f32, d_block_out, B);
+                    if (shared_use_fp8) {
+                        launch_pdl(use_pdl, k_sh_gu_gate_fp8_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
+                            (const __nv_bfloat16*)d_x_in, (const uint8_t*)layers[l].sh_gu_fp8, (const float*)layers[l].sh_gu_sc,
+                            layers[l].sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
+                        );
+                        launch_pdl(use_pdl, k_sh_down_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
+                            (const float*)d_sh_gu_part4, (const uint8_t*)layers[l].sh_down_fp8, (const float*)layers[l].sh_down_sc,
+                            (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                        );
                     } else {
-                        k_shared_expert_gate_up_silu<1, 4><<<SHARED_INTER / 4, 128, 0, stream>>>(d_x_in, layers[l].sh_gu, d_sh_inter, 1);
-                        k_tiny_m_splitk_bf16<<<dim3(1, 16), 128, 0, stream>>>(d_x_in, layers[l].sh_gate, d_sh_gate_f32[0], 1, 1, HIDDEN_SIZE);
-                        k_sh_gate_sig_zero<<<1, 32, 0, stream>>>(d_sh_gate_f32[0], d_sh_gate_sig, 1);
-                        k_shared_down_and_merge_b1_zero<<<HIDDEN_SIZE / 4, 128, 0, stream>>>(d_sh_inter, layers[l].sh_down, d_sh_gate_sig, d_moe_out_f32, d_block_out);
+                        launch_pdl(use_pdl, k_sh_gu_gate_bf16_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
+                            (const __nv_bfloat16*)d_x_in, layers[l].sh_gu, layers[l].sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
+                        );
+                        launch_pdl(use_pdl, k_sh_down_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
+                            (const float*)d_sh_gu_part4, layers[l].sh_down, (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                        );
                     }
                 }
             }, 3);
 
-            printf("\n=== PROFILE %s (B=%d, active_experts_L0=%d) — L2-warm vs TRUE COLD GDDR7 ===\n", label, B, num_act);
-            printf("  HC (80x):       warm %6.3f ms | COLD %6.3f ms  (684 MB -> %.0f GB/s)\n", t_hc1 * 80.0, c_hc, 684.0 / c_hc);
+            double hc_mb = hc_use_fp8 ? 342.0 : 684.0;
+            double sh_mb = shared_use_fp8 ? 120.0 : 252.0;
+            printf("\n=== PROFILE %s (B=%d, active_experts_L0=%d, hc=%s, sh=%s) — L2-warm vs TRUE COLD GDDR7 ===\n",
+                   label, B, num_act, hc_use_fp8 ? "FP8" : "BF16", shared_use_fp8 ? "FP8" : "BF16");
+            printf("  HC (80x):       warm %6.3f ms | COLD %6.3f ms  (%.0f MB -> %.0f GB/s)\n", t_hc1 * 80.0, c_hc, hc_mb, hc_mb / c_hc);
             printf("  GDN proj (30x): warm %6.3f ms | COLD %6.3f ms  (1015 MB -> %.0f GB/s)\n", t_gdn_proj * 30, c_gdn_p, 1015.0 / c_gdn_p);
             printf("  GDN core (30x): warm %6.3f ms | COLD %6.3f ms\n", t_gdn_core * 30, c_gdn_c);
             printf("  QSA proj (10x): warm %6.3f ms | COLD %6.3f ms  (273 MB -> %.0f GB/s)\n", t_qsa_proj * 10, c_qsa_p, 273.0 / c_qsa_p);
@@ -1854,12 +2077,12 @@ struct Qwen4Engine {
             printf("  MoE route(40x): warm %6.3f ms | COLD %6.3f ms\n", t_moe_route * 40, c_moe_r);
             printf("  MoE GU   (40x): warm %6.3f ms | COLD %6.3f ms  (%.0f MB -> %.0f GB/s)\n", t_moe_gu * 40, c_moe_gu, 40.0 * num_act * 1.18, (40.0 * num_act * 1.18) / c_moe_gu);
             printf("  MoE Down (40x): warm %6.3f ms | COLD %6.3f ms  (%.0f MB -> %.0f GB/s)\n", t_moe_dn * 40, c_moe_dn, 40.0 * num_act * 0.59, (40.0 * num_act * 0.59) / c_moe_dn);
-            printf("  Shared   (40x): warm %6.3f ms | COLD %6.3f ms  (252 MB -> %.0f GB/s)\n", t_shared * 40, c_sh, 252.0 / c_sh);
-            double lm_mb = target_nvfp4_lm ? 286.1 : ((target_fp8_lm || target_jmeans_lm) ? 508.6 : 1017.1);
+            printf("  Shared   (40x): warm %6.3f ms | COLD %6.3f ms  (%.0f MB -> %.0f GB/s)\n", t_shared * 40, c_sh, sh_mb, sh_mb / c_sh);
+            double lm_mb = target_nvfp4_lm ? 286.1 : (target_jmeans_lm ? (jmeans_use_mxfp6 ? 397.3 : 508.6) : (target_fp8_lm ? 508.6 : 1017.1));
             printf("  LM Head  (1x):  COLD %6.3f ms                 (%.0f MB -> %.0f GB/s)\n", t_lm, lm_mb, lm_mb / t_lm);
             if (target_jmeans_lm) {
-                printf("  jmeans Exact:   %d/%d bit-exact vs BF16 | avg_survivors = %.1f / %d (%.3f%% pruned!)\n",
-                       jm_match, B, jm_avg_surv, VOCAB_SIZE, 100.0 * (1.0 - jm_avg_surv / VOCAB_SIZE));
+                printf("  jmeans Exact:   %d/%d bit-exact vs BF16 (%s) | avg_survivors = %.1f / %d (%.3f%% pruned!)\n",
+                       jm_match, B, jmeans_use_mxfp6 ? "MXFP6" : "FP8", jm_avg_surv, VOCAB_SIZE, 100.0 * (1.0 - jm_avg_surv / VOCAB_SIZE));
             }
             double c_sum = c_hc + c_gdn_p + c_gdn_c + c_qsa_p + t_qsa_attn * 10 + c_moe_r + c_moe_gu + c_moe_dn + c_sh + t_lm;
             printf("  COLD SUM:            %6.3f ms | FULL GRAPH: %6.3f ms (%.1f steps/s)\n", c_sum, t_full_graph, 1000.0 / t_full_graph);
@@ -1887,9 +2110,11 @@ struct Qwen4Engine {
             }
             k_dflash_lmhead_topk16_stage2<<<7, 128, 0, stream>>>(d_df_part_v, d_df_part_i, d_df_cand_v, d_df_cand_i);
         });
-        printf("\n=== PROFILE DFLASH2 CUDA GRAPHS (fp8=%d, nvfp4_lm=%d, df_vocab=%d, pdl=%d, l2pin=%d, tgt_lm=%s) ===\n",
-               (int)dflash_use_fp8, (int)dflash_nvfp4_lm, df_vocab_limit, (int)use_pdl, (int)use_l2_pin,
-               target_jmeans_lm ? "jmeans-EXACT-BF16" : (target_nvfp4_lm ? "NVFP4" : (target_fp8_lm ? "FP8" : "BF16")));
+        printf("\n=== PROFILE DFLASH2 CUDA GRAPHS (fp8=%d, nvfp4_lm=%d, df_vocab=%d, pdl=%d, hc=%s, sh=%s, tgt_lm=%s) ===\n",
+               (int)dflash_use_fp8, (int)dflash_nvfp4_lm, df_vocab_limit, (int)use_pdl,
+               hc_use_fp8 ? "FP8" : "BF16", shared_use_fp8 ? "FP8" : "BF16",
+               target_jmeans_lm ? (jmeans_use_mxfp6 ? "jmeans-MXFP6-EXACT-BF16" : "jmeans-FP8-EXACT-BF16")
+                                : (target_nvfp4_lm ? "NVFP4" : (target_fp8_lm ? "FP8" : "BF16")));
         printf("  ingest_only(5): %6.3f ms\n", t_df_ctx_only);
         printf("  commit+rb(5):   %6.3f ms\n", t_df_ctx_rb);
         printf("  draft_block:    %6.3f ms (of which lmhead_topk16 = %.3f ms)\n", t_df_draft, t_df_lm);
@@ -1906,31 +2131,45 @@ int main(int argc, char** argv) {
     std::string target_q4b = "/root/models/qwen4_gpu.q4b";
     std::string dflash_q4b = "/root/models/dflash2.q4b";
     std::string raw_dir    = "/root/models/qwen4_nvfp4";
-    std::string mode       = "both";
-    std::string ids_str    = "9707,1879"; // default "Hello world"
-    std::string ids_list   = "";          // optional semicolon-separated list of prompts (single model load!)
-    int max_new            = 128;
-    bool df_bf16           = false;
-    bool df_fp8_lm         = false;
-    bool fp8_lmhead        = false;
-    bool nvfp4_lmhead      = false;
-    bool jmeans_lmhead     = false;
-    int  df_vocab          = 49152;
-    bool no_pdl            = false;
-    bool l2pin             = false;
-    bool do_profile        = false;
+    std::string mode         = "both";
+    std::string ids_str      = "9707,1879"; // default "Hello world"
+    std::string ids_list     = "";          // optional semicolon-separated list of prompts (single model load!)
+    std::string prompts_file = "";          // optional newline-separated comma-delimited prompt token IDs file!
+    std::string stop_ids_str = "";          // optional comma-separated extra stop token IDs
+    int max_new              = 128;
+    bool df_bf16             = false;
+    bool df_fp8_lm           = false;
+    bool fp8_lmhead          = false;
+    bool nvfp4_lmhead        = false;
+    bool jmeans_lmhead       = false;
+    bool jmeans_fp8          = false;
+    bool dense_bf16          = false;
+    bool hc_bf16             = false;
+    bool shared_bf16         = false;
+    bool quiet               = false;
+    int  df_vocab            = 32768;
+    bool no_pdl              = false;
+    bool l2pin               = false;
+    bool do_profile          = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--ids" && i + 1 < argc) ids_str = argv[++i];
         else if (a == "--ids-list" && i + 1 < argc) ids_list = argv[++i];
+        else if (a == "--prompts-file" && i + 1 < argc) prompts_file = argv[++i];
+        else if (a == "--stop-ids" && i + 1 < argc) stop_ids_str = argv[++i];
         else if (a == "--max-new" && i + 1 < argc) max_new = atoi(argv[++i]);
         else if (a == "--df-bf16") df_bf16 = true;
         else if (a == "--df-fp8-lm") df_fp8_lm = true;
         else if (a == "--fp8-lmhead") fp8_lmhead = true;
         else if (a == "--nvfp4-lmhead") nvfp4_lmhead = true;
         else if (a == "--jmeans-lmhead") jmeans_lmhead = true;
+        else if (a == "--jmeans-fp8") jmeans_fp8 = true;
+        else if (a == "--dense-bf16") { dense_bf16 = true; hc_bf16 = true; shared_bf16 = true; }
+        else if (a == "--hc-bf16") hc_bf16 = true;
+        else if (a == "--shared-bf16") shared_bf16 = true;
+        else if (a == "--quiet") quiet = true;
         else if (a == "--df-vocab" && i + 1 < argc) df_vocab = atoi(argv[++i]);
         else if (a == "--no-pdl") no_pdl = true;
         else if (a == "--no-l2pin") l2pin = false;
@@ -1949,7 +2188,15 @@ int main(int argc, char** argv) {
     };
 
     std::vector<std::vector<int64_t>> prompts;
-    if (!ids_list.empty()) {
+    if (!prompts_file.empty()) {
+        std::ifstream fin(prompts_file);
+        if (!fin) { perror(("open " + prompts_file).c_str()); return 1; }
+        std::string line;
+        while (std::getline(fin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) prompts.push_back(parse_ids(line));
+        }
+    } else if (!ids_list.empty()) {
         std::stringstream ss(ids_list);
         std::string part;
         while (std::getline(ss, part, ';')) {
@@ -1960,14 +2207,22 @@ int main(int argc, char** argv) {
     }
 
     Qwen4Engine eng;
-    eng.dflash_use_fp8  = !df_bf16;
-    eng.dflash_nvfp4_lm = !df_fp8_lm;
+    eng.dflash_use_fp8   = !df_bf16;
+    eng.dflash_nvfp4_lm  = !df_fp8_lm;
     eng.target_fp8_lm    = fp8_lmhead;
     eng.target_nvfp4_lm  = nvfp4_lmhead;
     eng.target_jmeans_lm = jmeans_lmhead;
-    eng.df_vocab_limit  = df_vocab;
-    eng.use_pdl         = !no_pdl;
-    eng.use_l2_pin      = l2pin;
+    eng.jmeans_use_mxfp6 = !jmeans_fp8;
+    eng.hc_use_fp8       = !hc_bf16;
+    eng.shared_use_fp8   = !shared_bf16;
+    eng.df_vocab_limit   = df_vocab;
+    eng.use_pdl          = !no_pdl;
+    eng.use_l2_pin       = l2pin;
+    eng.quiet_mode       = quiet;
+    if (!stop_ids_str.empty()) {
+        for (int64_t sid : parse_ids(stop_ids_str)) eng.stop_ids.insert(sid);
+    }
+    (void)dense_bf16;
     eng.init(target_q4b, dflash_q4b, raw_dir);
 
     if (do_profile) {
@@ -1987,8 +2242,11 @@ int main(int argc, char** argv) {
         if (mode == "nospec" || mode == "both" || mode == "all") {
             double tps = 0.0;
             auto out = eng.generate_nospec(prompt_ids, max_new, tps);
-            printf("[NOSPEC]  %zu tokens | %.1f tok/s | first 24 ids:", out.size(), tps);
-            for (size_t i = 0; i < std::min<size_t>(24, out.size()); ++i) printf(" %lld", (long long)out[i]);
+            printf("[NOSPEC]  %zu tokens | %.1f tok/s", out.size(), tps);
+            if (!eng.quiet_mode) {
+                printf(" | first 24 ids:");
+                for (size_t i = 0; i < std::min<size_t>(24, out.size()); ++i) printf(" %lld", (long long)out[i]);
+            }
             printf("\nALL_NOSPEC_IDS:");
             for (size_t i = 0; i < out.size(); ++i) printf("%s%lld", i ? "," : "", (long long)out[i]);
             printf("\n");
@@ -1998,8 +2256,11 @@ int main(int argc, char** argv) {
         if (mode == "dflash2" || mode == "both" || mode == "all") {
             double tps = 0.0, al = 0.0;
             auto out = eng.generate_dflash2(prompt_ids, max_new, tps, al, false);
-            printf("[DFLASH2] %zu tokens | %.1f tok/s | avg_accept=%.3f | first 24 ids:", out.size(), tps, al);
-            for (size_t i = 0; i < std::min<size_t>(24, out.size()); ++i) printf(" %lld", (long long)out[i]);
+            printf("[DFLASH2] %zu tokens | %.1f tok/s | avg_accept=%.3f", out.size(), tps, al);
+            if (!eng.quiet_mode) {
+                printf(" | first 24 ids:");
+                for (size_t i = 0; i < std::min<size_t>(24, out.size()); ++i) printf(" %lld", (long long)out[i]);
+            }
             printf("\nALL_DFLASH2_IDS:");
             for (size_t i = 0; i < out.size(); ++i) printf("%s%lld", i ? "," : "", (long long)out[i]);
             printf("\n");
@@ -2010,8 +2271,11 @@ int main(int argc, char** argv) {
             double tps = 0.0, al = 0.0;
             int sh = 0, st = 0;
             auto out = eng.generate_dflash2(prompt_ids, max_new, tps, al, true, &sh, &st);
-            printf("[HYBRID]  %zu tokens | %.1f tok/s | avg_accept=%.3f | suffix_hits=%d/%d | first 24 ids:", out.size(), tps, al, sh, st);
-            for (size_t i = 0; i < std::min<size_t>(24, out.size()); ++i) printf(" %lld", (long long)out[i]);
+            printf("[HYBRID]  %zu tokens | %.1f tok/s | avg_accept=%.3f | suffix_hits=%d/%d", out.size(), tps, al, sh, st);
+            if (!eng.quiet_mode) {
+                printf(" | first 24 ids:");
+                for (size_t i = 0; i < std::min<size_t>(24, out.size()); ++i) printf(" %lld", (long long)out[i]);
+            }
             printf("\nALL_HYBRID_IDS:");
             for (size_t i = 0; i < out.size(); ++i) printf("%s%lld", i ? "," : "", (long long)out[i]);
             printf("\n");

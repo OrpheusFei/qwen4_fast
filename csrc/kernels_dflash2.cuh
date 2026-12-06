@@ -15,25 +15,48 @@ namespace q4 {
 //    Grid: (B), Block: (256)
 // ============================================================================
 __global__ void k_plain_rmsnorm_2048(
-    const __nv_bfloat16* __restrict__ x,      // [B, 2048]
+    const __nv_bfloat16* __restrict__ x,      // [B, 2048] (ignored if x_part10 != nullptr)
     const __nv_bfloat16* __restrict__ weight, // [2048]
-    __nv_bfloat16* __restrict__ out           // [B, 2048]
+    __nv_bfloat16* __restrict__ out,          // [B, 2048]
+    uint8_t* __restrict__ out_mxfp8_w = nullptr, // optional inline MXFP8 [B, 2048]
+    uint8_t* __restrict__ out_mxfp8_s = nullptr, // optional inline MXFP8 scales [B, 64]
+    const float* __restrict__ x_part10 = nullptr // optional [B, 2048, 10] FP32 from 10-split df_fc!
 ) {
     int b = blockIdx.x;
     int tid = threadIdx.x; // 0..255 -> 8 elems each
-    const uint4 xv = reinterpret_cast<const uint4*>(x + (size_t)b * HIDDEN_SIZE)[tid];
     const uint4 wv = reinterpret_cast<const uint4*>(weight)[tid];
-    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
 
     float xf[8], wf[8], sq = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float2 fx = __bfloat1622float2(x2[j]);
-        float2 fw = __bfloat1622float2(w2[j]);
-        xf[2*j] = fx.x; xf[2*j+1] = fx.y;
-        wf[2*j] = fw.x; wf[2*j+1] = fw.y;
-        sq = fmaf(fx.x, fx.x, fmaf(fx.y, fx.y, sq));
+    if (x_part10 != nullptr) {
+        const float2* pp = reinterpret_cast<const float2*>(x_part10 + ((size_t)b * HIDDEN_SIZE + tid * 8) * 10);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 5; ++p) {
+                float2 f = pp[j * 5 + p];
+                s += f.x + f.y;
+            }
+            xf[j] = __bfloat162float(__float2bfloat16(s));
+            sq = fmaf(xf[j], xf[j], sq);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fw = __bfloat1622float2(w2[j]);
+            wf[2*j] = fw.x; wf[2*j+1] = fw.y;
+        }
+    } else {
+        const uint4 xv = reinterpret_cast<const uint4*>(x + (size_t)b * HIDDEN_SIZE)[tid];
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __bfloat1622float2(x2[j]);
+            float2 fw = __bfloat1622float2(w2[j]);
+            xf[2*j] = fx.x; xf[2*j+1] = fx.y;
+            wf[2*j] = fw.x; wf[2*j+1] = fw.y;
+            sq = fmaf(fx.x, fx.x, fmaf(fx.y, fx.y, sq));
+        }
     }
     sq = warp_reduce_sum(sq);
     __shared__ float smem[8];
@@ -49,11 +72,18 @@ __global__ void k_plain_rmsnorm_2048(
 
     uint4 ov;
     __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+    float qf[8];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         o2[j] = __floats2bfloat162_rn(xf[2*j] * inv * wf[2*j], xf[2*j+1] * inv * wf[2*j+1]);
+        float2 qr = __bfloat1622float2(o2[j]);
+        qf[2*j] = qr.x; qf[2*j+1] = qr.y;
     }
     reinterpret_cast<uint4*>(out + (size_t)b * HIDDEN_SIZE)[tid] = ov;
+    if (out_mxfp8_w != nullptr) {
+        subwarp4_store_mxfp8(qf, out_mxfp8_w, out_mxfp8_s, (size_t)b * HIDDEN_SIZE + tid * 8, tid);
+        PDL_LAUNCH_DEPENDENTS();
+    }
 }
 
 __global__ void k_add_plain_rmsnorm_2048(
