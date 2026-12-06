@@ -33,11 +33,13 @@ def align64(x: int) -> int:
 
 
 class Q4BWriter:
+    HEADER_RESERVE = 512 * 1024  # 512 KB reserved header (fits >2,700 tensors, 0 tmp file!)
+
     def __init__(self, out_path: str):
         self.out_path = out_path
-        self.entries = []  # (name, dtype_code, shape, bytes_obj or (file, offset, nbytes))
-        self.tmp_path = out_path + ".data.tmp"
-        self.f_data = open(self.tmp_path, "wb")
+        self.entries = []
+        self.f_out = open(out_path, "wb")
+        self.f_out.write(b"\x00" * self.HEADER_RESERVE)
         self.cur_off = 0
 
     def add_tensor(self, name: str, t: torch.Tensor):
@@ -48,39 +50,28 @@ class Q4BWriter:
         nbytes = len(raw)
         off = align64(self.cur_off)
         if off > self.cur_off:
-            self.f_data.write(b"\x00" * (off - self.cur_off))
-        self.f_data.write(raw)
+            self.f_out.write(b"\x00" * (off - self.cur_off))
+        self.f_out.write(raw)
         self.cur_off = off + nbytes
         self.entries.append((name, off, nbytes, dcode, shape))
 
     def finalize(self):
-        self.f_data.close()
         n = len(self.entries)
-        # Header: Q4BHeader (32B) + n * TensorEntry (128+8+8+4+4+32 = 184B)
         hdr_size = 32 + n * 184
-        data_start = align64(hdr_size)
+        assert hdr_size <= self.HEADER_RESERVE, f"Header overflow: {hdr_size} > {self.HEADER_RESERVE}"
+        data_start = self.HEADER_RESERVE
         total_size = data_start + self.cur_off
 
-        with open(self.out_path, "wb") as fout:
-            fout.write(struct.pack("<QIIQQ", Q4B_MAGIC, Q4B_VERSION, n, data_start, total_size))
-            for name, rel_off, nbytes, dcode, shape in self.entries:
-                nb = name.encode("ascii")
-                assert len(nb) < 128, f"Tensor name too long: {name}"
-                nb = nb + b"\x00" * (128 - len(nb))
-                s4 = (shape + [0, 0, 0, 0])[:4]
-                fout.write(nb)
-                fout.write(struct.pack("<QQII4q", data_start + rel_off, nbytes, dcode, len(shape), *s4))
-            pad = data_start - hdr_size
-            if pad > 0:
-                fout.write(b"\x00" * pad)
-            # Stream tmp data in 64MB chunks
-            with open(self.tmp_path, "rb") as fin:
-                while True:
-                    chunk = fin.read(64 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    fout.write(chunk)
-        os.remove(self.tmp_path)
+        self.f_out.seek(0)
+        self.f_out.write(struct.pack("<QIIQQ", Q4B_MAGIC, Q4B_VERSION, n, data_start, total_size))
+        for name, rel_off, nbytes, dcode, shape in self.entries:
+            nb = name.encode("ascii")
+            assert len(nb) < 128, f"Tensor name too long: {name}"
+            nb = nb + b"\x00" * (128 - len(nb))
+            s4 = (shape + [0, 0, 0, 0])[:4]
+            self.f_out.write(nb)
+            self.f_out.write(struct.pack("<QQII4q", data_start + rel_off, nbytes, dcode, len(shape), *s4))
+        self.f_out.close()
         print(f"Wrote {self.out_path}: {n} tensors, {total_size / 1e9:.3f} GB", flush=True)
 
 

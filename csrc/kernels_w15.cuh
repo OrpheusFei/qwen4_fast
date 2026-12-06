@@ -225,7 +225,7 @@ __global__ void k_nvfp4_moe_down_noatomic_scatter_v2(
     uint2 w1_lo = make_uint2(wv1.x, wv1.y), w1_hi = make_uint2(wv1.z, wv1.w);
 
     PDL_WAIT();
-    __shared__ __nv_bfloat16 s_x[8][MOE_INTER];
+    alignas(16) __shared__ __nv_bfloat16 s_x[8][MOE_INTER];
     const int total_u4 = cnt << 6;
     const uint4* src_u4 = reinterpret_cast<const uint4*>(inter_act + (size_t)slot * MAX_TOKS_PER_EXPERT * MOE_INTER);
     uint4* dst_u4 = reinterpret_cast<uint4*>(&s_x[0][0]);
@@ -355,8 +355,8 @@ __global__ void k_tc_mxfp8_splitk_noatomic_b8(
     s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int r_loc = tid >> 3; // 0..15
-    int b     = tid & 7;  // 0..7
+    int b     = tid >> 4; // 0..7 (contiguous r_loc across lanes -> coalesced STG!)
+    int r_loc = tid & 15; // 0..15
     int r_out = row0 + r_loc;
     if (b < B && r_out < M) {
         float sum = (s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b]);
@@ -452,8 +452,8 @@ __global__ void k_tc_fp8_splitk_noatomic_b8(
     s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int r_loc = tid >> 3;
-    int b     = tid & 7;
+    int b     = tid >> 4;
+    int r_loc = tid & 15;
     int r_out = row0 + r_loc;
     if (b < B && r_out < M) {
         float sum = ((s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b])) * W_sc[r_out];
@@ -537,12 +537,13 @@ __global__ void k_hc_down_inj_fp8_noatomic_b8(
     s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int r_loc = tid >> 3;
-    int b     = tid & 7;
+    // Coalesced store into down_part32 [B, 32, 256]: consecutive lanes write consecutive r_out!
+    int b     = tid >> 4; // 0..7
+    int r_loc = tid & 15; // 0..15
     int r_out = row0 + r_loc;
     if (b < B) {
         float sum = ((s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b])) * W_down_sc[r_out];
-        down_part32[((size_t)b * HC_LOWRANK + r_out) * 32 + blockIdx.y] = sum;
+        down_part32[((size_t)b * 32 + blockIdx.y) * HC_LOWRANK + r_out] = sum;
     }
 
     // Piggyback tiny W_inj [4, 8192] on blockIdx.x == 0 (zero extra idle CTAs, zero atomicAdd!)
@@ -568,10 +569,67 @@ __global__ void k_hc_down_inj_fp8_noatomic_b8(
     PDL_LAUNCH_DEPENDENTS();
 }
 
-// 8-Warp Coalesced FP8 HC W_up + Mix (reduces down_part32 inline -> silu -> MXFP8 -> FP8 W_up -> mix!)
+// Tiny ~1.5 us Coalesced HC W_down Split-K Reduce + SiLU(v/4) + Inline MXFP8 Quantizer!
+// Reads down_part32 [B, 32, 256] ONCE (100% coalesced!) -> writes ONLY 2 KB (hc_down_fp8/sc) for all 128 W_up CTAs!
+// Grid: (B), Block: (256)
+__global__ void k_hc_down_reduce_quant_fp8(
+    const float* __restrict__ down_part32, // [B, 32, 256] coalesced!
+    uint8_t* __restrict__ hc_down_fp8,     // [B, 256]
+    uint8_t* __restrict__ hc_down_sc       // [B, 8] UE8M0
+) {
+    const int b    = blockIdx.x;
+    const int tid  = threadIdx.x; // 0..255
+    const int wid  = tid >> 5;    // 0..7
+    const int lane = tid & 31;
+    PDL_WAIT();
+    const float* base = down_part32 + (size_t)b * 32 * HC_LOWRANK + tid;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 32; p += 4) {
+        s0 += base[(p + 0) * HC_LOWRANK];
+        s1 += base[(p + 1) * HC_LOWRANK];
+        s2 += base[(p + 2) * HC_LOWRANK];
+        s3 += base[(p + 3) * HC_LOWRANK];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+    float v = __bfloat162float(__float2bfloat16(silu_f32(sum * 0.25f)));
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    float ratio = fmaxf(amax * (1.0f / 448.0f), 1e-30f);
+    int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
+    float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
+    hc_down_fp8[(size_t)b * HC_LOWRANK + tid] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
+    if (lane == 0) hc_down_sc[(size_t)b * (HC_LOWRANK >> 5) + wid] = static_cast<uint8_t>(e_i);
+    PDL_LAUNCH_DEPENDENTS();
+}
+
+// Same coalesced reduce for BF16 HC (--dense-bf16 / --hc-bf16): writes 4 KB hc_down_bf16!
+__global__ void k_hc_down_reduce_bf16(
+    const float* __restrict__ down_part32, // [B, 32, 256]
+    __nv_bfloat16* __restrict__ hc_down    // [B, 256]
+) {
+    const int b   = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    PDL_WAIT();
+    const float* base = down_part32 + (size_t)b * 32 * HC_LOWRANK + tid;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 32; p += 4) {
+        s0 += base[(p + 0) * HC_LOWRANK];
+        s1 += base[(p + 1) * HC_LOWRANK];
+        s2 += base[(p + 2) * HC_LOWRANK];
+        s3 += base[(p + 3) * HC_LOWRANK];
+    }
+    hc_down[(size_t)b * HC_LOWRANK + tid] = __float2bfloat16(silu_f32(((s0 + s1) + (s2 + s3)) * 0.25f));
+    PDL_LAUNCH_DEPENDENTS();
+}
+
+// 8-Warp Coalesced FP8 HC W_up + Mix (reads ONLY 2 KB pre-reduced hc_down_fp8/sc -> 0 redundant L2 thrash!)
 // Grid: (128), Block: (256 = 8 warps = 4 streams x 2 K-halves!)
 __global__ void k_hc_up_mix_fp8_noatomic_b8(
-    const float* __restrict__ down_part32,    // [B, 256, 32]
+    const uint8_t* __restrict__ hc_down_fp8,  // [B, 256] (ONLY 2 KB!)
+    const uint8_t* __restrict__ hc_down_sc,   // [B, 8]   (64 B!)
     const uint8_t* __restrict__ W_up_fp8,     // [4, 2048, 256] interleaved
     const float* __restrict__ W_up_sc,        // [4, 2048]
     const __nv_bfloat16* __restrict__ normed, // [B, 4, 2048]
@@ -589,24 +647,12 @@ __global__ void k_hc_up_mix_fp8_noatomic_b8(
     const int d0      = blockIdx.x * 16;
 
     PDL_WAIT();
-    // 1. Reduce down_part32[b, tid, 0..31] -> silu(v*0.25) -> inline MXFP8 into s_x/s_xsc!
-    for (int b = 0; b < B; ++b) {
-        const float4* pp = reinterpret_cast<const float4*>(down_part32 + ((size_t)b * HC_LOWRANK + tid) * 32);
-        float sum = 0.0f;
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            float4 f = pp[p];
-            sum += (f.x + f.y) + (f.z + f.w);
-        }
-        float v = __bfloat162float(__float2bfloat16(silu_f32(sum * 0.25f)));
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-        float ratio = fmaxf(amax * (1.0f / 448.0f), 1e-30f);
-        int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
-        float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
-        s_x[b][tid] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
-        if (lane == 0) s_xsc[b][warp_id] = static_cast<uint8_t>(e_i);
+    // 1. Vectorized load of ONLY 2 KB pre-reduced MXFP8 hc_down into SMEM (1 LDG.128 per thread!)
+    if (tid < (B << 4)) {
+        reinterpret_cast<uint4*>(&s_x[0][0])[tid] = reinterpret_cast<const uint4*>(hc_down_fp8)[tid];
+    }
+    if (tid < (B << 3)) {
+        s_xsc[0][tid] = hc_down_sc[tid];
     }
     // 2. Cooperatively preload normed[0..B-1, 0..3, d0..d0+15] coalesced!
     {
@@ -680,7 +726,7 @@ __global__ void k_hc_down_inj_bf16_noatomic_b8(
     float* __restrict__ inj_part32,
     int B
 ) {
-    __shared__ __nv_bfloat16 s_x[8][256];
+    alignas(16) __shared__ __nv_bfloat16 s_x[8][256];
     __shared__ float s_red[4][16][8];
     const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
     const int grp = lane >> 2, t4 = lane & 3;
@@ -714,9 +760,9 @@ __global__ void k_hc_down_inj_bf16_noatomic_b8(
     s_red[warp_id][grp + 8][c0] = d2; s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int r_loc = tid >> 3, b = tid & 7, r_out = row0 + r_loc;
+    int b = tid >> 4, r_loc = tid & 15, r_out = row0 + r_loc;
     if (b < B) {
-        down_part32[((size_t)b * HC_LOWRANK + r_out) * 32 + blockIdx.y] =
+        down_part32[((size_t)b * 32 + blockIdx.y) * HC_LOWRANK + r_out] =
             (s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b]);
     }
     if (blockIdx.x == 0 && W_inj != nullptr && inj_part32 != nullptr) {
@@ -742,24 +788,20 @@ __global__ void k_hc_down_inj_bf16_noatomic_b8(
 }
 
 __global__ void k_hc_up_mix_bf16_noatomic_b8(
-    const float* __restrict__ down_part32,
+    const __nv_bfloat16* __restrict__ hc_down, // [B, 256] (4 KB pre-reduced!)
     const __nv_bfloat16* __restrict__ W_up,
     const __nv_bfloat16* __restrict__ normed,
     __nv_bfloat16* __restrict__ mixed_out,
     int B
 ) {
-    __shared__ __nv_bfloat16 s_x[8][HC_LOWRANK];
+    alignas(16) __shared__ __nv_bfloat16 s_x[8][HC_LOWRANK];
     __shared__ float s_norm[4][8][16];
     __shared__ float s_u[4][2][8][16];
     const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31, d0 = blockIdx.x * 16;
 
     PDL_WAIT();
-    for (int b = 0; b < B; ++b) {
-        const float4* pp = reinterpret_cast<const float4*>(down_part32 + ((size_t)b * HC_LOWRANK + tid) * 32);
-        float sum = 0.0f;
-        #pragma unroll
-        for (int p = 0; p < 8; ++p) { float4 f = pp[p]; sum += (f.x + f.y) + (f.z + f.w); }
-        s_x[b][tid] = __float2bfloat16(silu_f32(sum * 0.25f));
+    if (tid < (B << 5)) {
+        reinterpret_cast<uint4*>(&s_x[0][0])[tid] = reinterpret_cast<const uint4*>(hc_down)[tid];
     }
     for (int i = tid; i < B * 64; i += 256) {
         int ld = i & 15, bs = i >> 4, s = bs & 3, b = bs >> 2;
@@ -800,16 +842,18 @@ __global__ void k_hc_up_mix_bf16_noatomic_b8(
 }
 
 // ============================================================================
-// 6. WAVE 15: ZERO-ATOMIC FP8 (AND BF16) SHARED EXPERT (UNIFIED B=1 & B=8!)
-//    Cuts Shared weights 252 MB -> 120 MB (-365 us on B=1, less contention on B=8!)
+// 6. WAVE 15+: ZERO-ATOMIC COALESCED FP8 (AND BF16) SHARED EXPERT (UNIFIED B=1 & B=8!)
+//    Zero redundant quant across 256 CTAs, coalesced [B, 4, 1024] partials, 4 KB inter!
 // ============================================================================
 // Grid: dim3(64, 4) = 256 CTAs, Block: (128 = 4 warps)
 __global__ void k_sh_gu_gate_fp8_noatomic_b8(
-    const __nv_bfloat16* __restrict__ X,       // [B, 2048]
+    const uint8_t* __restrict__ X_fp8,         // [B, 2048] pre-quantized ONCE!
+    const uint8_t* __restrict__ X_sc,          // [B, 64]
+    const __nv_bfloat16* __restrict__ X_bf16,  // [B, 2048] (only read on blockIdx.x==0 for sh_gate!)
     const uint8_t* __restrict__ sh_gu_fp8,     // [1024, 2048] interleaved
     const float* __restrict__ sh_gu_sc,        // [1024]
     const __nv_bfloat16* __restrict__ sh_gate, // [1, 2048] BF16
-    float* __restrict__ sh_gu_part4,           // [B, 1024, 4]
+    float* __restrict__ sh_gu_part4,           // [B, 4, 1024] coalesced!
     float* __restrict__ sh_gate_part4,         // [B, 4]
     int B
 ) {
@@ -823,23 +867,18 @@ __global__ void k_sh_gu_gate_fp8_noatomic_b8(
     const int kt   = blockIdx.y * 512;
 
     PDL_WAIT();
-    // Quantize X[0..B-1, kt..kt+511] inline to MXFP8 in SMEM (4 warps x 4 block-32s = 512 elems!)
-    for (int b = 0; b < B; ++b) {
-        const __nv_bfloat16* x_row = X + (size_t)b * HIDDEN_SIZE + kt;
-        #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            int blk = warp_id * 4 + it; // 0..15
-            int k   = blk * 32 + lane;
-            float v = __bfloat162float(x_row[k]);
-            float amax = fabsf(v);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-            float ratio = fmaxf(amax * (1.0f / 448.0f), 1e-30f);
-            int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
-            float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
-            s_x[b][k] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
-            if (lane == 0) s_xsc[b][blk] = static_cast<uint8_t>(e_i);
-        }
+    // Vectorized load of pre-quantized X_fp8[0..B-1, kt..kt+511] (32 uint4s/token -> 2 loads/thread!)
+    const int total_u4 = B << 5;
+    for (int i = tid; i < total_u4; i += 128) {
+        int b   = i >> 5;
+        int off = i & 31;
+        reinterpret_cast<uint4*>(&s_x[b][0])[off] =
+            reinterpret_cast<const uint4*>(X_fp8 + (size_t)b * HIDDEN_SIZE + kt)[off];
+    }
+    if (tid < (B << 4)) {
+        int b   = tid >> 4;
+        int off = tid & 15;
+        s_xsc[b][off] = X_sc[(size_t)b * (HIDDEN_SIZE >> 5) + (kt >> 5) + off];
     }
     __syncthreads();
 
@@ -871,20 +910,21 @@ __global__ void k_sh_gu_gate_fp8_noatomic_b8(
     s_red[warp_id][grp + 8][c0] = d2; s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int r_loc = tid >> 3, b = tid & 7, r_out = row0 + r_loc;
+    // Coalesced store into sh_gu_part4 [B, 4, 1024]!
+    int b = tid >> 4, r_loc = tid & 15, r_out = row0 + r_loc;
     if (b < B) {
         float sum = ((s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b])) * sh_gu_sc[r_out];
-        sh_gu_part4[((size_t)b * (2 * SHARED_INTER) + r_out) * 4 + blockIdx.y] = sum;
+        sh_gu_part4[((size_t)b * 4 + blockIdx.y) * (2 * SHARED_INTER) + r_out] = sum;
     }
 
-    // Piggyback sh_gate [1, 2048] on blockIdx.x == 0, warp_id == 0 (512 elems -> 2 uint4s/lane!)
+    // Piggyback sh_gate [1, 2048] on blockIdx.x == 0, warp_id == 0
     if (blockIdx.x == 0 && warp_id == 0) {
         const uint4* gw = reinterpret_cast<const uint4*>(sh_gate + kt);
         uint4 g0 = gw[lane], g1 = gw[lane + 32];
         const __nv_bfloat162* gp0 = reinterpret_cast<const __nv_bfloat162*>(&g0);
         const __nv_bfloat162* gp1 = reinterpret_cast<const __nv_bfloat162*>(&g1);
         for (int tb = 0; tb < B; ++tb) {
-            const uint4* xw = reinterpret_cast<const uint4*>(X + (size_t)tb * HIDDEN_SIZE + kt);
+            const uint4* xw = reinterpret_cast<const uint4*>(X_bf16 + (size_t)tb * HIDDEN_SIZE + kt);
             uint4 x0 = xw[lane], x1 = xw[lane + 32];
             const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
             const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
@@ -902,13 +942,70 @@ __global__ void k_sh_gu_gate_fp8_noatomic_b8(
     PDL_LAUNCH_DEPENDENTS();
 }
 
-// Grid: (128), Block: (128 = 4 warps)
-__global__ void k_sh_down_fp8_noatomic_b8(
-    const float* __restrict__ sh_gu_part4,   // [B, 1024, 4]
-    const uint8_t* __restrict__ sh_dn_fp8,   // [2048, 512] interleaved
-    const float* __restrict__ sh_dn_sc,      // [2048]
+// Tiny ~1.5 us Coalesced Shared SwiGLU + Inline MXFP8 Quantizer + Gate Sigmoid!
+// Reads sh_gu_part4 [B, 4, 1024] ONCE -> writes ONLY 4 KB sh_inter_fp8/sc!
+// Grid: (B), Block: (512 = 16 warps = exact SHARED_INTER!)
+__global__ void k_sh_swiglu_quant_fp8(
+    const float* __restrict__ sh_gu_part4,   // [B, 4, 1024] coalesced!
     const float* __restrict__ sh_gate_part4, // [B, 4]
-    __nv_bfloat16* __restrict__ sh_out_bf16, // [B, 2048]
+    uint8_t* __restrict__ sh_inter_fp8,      // [B, 512]
+    uint8_t* __restrict__ sh_inter_sc,       // [B, 16] UE8M0
+    float* __restrict__ sh_gate_sig          // [B]
+) {
+    const int b    = blockIdx.x;
+    const int k    = threadIdx.x; // 0..511
+    const int wid  = k >> 5;      // 0..15
+    const int lane = k & 31;
+    PDL_WAIT();
+    if (k == 0) {
+        float4 gf = reinterpret_cast<const float4*>(sh_gate_part4)[b];
+        sh_gate_sig[b] = sigmoid_f32((gf.x + gf.y) + (gf.z + gf.w));
+    }
+    const float* base = sh_gu_part4 + (size_t)b * 4 * (2 * SHARED_INTER);
+    float g = (base[0 * 1024 + k] + base[1 * 1024 + k]) + (base[2 * 1024 + k] + base[3 * 1024 + k]);
+    float u = (base[0 * 1024 + SHARED_INTER + k] + base[1 * 1024 + SHARED_INTER + k])
+            + (base[2 * 1024 + SHARED_INTER + k] + base[3 * 1024 + SHARED_INTER + k]);
+    float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    float ratio = fmaxf(amax * (1.0f / 448.0f), 1e-30f);
+    int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
+    float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
+    sh_inter_fp8[(size_t)b * SHARED_INTER + k] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
+    if (lane == 0) sh_inter_sc[(size_t)b * (SHARED_INTER >> 5) + wid] = static_cast<uint8_t>(e_i);
+    PDL_LAUNCH_DEPENDENTS();
+}
+
+__global__ void k_sh_swiglu_bf16(
+    const float* __restrict__ sh_gu_part4,
+    const float* __restrict__ sh_gate_part4,
+    __nv_bfloat16* __restrict__ sh_inter,
+    float* __restrict__ sh_gate_sig
+) {
+    const int b = blockIdx.x;
+    const int k = threadIdx.x; // 0..511
+    PDL_WAIT();
+    if (k == 0) {
+        float4 gf = reinterpret_cast<const float4*>(sh_gate_part4)[b];
+        sh_gate_sig[b] = sigmoid_f32((gf.x + gf.y) + (gf.z + gf.w));
+    }
+    const float* base = sh_gu_part4 + (size_t)b * 4 * (2 * SHARED_INTER);
+    float g = (base[0 * 1024 + k] + base[1 * 1024 + k]) + (base[2 * 1024 + k] + base[3 * 1024 + k]);
+    float u = (base[0 * 1024 + SHARED_INTER + k] + base[1 * 1024 + SHARED_INTER + k])
+            + (base[2 * 1024 + SHARED_INTER + k] + base[3 * 1024 + SHARED_INTER + k]);
+    sh_inter[(size_t)b * SHARED_INTER + k] = __float2bfloat16(silu_f32(g) * u);
+    PDL_LAUNCH_DEPENDENTS();
+}
+
+// Grid: (128), Block: (128 = 4 warps) — reads ONLY 4 KB sh_inter_fp8/sc!
+__global__ void k_sh_down_fp8_noatomic_b8(
+    const uint8_t* __restrict__ sh_inter_fp8, // [B, 512] (ONLY 4 KB!)
+    const uint8_t* __restrict__ sh_inter_sc,  // [B, 16]
+    const uint8_t* __restrict__ sh_dn_fp8,    // [2048, 512] interleaved
+    const float* __restrict__ sh_dn_sc,       // [2048]
+    const float* __restrict__ sh_gate_sig,    // [B]
+    __nv_bfloat16* __restrict__ sh_out_bf16,  // [B, 2048]
     int B
 ) {
     alignas(16) __shared__ uint8_t s_x[8][SHARED_INTER];     // 4 KB
@@ -921,31 +1018,14 @@ __global__ void k_sh_down_fp8_noatomic_b8(
     const int row0 = blockIdx.x * 16;
 
     PDL_WAIT();
-    if (tid < B) {
-        float4 gf = reinterpret_cast<const float4*>(sh_gate_part4)[tid];
-        s_sg[tid] = sigmoid_f32((gf.x + gf.y) + (gf.z + gf.w));
+    if (tid < B) s_sg[tid] = sh_gate_sig[tid];
+    // Vectorized load of ONLY 4 KB sh_inter_fp8 into SMEM (2 LDG.128 per thread!)
+    const int total_u4 = B << 5;
+    for (int i = tid; i < total_u4; i += 128) {
+        reinterpret_cast<uint4*>(&s_x[0][0])[i] = reinterpret_cast<const uint4*>(sh_inter_fp8)[i];
     }
-    // Reduce sh_gu_part4[b, 0..1023, 0..3] -> silu(g)*u -> inline MXFP8 into s_x/s_xsc!
-    for (int b = 0; b < B; ++b) {
-        const float4* gp = reinterpret_cast<const float4*>(sh_gu_part4 + (size_t)b * (2 * SHARED_INTER) * 4);
-        #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            int blk = warp_id * 4 + it; // 0..15
-            int k   = blk * 32 + lane;
-            float4 fg = gp[k];
-            float4 fu = gp[k + SHARED_INTER];
-            float g = (fg.x + fg.y) + (fg.z + fg.w);
-            float u = (fu.x + fu.y) + (fu.z + fu.w);
-            float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
-            float amax = fabsf(v);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-            float ratio = fmaxf(amax * (1.0f / 448.0f), 1e-30f);
-            int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
-            float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
-            s_x[b][k] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
-            if (lane == 0) s_xsc[b][blk] = static_cast<uint8_t>(e_i);
-        }
+    if (tid < (B << 4)) {
+        s_xsc[0][tid] = sh_inter_sc[tid];
     }
     __syncthreads();
 
@@ -977,7 +1057,7 @@ __global__ void k_sh_down_fp8_noatomic_b8(
     s_red[warp_id][grp + 8][c0] = d2; s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int r_loc = tid >> 3, b = tid & 7, r_out = row0 + r_loc;
+    int b = tid >> 4, r_loc = tid & 15, r_out = row0 + r_loc;
     if (b < B) {
         float sum = ((s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b])) * sh_dn_sc[r_out];
         sh_out_bf16[(size_t)b * HIDDEN_SIZE + r_out] = __float2bfloat16(sum * s_sg[b]);
@@ -994,7 +1074,7 @@ __global__ void k_sh_gu_gate_bf16_noatomic_b8(
     float* __restrict__ sh_gate_part4,
     int B
 ) {
-    __shared__ __nv_bfloat16 s_x[8][512];
+    alignas(16) __shared__ __nv_bfloat16 s_x[8][512];
     __shared__ float s_red[4][16][8];
     const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
     const int grp = lane >> 2, t4 = lane & 3;
@@ -1028,9 +1108,9 @@ __global__ void k_sh_gu_gate_bf16_noatomic_b8(
     s_red[warp_id][grp + 8][c0] = d2; s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int r_loc = tid >> 3, b = tid & 7, r_out = row0 + r_loc;
+    int b = tid >> 4, r_loc = tid & 15, r_out = row0 + r_loc;
     if (b < B) {
-        sh_gu_part4[((size_t)b * (2 * SHARED_INTER) + r_out) * 4 + blockIdx.y] =
+        sh_gu_part4[((size_t)b * 4 + blockIdx.y) * (2 * SHARED_INTER) + r_out] =
             (s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b]);
     }
     if (blockIdx.x == 0 && warp_id == 0) {
@@ -1058,29 +1138,23 @@ __global__ void k_sh_gu_gate_bf16_noatomic_b8(
 }
 
 __global__ void k_sh_down_bf16_noatomic_b8(
-    const float* __restrict__ sh_gu_part4,
+    const __nv_bfloat16* __restrict__ sh_inter, // [B, 512] pre-reduced (8 KB!)
     const __nv_bfloat16* __restrict__ sh_dn,
-    const float* __restrict__ sh_gate_part4,
+    const float* __restrict__ sh_gate_sig,      // [B]
     __nv_bfloat16* __restrict__ sh_out_bf16,
     int B
 ) {
-    __shared__ __nv_bfloat16 s_x[8][SHARED_INTER];
+    alignas(16) __shared__ __nv_bfloat16 s_x[8][SHARED_INTER];
     __shared__ float s_sg[8];
     __shared__ float s_red[4][16][8];
     const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
     const int grp = lane >> 2, t4 = lane & 3, row0 = blockIdx.x * 16;
 
     PDL_WAIT();
-    if (tid < B) {
-        float4 gf = reinterpret_cast<const float4*>(sh_gate_part4)[tid];
-        s_sg[tid] = sigmoid_f32((gf.x + gf.y) + (gf.z + gf.w));
-    }
-    for (int b = 0; b < B; ++b) {
-        const float4* gp = reinterpret_cast<const float4*>(sh_gu_part4 + (size_t)b * (2 * SHARED_INTER) * 4);
-        for (int k = tid; k < SHARED_INTER; k += 128) {
-            float4 fg = gp[k], fu = gp[k + SHARED_INTER];
-            s_x[b][k] = __float2bfloat16(silu_f32((fg.x + fg.y) + (fg.z + fg.w)) * ((fu.x + fu.y) + (fu.z + fu.w)));
-        }
+    if (tid < B) s_sg[tid] = sh_gate_sig[tid];
+    const int total_u4 = B << 6;
+    for (int i = tid; i < total_u4; i += 128) {
+        reinterpret_cast<uint4*>(&s_x[0][0])[i] = reinterpret_cast<const uint4*>(sh_inter)[i];
     }
     __syncthreads();
 

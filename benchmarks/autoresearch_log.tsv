@@ -1,3 +1,7 @@
 exp_id	commit	mode	b1_ms	b1_tps	b8_ms	df2_us	mega_ms	lm_us	edit_tps	code_tps	parity_5p	jmeans_exact	he_pass1	gsm8k_acc	decision	notes
 w14b_jmeans	baseline	jmeans-fp8	3.674	272.2	5.305	435	5.618	456	1057.1	873.8	drift	1/1,8/8	-	-	BASELINE	Wave 14b verified RTX 5090 baseline (jmeans FP8)
 w14b_nvfp4	baseline	nvfp4-lm	3.428	291.7	4.955	436	5.243	183	1104.6	926.3	drift	n/a	-	-	BASELINE	Wave 14b verified RTX 5090 baseline (NVFP4 lm_head)
+w15_init_fp6	8319bc0	jmeans-fp6	3.692	270.9	6.566	412	6.822	535	-	-	PASS	1/1,8/8	-	-	DIAG	Initial W15 wire: 0-diff parity PASS, exposed HC/Sh uncoalesced thrash
+w15_init_fp8	8319bc0	jmeans-fp8	3.527	283.5	6.399	412	6.651	367	824.9	705.9	10/10	1/1,8/8	-	-	DIAG	Initial W15 jmeans-FP8: 10/10 0-diff parity PASS!
+exp1_jmeans_fp8	HEAD	jmeans-fp8	3.367	297.0	5.225	411	5.521	378	1033.0	875.6	10/10	1/1,8/8	-	-	KEEP	Coalesced HC+Shared reduce & split-K stores (-1.174 ms B8, -160 us B1!)
+exp1_nvfp4	HEAD	nvfp4-lm	3.185	313.9	-	413	-	182	-	-	10/10	n/a	-	-	KEEP	Exp1 max-speed NVFP4 lm_head (-243 us B1 vs W14b!)

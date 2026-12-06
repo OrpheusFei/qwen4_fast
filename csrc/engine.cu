@@ -439,6 +439,12 @@ struct Qwen4Engine {
     uint8_t*       d_x_mxfp8_s = nullptr;      // [MAX_B, 320] pre-quantized MXFP8 UE8M0 scales!
     uint8_t*       d_hyper_mxfp8_w = nullptr;  // Wave 15: [MAX_B, 8192] inline MXFP8 normed hyper state!
     uint8_t*       d_hyper_mxfp8_s = nullptr;  // Wave 15: [MAX_B, 256]
+    uint8_t*       d_hc_down_fp8   = nullptr;  // [MAX_B, 256] (2 KB pre-reduced HC down!)
+    uint8_t*       d_hc_down_sc    = nullptr;  // [MAX_B, 8]
+    uint8_t*       d_sh_x_mxfp8_w  = nullptr;  // [MAX_B, 2048] (16 KB pre-quantized Shared X!)
+    uint8_t*       d_sh_x_mxfp8_s  = nullptr;  // [MAX_B, 64]
+    uint8_t*       d_sh_inter_fp8  = nullptr;  // [MAX_B, 512] (4 KB pre-reduced Shared inter!)
+    uint8_t*       d_sh_inter_sc   = nullptr;  // [MAX_B, 16]
     // Wave 15 ZERO-ATOMIC L2-resident deterministic partial buffers:
     float*         d_hc_down_part32 = nullptr; // [MAX_B, 256, 32] (256 KB)
     float*         d_hc_inj_part32  = nullptr; // [MAX_B, 4, 32]   (4 KB)
@@ -847,6 +853,12 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMalloc(&d_x_mxfp8_s,     MAX_B * 320 * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_hyper_mxfp8_w, MAX_B * HC_DIM * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_hyper_mxfp8_s, MAX_B * (HC_DIM / 32) * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_hc_down_fp8,   MAX_B * HC_LOWRANK * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_hc_down_sc,    MAX_B * (HC_LOWRANK / 32) * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_sh_x_mxfp8_w,  MAX_B * HIDDEN_SIZE * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_sh_x_mxfp8_s,  MAX_B * (HIDDEN_SIZE / 32) * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_sh_inter_fp8,  MAX_B * SHARED_INTER * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_sh_inter_sc,   MAX_B * (SHARED_INTER / 32) * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_hc_down_part32, MAX_B * HC_LOWRANK * 32 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_hc_inj_part32,  MAX_B * HC_COUNT * 32 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_qkvz_part,      MAX_B * 9216 * 4 * sizeof(float)));
@@ -1076,8 +1088,7 @@ struct Qwen4Engine {
         }
     }
 
-    // Wave 15: ZERO-ATOMIC Deterministic 2-Kernel Hyper-Connection Mix (unified B=1 & B=8!)
-    // Cuts HC weights 684 -> 342 MB in FP8 mode (toggleable via --dense-bf16 / --hc-bf16).
+    // Wave 15+: ZERO-ATOMIC Coalesced Hyper-Connection Mix (unified B=1 & B=8, 0 redundant L2 thrash!)
     template<int B_T>
     void run_hc_mix(const HCWeights& hc, int B, bool has_inj) {
         if (hc_use_fp8) {
@@ -1087,8 +1098,12 @@ struct Qwen4Engine {
                 has_inj ? hc.inj : (const __nv_bfloat16*)nullptr,
                 d_hc_down_part32, has_inj ? d_hc_inj_part32 : (float*)nullptr, B
             );
+            launch_pdl(use_pdl, k_hc_down_reduce_quant_fp8, dim3(B), dim3(256), 0, stream,
+                (const float*)d_hc_down_part32, d_hc_down_fp8, d_hc_down_sc
+            );
             launch_pdl(use_pdl, k_hc_up_mix_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(256), 0, stream,
-                (const float*)d_hc_down_part32, (const uint8_t*)hc.up_fp8, (const float*)hc.up_sc,
+                (const uint8_t*)d_hc_down_fp8, (const uint8_t*)d_hc_down_sc,
+                (const uint8_t*)hc.up_fp8, (const float*)hc.up_sc,
                 (const __nv_bfloat16*)d_hyper_norm, d_x_in, B
             );
         } else {
@@ -1097,8 +1112,11 @@ struct Qwen4Engine {
                 has_inj ? hc.inj : (const __nv_bfloat16*)nullptr,
                 d_hc_down_part32, has_inj ? d_hc_inj_part32 : (float*)nullptr, B
             );
+            launch_pdl(use_pdl, k_hc_down_reduce_bf16, dim3(B), dim3(256), 0, stream,
+                (const float*)d_hc_down_part32, d_hc_down
+            );
             launch_pdl(use_pdl, k_hc_up_mix_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(256), 0, stream,
-                (const float*)d_hc_down_part32, hc.up,
+                (const __nv_bfloat16*)d_hc_down, hc.up,
                 (const __nv_bfloat16*)d_hyper_norm, d_x_in, B
             );
         }
@@ -1261,20 +1279,32 @@ struct Qwen4Engine {
             CUDA_CHECK(cudaEventRecord(ev_fork, stream));
             CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
             if (shared_use_fp8) {
+                k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream_aux>>>(
+                    d_x_in, d_sh_x_mxfp8_w, d_sh_x_mxfp8_s, HIDDEN_SIZE
+                );
                 launch_pdl(use_pdl, k_sh_gu_gate_fp8_noatomic_b8, dim3(64, 4), dim3(128), 0, stream_aux,
-                    (const __nv_bfloat16*)d_x_in, (const uint8_t*)lw.sh_gu_fp8, (const float*)lw.sh_gu_sc,
+                    (const uint8_t*)d_sh_x_mxfp8_w, (const uint8_t*)d_sh_x_mxfp8_s, (const __nv_bfloat16*)d_x_in,
+                    (const uint8_t*)lw.sh_gu_fp8, (const float*)lw.sh_gu_sc,
                     lw.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                 );
+                launch_pdl(use_pdl, k_sh_swiglu_quant_fp8, dim3(B), dim3(SHARED_INTER), 0, stream_aux,
+                    (const float*)d_sh_gu_part4, (const float*)d_sh_gate_part4,
+                    d_sh_inter_fp8, d_sh_inter_sc, d_sh_gate_sig
+                );
                 launch_pdl(use_pdl, k_sh_down_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream_aux,
-                    (const float*)d_sh_gu_part4, (const uint8_t*)lw.sh_down_fp8, (const float*)lw.sh_down_sc,
-                    (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                    (const uint8_t*)d_sh_inter_fp8, (const uint8_t*)d_sh_inter_sc,
+                    (const uint8_t*)lw.sh_down_fp8, (const float*)lw.sh_down_sc,
+                    (const float*)d_sh_gate_sig, d_sh_out_bf16, B
                 );
             } else {
                 launch_pdl(use_pdl, k_sh_gu_gate_bf16_noatomic_b8, dim3(64, 4), dim3(128), 0, stream_aux,
                     (const __nv_bfloat16*)d_x_in, lw.sh_gu, lw.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                 );
+                launch_pdl(use_pdl, k_sh_swiglu_bf16, dim3(B), dim3(SHARED_INTER), 0, stream_aux,
+                    (const float*)d_sh_gu_part4, (const float*)d_sh_gate_part4, d_sh_inter, d_sh_gate_sig
+                );
                 launch_pdl(use_pdl, k_sh_down_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream_aux,
-                    (const float*)d_sh_gu_part4, lw.sh_down, (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                    (const __nv_bfloat16*)d_sh_inter, lw.sh_down, (const float*)d_sh_gate_sig, d_sh_out_bf16, B
                 );
             }
             CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
@@ -1882,20 +1912,30 @@ struct Qwen4Engine {
             });
             double t_shared = time_fn([&]() {
                 if (shared_use_fp8) {
+                    k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_sh_x_mxfp8_w, d_sh_x_mxfp8_s, HIDDEN_SIZE);
                     launch_pdl(use_pdl, k_sh_gu_gate_fp8_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
-                        (const __nv_bfloat16*)d_x_in, (const uint8_t*)gdn_l.sh_gu_fp8, (const float*)gdn_l.sh_gu_sc,
+                        (const uint8_t*)d_sh_x_mxfp8_w, (const uint8_t*)d_sh_x_mxfp8_s, (const __nv_bfloat16*)d_x_in,
+                        (const uint8_t*)gdn_l.sh_gu_fp8, (const float*)gdn_l.sh_gu_sc,
                         gdn_l.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                     );
+                    launch_pdl(use_pdl, k_sh_swiglu_quant_fp8, dim3(B), dim3(SHARED_INTER), 0, stream,
+                        (const float*)d_sh_gu_part4, (const float*)d_sh_gate_part4,
+                        d_sh_inter_fp8, d_sh_inter_sc, d_sh_gate_sig
+                    );
                     launch_pdl(use_pdl, k_sh_down_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
-                        (const float*)d_sh_gu_part4, (const uint8_t*)gdn_l.sh_down_fp8, (const float*)gdn_l.sh_down_sc,
-                        (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                        (const uint8_t*)d_sh_inter_fp8, (const uint8_t*)d_sh_inter_sc,
+                        (const uint8_t*)gdn_l.sh_down_fp8, (const float*)gdn_l.sh_down_sc,
+                        (const float*)d_sh_gate_sig, d_sh_out_bf16, B
                     );
                 } else {
                     launch_pdl(use_pdl, k_sh_gu_gate_bf16_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
                         (const __nv_bfloat16*)d_x_in, gdn_l.sh_gu, gdn_l.sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                     );
+                    launch_pdl(use_pdl, k_sh_swiglu_bf16, dim3(B), dim3(SHARED_INTER), 0, stream,
+                        (const float*)d_sh_gu_part4, (const float*)d_sh_gate_part4, d_sh_inter, d_sh_gate_sig
+                    );
                     launch_pdl(use_pdl, k_sh_down_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
-                        (const float*)d_sh_gu_part4, gdn_l.sh_down, (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                        (const __nv_bfloat16*)d_sh_inter, gdn_l.sh_down, (const float*)d_sh_gate_sig, d_sh_out_bf16, B
                     );
                 }
             });
@@ -2046,20 +2086,30 @@ struct Qwen4Engine {
             double c_sh = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     if (shared_use_fp8) {
+                        k_quant_act_mxfp8<<<dim3(B, HIDDEN_SIZE / 128), 128, 0, stream>>>(d_x_in, d_sh_x_mxfp8_w, d_sh_x_mxfp8_s, HIDDEN_SIZE);
                         launch_pdl(use_pdl, k_sh_gu_gate_fp8_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
-                            (const __nv_bfloat16*)d_x_in, (const uint8_t*)layers[l].sh_gu_fp8, (const float*)layers[l].sh_gu_sc,
+                            (const uint8_t*)d_sh_x_mxfp8_w, (const uint8_t*)d_sh_x_mxfp8_s, (const __nv_bfloat16*)d_x_in,
+                            (const uint8_t*)layers[l].sh_gu_fp8, (const float*)layers[l].sh_gu_sc,
                             layers[l].sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                         );
+                        launch_pdl(use_pdl, k_sh_swiglu_quant_fp8, dim3(B), dim3(SHARED_INTER), 0, stream,
+                            (const float*)d_sh_gu_part4, (const float*)d_sh_gate_part4,
+                            d_sh_inter_fp8, d_sh_inter_sc, d_sh_gate_sig
+                        );
                         launch_pdl(use_pdl, k_sh_down_fp8_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
-                            (const float*)d_sh_gu_part4, (const uint8_t*)layers[l].sh_down_fp8, (const float*)layers[l].sh_down_sc,
-                            (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                            (const uint8_t*)d_sh_inter_fp8, (const uint8_t*)d_sh_inter_sc,
+                            (const uint8_t*)layers[l].sh_down_fp8, (const float*)layers[l].sh_down_sc,
+                            (const float*)d_sh_gate_sig, d_sh_out_bf16, B
                         );
                     } else {
                         launch_pdl(use_pdl, k_sh_gu_gate_bf16_noatomic_b8, dim3(64, 4), dim3(128), 0, stream,
                             (const __nv_bfloat16*)d_x_in, layers[l].sh_gu, layers[l].sh_gate, d_sh_gu_part4, d_sh_gate_part4, B
                         );
+                        launch_pdl(use_pdl, k_sh_swiglu_bf16, dim3(B), dim3(SHARED_INTER), 0, stream,
+                            (const float*)d_sh_gu_part4, (const float*)d_sh_gate_part4, d_sh_inter, d_sh_gate_sig
+                        );
                         launch_pdl(use_pdl, k_sh_down_bf16_noatomic_b8, dim3(HIDDEN_SIZE / 16), dim3(128), 0, stream,
-                            (const float*)d_sh_gu_part4, layers[l].sh_down, (const float*)d_sh_gate_part4, d_sh_out_bf16, B
+                            (const __nv_bfloat16*)d_sh_inter, layers[l].sh_down, (const float*)d_sh_gate_sig, d_sh_out_bf16, B
                         );
                     }
                 }

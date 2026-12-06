@@ -771,7 +771,7 @@ __global__ void k_dflash2_selector_greedy(
 
     __shared__ int64_t s_cur_pred;
     __shared__ float   s_scores[16];
-    __shared__ float   s_ph[256];
+    alignas(16) __shared__ float s_ph[256];
 
     if (tid == 0) {
         int64_t anc = anchor_tok_ptr[0];
