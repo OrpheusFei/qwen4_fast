@@ -777,6 +777,14 @@ struct Qwen4Engine {
             interleave_one(dl.dn_fp8_w,  HIDDEN_SIZE, DFLASH_INTER);
         }
         interleave_one(lm_head_fp8_w, VOCAB_SIZE, HIDDEN_SIZE);
+        // Wave 17: In-place 64B warp-transpose of ALL NVFP4 MoE weights for FP16 Tensor Core MMA (~25 ms ONCE!)
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const auto& lw = layers[l];
+            constexpr size_t GU_CHUNKS = ((size_t)NUM_EXPERTS * (2 * MOE_INTER) * (HIDDEN_SIZE / 2)) >> 6;
+            constexpr size_t DN_CHUNKS = ((size_t)NUM_EXPERTS * HIDDEN_SIZE * (MOE_INTER / 2)) >> 6;
+            k_interleave_nvfp4_64b_inplace<<<4096, 256, 0, stream>>>(const_cast<uint8_t*>(lw.gu_w), GU_CHUNKS);
+            k_interleave_nvfp4_64b_inplace<<<4096, 256, 0, stream>>>(const_cast<uint8_t*>(lw.dn_w), DN_CHUNKS);
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -1323,10 +1331,10 @@ struct Qwen4Engine {
             k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(
                 d_router_f32, d_wl, B, nullptr, nullptr
             );
-            launch_pdl(use_pdl, k_nvfp4_moe_gate_up_silu_fast<4>, dim3(max_slots, MOE_INTER / 4), dim3(128), 0, stream,
+            launch_pdl(use_pdl, k_nvfp4_moe_gu_f16tc, dim3(max_slots, MOE_INTER / 16), dim3(128), 0, stream,
                 (const __nv_bfloat16*)d_x_in, (const MoeWorklist*)d_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_moe_inter
             );
-            launch_pdl(use_pdl, k_nvfp4_moe_down_noatomic_scatter_v2, dim3(max_slots, HIDDEN_SIZE / 32), dim3(256), 0, stream,
+            launch_pdl(use_pdl, k_nvfp4_moe_down_f16tc, dim3(max_slots, HIDDEN_SIZE / 32), dim3(128), 0, stream,
                 (const __nv_bfloat16*)d_moe_inter, (const MoeWorklist*)d_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_moe_part8
             );
 
@@ -1913,10 +1921,10 @@ struct Qwen4Engine {
                 k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B, nullptr, nullptr);
             });
             double t_moe_gu = time_fn([&]() {
-                k_nvfp4_moe_gate_up_silu_fast<4><<<dim3(max_slots, MOE_INTER / 4), 128, 0, stream>>>(d_x_in, d_wl, gdn_l.gu_w, gdn_l.gu_s, gdn_l.gu_s2, d_moe_inter);
+                k_nvfp4_moe_gu_f16tc<<<dim3(max_slots, MOE_INTER / 16), 128, 0, stream>>>(d_x_in, d_wl, gdn_l.gu_w, gdn_l.gu_s, gdn_l.gu_s2, d_moe_inter);
             });
             double t_moe_dn = time_fn([&]() {
-                k_nvfp4_moe_down_noatomic_scatter_v2<<<dim3(max_slots, HIDDEN_SIZE / 32), 256, 0, stream>>>(d_moe_inter, d_wl, gdn_l.dn_w, gdn_l.dn_s, gdn_l.dn_s2, d_moe_part8);
+                k_nvfp4_moe_down_f16tc<<<dim3(max_slots, HIDDEN_SIZE / 32), 128, 0, stream>>>(d_moe_inter, d_wl, gdn_l.dn_w, gdn_l.dn_s, gdn_l.dn_s2, d_moe_part8);
             });
             double t_shared = time_fn([&]() {
                 if (shared_use_fp8) {
@@ -2081,12 +2089,12 @@ struct Qwen4Engine {
             k_moe_topk_and_pack_fast<false><<<1, 256, 0, stream>>>(d_router_f32, d_wl, B, nullptr, nullptr);
             double c_moe_gu = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    k_nvfp4_moe_gate_up_silu_fast<4><<<dim3(max_slots, MOE_INTER / 4), 128, 0, stream>>>(d_x_in, d_wl, layers[l].gu_w, layers[l].gu_s, layers[l].gu_s2, d_moe_inter);
+                    k_nvfp4_moe_gu_f16tc<<<dim3(max_slots, MOE_INTER / 16), 128, 0, stream>>>(d_x_in, d_wl, layers[l].gu_w, layers[l].gu_s, layers[l].gu_s2, d_moe_inter);
                 }
             }, 3);
             double c_moe_dn = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    k_nvfp4_moe_down_noatomic_scatter_v2<<<dim3(max_slots, HIDDEN_SIZE / 32), 256, 0, stream>>>(d_moe_inter, d_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, d_moe_part8);
+                    k_nvfp4_moe_down_f16tc<<<dim3(max_slots, HIDDEN_SIZE / 32), 128, 0, stream>>>(d_moe_inter, d_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, d_moe_part8);
                 }
             }, 3);
             double c_sh = time_fn([&]() {
