@@ -277,9 +277,13 @@ __global__ void k_tc_mxfp8_splitk_noatomic_b8(
     __nv_bfloat16* __restrict__ Y_bf16,  // [B, M] (used if gridDim.y == 1)
     int B, int M, int K
 ) {
-    alignas(16) __shared__ uint8_t s_x[8][K_SLICE];
-    alignas(16) __shared__ uint8_t s_xsc[8][K_SLICE / 32];
-    __shared__ float s_red[4][16][8];
+    union {
+        struct {
+            alignas(16) uint8_t s_x[8][K_SLICE];
+            alignas(16) uint8_t s_xsc[8][K_SLICE / 32];
+        } x;
+        float s_red[4][16][8];
+    } __shared__ sm;
 
     const int tid     = threadIdx.x; // 0..127
     const int warp_id = tid >> 5;    // 0..3
@@ -296,7 +300,7 @@ __global__ void k_tc_mxfp8_splitk_noatomic_b8(
     for (int i = tid; i < total_u4; i += 128) {
         int b   = i / u4_per_row;
         int off = i - b * u4_per_row;
-        reinterpret_cast<uint4*>(&s_x[b][0])[off] =
+        reinterpret_cast<uint4*>(&sm.x.s_x[b][0])[off] =
             reinterpret_cast<const uint4*>(X_fp8 + (size_t)b * K + k_start)[off];
     }
     const int sc_per_row = K_SLICE >> 5;
@@ -304,7 +308,7 @@ __global__ void k_tc_mxfp8_splitk_noatomic_b8(
     for (int i = tid; i < total_sc; i += 128) {
         int b   = i / sc_per_row;
         int off = i - b * sc_per_row;
-        s_xsc[b][off] = X_sc[(size_t)b * (K >> 5) + (k_start >> 5) + off];
+        sm.x.s_xsc[b][off] = X_sc[(size_t)b * (K >> 5) + (k_start >> 5) + off];
     }
     __syncthreads();
 
@@ -320,8 +324,8 @@ __global__ void k_tc_mxfp8_splitk_noatomic_b8(
     const uint8_t* wh = W_fp8 + (size_t)r_hi_c * K + k_w_glob;
     const uint8_t* sl = W_sc  + (size_t)r_lo_c * (K >> 5) + (k_w_glob >> 5);
     const uint8_t* sh = W_sc  + (size_t)r_hi_c * (K >> 5) + (k_w_glob >> 5);
-    const uint8_t* xr  = (grp < B) ? &s_x[grp][k_w_loc] : &s_x[0][0];
-    const uint8_t* xsr = (grp < B) ? &s_xsc[grp][k_w_loc >> 5] : &s_xsc[0][0];
+    const uint8_t* xr  = (grp < B) ? &sm.x.s_x[grp][k_w_loc] : &sm.x.s_x[0][0];
+    const uint8_t* xsr = (grp < B) ? &sm.x.s_xsc[grp][k_w_loc >> 5] : &sm.x.s_xsc[0][0];
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
@@ -348,20 +352,21 @@ __global__ void k_tc_mxfp8_splitk_noatomic_b8(
         mma_m16n8k32_mxfp8(d0, d1, d2, d3, w2.z, w3.z, w2.w, w3.w, xv3.x, xv3.y, (sc4 >> 24) & 0xFFu, (xs4 >> 24) & 0xFFu);
     }
 
+    __syncthreads();
     int c0 = t4 * 2, c1 = t4 * 2 + 1;
-    s_red[warp_id][grp][c0]     = d0;
-    s_red[warp_id][grp][c1]     = d1;
-    s_red[warp_id][grp + 8][c0] = d2;
-    s_red[warp_id][grp + 8][c1] = d3;
+    sm.s_red[warp_id][grp][c0]     = d0;
+    sm.s_red[warp_id][grp][c1]     = d1;
+    sm.s_red[warp_id][grp + 8][c0] = d2;
+    sm.s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
-    int b     = tid >> 4; // 0..7 (contiguous r_loc across lanes -> coalesced STG!)
+    int b     = tid >> 4; // 0..7 (contiguous r_loc across lanes -> 100% coalesced STG!)
     int r_loc = tid & 15; // 0..15
     int r_out = row0 + r_loc;
     if (b < B && r_out < M) {
-        float sum = (s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b]);
+        float sum = (sm.s_red[0][r_loc][b] + sm.s_red[1][r_loc][b]) + (sm.s_red[2][r_loc][b] + sm.s_red[3][r_loc][b]);
         if (Y_part != nullptr) {
-            Y_part[((size_t)b * M + r_out) * n_splits + blockIdx.y] = sum;
+            Y_part[((size_t)b * n_splits + blockIdx.y) * M + r_out] = sum;
         } else {
             Y_bf16[(size_t)b * M + r_out] = __float2bfloat16(sum);
         }
@@ -379,9 +384,13 @@ __global__ void k_tc_fp8_splitk_noatomic_b8(
     __nv_bfloat16* __restrict__ Y_bf16,  // [B, M]
     int B, int M, int K
 ) {
-    alignas(16) __shared__ uint8_t s_x[8][K_SLICE];
-    alignas(16) __shared__ uint8_t s_xsc[8][K_SLICE / 32];
-    __shared__ float s_red[4][16][8];
+    union {
+        struct {
+            alignas(16) uint8_t s_x[8][K_SLICE];
+            alignas(16) uint8_t s_xsc[8][K_SLICE / 32];
+        } x;
+        float s_red[4][16][8];
+    } __shared__ sm;
 
     const int tid     = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -398,7 +407,7 @@ __global__ void k_tc_fp8_splitk_noatomic_b8(
     for (int i = tid; i < total_u4; i += 128) {
         int b   = i / u4_per_row;
         int off = i - b * u4_per_row;
-        reinterpret_cast<uint4*>(&s_x[b][0])[off] =
+        reinterpret_cast<uint4*>(&sm.x.s_x[b][0])[off] =
             reinterpret_cast<const uint4*>(X_fp8 + (size_t)b * K + k_start)[off];
     }
     const int sc_per_row = K_SLICE >> 5;
@@ -406,7 +415,7 @@ __global__ void k_tc_fp8_splitk_noatomic_b8(
     for (int i = tid; i < total_sc; i += 128) {
         int b   = i / sc_per_row;
         int off = i - b * sc_per_row;
-        s_xsc[b][off] = X_sc[(size_t)b * (K >> 5) + (k_start >> 5) + off];
+        sm.x.s_xsc[b][off] = X_sc[(size_t)b * (K >> 5) + (k_start >> 5) + off];
     }
     __syncthreads();
 
@@ -420,8 +429,8 @@ __global__ void k_tc_fp8_splitk_noatomic_b8(
     const int r_hi_c = min(r_hi, M - 1);
     const uint8_t* wl = W_fp8 + (size_t)r_lo_c * K + k_w_glob;
     const uint8_t* wh = W_fp8 + (size_t)r_hi_c * K + k_w_glob;
-    const uint8_t* xr  = (grp < B) ? &s_x[grp][k_w_loc] : &s_x[0][0];
-    const uint8_t* xsr = (grp < B) ? &s_xsc[grp][k_w_loc >> 5] : &s_xsc[0][0];
+    const uint8_t* xr  = (grp < B) ? &sm.x.s_x[grp][k_w_loc] : &sm.x.s_x[0][0];
+    const uint8_t* xsr = (grp < B) ? &sm.x.s_xsc[grp][k_w_loc >> 5] : &sm.x.s_xsc[0][0];
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
@@ -445,20 +454,21 @@ __global__ void k_tc_fp8_splitk_noatomic_b8(
         mma_m16n8k32_mxfp8(d0, d1, d2, d3, w2.z, w3.z, w2.w, w3.w, xv3.x, xv3.y, 127u, (xs4 >> 24) & 0xFFu);
     }
 
+    __syncthreads();
     int c0 = t4 * 2, c1 = t4 * 2 + 1;
-    s_red[warp_id][grp][c0]     = d0;
-    s_red[warp_id][grp][c1]     = d1;
-    s_red[warp_id][grp + 8][c0] = d2;
-    s_red[warp_id][grp + 8][c1] = d3;
+    sm.s_red[warp_id][grp][c0]     = d0;
+    sm.s_red[warp_id][grp][c1]     = d1;
+    sm.s_red[warp_id][grp + 8][c0] = d2;
+    sm.s_red[warp_id][grp + 8][c1] = d3;
     __syncthreads();
 
     int b     = tid >> 4;
     int r_loc = tid & 15;
     int r_out = row0 + r_loc;
     if (b < B && r_out < M) {
-        float sum = ((s_red[0][r_loc][b] + s_red[1][r_loc][b]) + (s_red[2][r_loc][b] + s_red[3][r_loc][b])) * W_sc[r_out];
+        float sum = ((sm.s_red[0][r_loc][b] + sm.s_red[1][r_loc][b]) + (sm.s_red[2][r_loc][b] + sm.s_red[3][r_loc][b])) * W_sc[r_out];
         if (Y_part != nullptr) {
-            Y_part[((size_t)b * M + r_out) * n_splits + blockIdx.y] = sum;
+            Y_part[((size_t)b * n_splits + blockIdx.y) * M + r_out] = sum;
         } else {
             Y_bf16[(size_t)b * M + r_out] = __float2bfloat16(sum);
         }

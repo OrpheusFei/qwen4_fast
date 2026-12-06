@@ -7,4 +7,6 @@ exp1_jmeans_fp8	HEAD	jmeans-fp8	3.367	297.0	5.225	411	5.521	378	1033.0	875.6	10/
 exp1_nvfp4	HEAD	nvfp4-lm	3.185	313.9	-	413	-	182	-	-	10/10	n/a	-	-	KEEP	Exp1 max-speed NVFP4 lm_head (-243 us B1 vs W14b!)
 exp2_jmeans_fp6	HEAD	jmeans-fp6	3.219	310.7	5.061	408	5.175	347	1081.6	849.9	10/10	1/1,8/8	92.68%	97.50%	KEEP	Wave16 Last-Block HC/Sh/Router + nosplit qkvz/ba + LDG128 MXFP6 (-346 us MEGA, -204 us MXFP6!)
 exp2_jmeans_fp8	HEAD	jmeans-fp8	3.224	310.1	5.057	408	5.181	351	-	-	10/10	1/1,8/8	-	-	KEEP	Wave16 jmeans-FP8 (680 CTAs -> 333-351 us)
-exp2_nvfp4	HEAD	nvfp4-lm	3.081	324.6	4.898	408	5.039	183	-	-	10/10	n/a	93.29%	98.00%	KEEP	Wave16 NVFP4: B1=3.081ms (matches qwengine!), B8=4.898ms (beats Perence V24!)
+exp2_nvfp4	64b990d	nvfp4-lm	3.081	324.6	4.898	408	5.039	183	-	-	10/10	n/a	93.29%	98.00%	KEEP	Wave16 NVFP4: B1=3.081ms (matches qwengine!), B8=4.898ms (beats Perence V24!)
+exp3_jmeans_fp6	HEAD	jmeans-fp6	3.127	319.8	4.827	390	4.919	323	1180.2	976.1	10/10	1/1,8/8	-	-	KEEP	Wave17: 64-CTA Last-Block gdn.ba + coalesced [B,S,M] Split-K + 2xM K=1024 nosplit + 288-CTA HC down + 128-CTA HC up (-256 us MEGA, +126 tok/s code, +99 tok/s edit!)
+exp3_nvfp4	HEAD	nvfp4-lm	2.983	335.3	4.658	390	4.779	182	1146.6	979.6	10/10	n/a	-	-	KEEP	Wave17 NVFP4: B1=2.983ms SUB-3ms (beats qwengine 3.080ms!), B8=4.658ms (beats Perence 4.960ms by 302us!), df2=390us (beats Perence 397us!)

@@ -337,13 +337,19 @@ __global__ void k_hc_combine_part_and_norm(
 
     float bf[8];
     if (out_part8 != nullptr) {
-        const float4* op = reinterpret_cast<const float4*>(out_part8 + ((size_t)b * HIDDEN_SIZE + tid * 8) * 8);
+        // Wave 17: 100% coalesced [B, 4, 2048] layout -> 2x float4 LDG.128 per split!
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float4* op = reinterpret_cast<const float4*>(out_part8 + ((size_t)b * 4 + p) * HIDDEN_SIZE);
+            float4 a = op[tid * 2 + 0];
+            float4 c = op[tid * 2 + 1];
+            acc[0] += a.x; acc[1] += a.y; acc[2] += a.z; acc[3] += a.w;
+            acc[4] += c.x; acc[5] += c.y; acc[6] += c.z; acc[7] += c.w;
+        }
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            float4 a = op[j * 2 + 0];
-            float4 c = op[j * 2 + 1];
-            float v  = ((a.x + a.y) + (a.z + a.w)) + ((c.x + c.y) + (c.z + c.w));
-            bf[j] = __bfloat162float(__float2bfloat16(v));
+            bf[j] = __bfloat162float(__float2bfloat16(acc[j]));
         }
     } else {
         uint4 bv = reinterpret_cast<const uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid];

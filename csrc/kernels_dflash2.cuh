@@ -29,16 +29,19 @@ __global__ void k_plain_rmsnorm_2048(
 
     float xf[8], wf[8], sq = 0.0f;
     if (x_part10 != nullptr) {
-        const float2* pp = reinterpret_cast<const float2*>(x_part10 + ((size_t)b * HIDDEN_SIZE + tid * 8) * 10);
+        // Coalesced [B, 10, 2048] layout -> 2x float4 LDG.128 per split!
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int p = 0; p < 10; ++p) {
+            const float4* pp = reinterpret_cast<const float4*>(x_part10 + ((size_t)b * 10 + p) * HIDDEN_SIZE);
+            float4 a = pp[tid * 2 + 0];
+            float4 c = pp[tid * 2 + 1];
+            acc[0] += a.x; acc[1] += a.y; acc[2] += a.z; acc[3] += a.w;
+            acc[4] += c.x; acc[5] += c.y; acc[6] += c.z; acc[7] += c.w;
+        }
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            float s = 0.0f;
-            #pragma unroll
-            for (int p = 0; p < 5; ++p) {
-                float2 f = pp[j * 5 + p];
-                s += f.x + f.y;
-            }
-            xf[j] = __bfloat162float(__float2bfloat16(s));
+            xf[j] = __bfloat162float(__float2bfloat16(acc[j]));
             sq = fmaf(xf[j], xf[j], sq);
         }
         #pragma unroll
@@ -158,18 +161,20 @@ __global__ void k_dflash_grouped_conv(
     int b = blockIdx.x;
     int d = blockIdx.y * blockDim.x + threadIdx.x; // 0..2047
     if (d >= HIDDEN_SIZE) return;
-    // Cooperatively reduce coeffs_part4 [B, 512, 4] -> coeffs [B, 512] on side==0 (threads d < 512)!
+    // Cooperatively reduce coalesced coeffs_part4 [B, 4, 512] -> coeffs [B, 512] on side==0!
     if (side == 0 && coeffs_part4 != nullptr && d < 512) {
-        float4 f = reinterpret_cast<const float4*>(coeffs_part4 + (size_t)b * 512 * 4)[d];
-        coeffs[(size_t)b * 512 + d] = __float2bfloat16((f.x + f.y) + (f.z + f.w));
+        const float* cp = coeffs_part4 + (size_t)b * 4 * 512 + d;
+        float s = (cp[0 * 512] + cp[1 * 512]) + (cp[2 * 512] + cp[3 * 512]);
+        coeffs[(size_t)b * 512 + d] = __float2bfloat16(s);
     }
     int g = d >> 4; // group_size = 16 -> 0..127
     int pos_in_blk = b & (block_size - 1);
 
     auto load_coeff = [&](int idx_c) -> float {
         if (side == 0 && coeffs_part4 != nullptr) {
-            float4 f = reinterpret_cast<const float4*>(coeffs_part4 + (size_t)b * 512 * 4)[idx_c];
-            return __bfloat162float(__float2bfloat16((f.x + f.y) + (f.z + f.w)));
+            const float* cp = coeffs_part4 + (size_t)b * 4 * 512 + idx_c;
+            float s = (cp[0 * 512] + cp[1 * 512]) + (cp[2 * 512] + cp[3 * 512]);
+            return __bfloat162float(__float2bfloat16(s));
         }
         return __bfloat162float(coeffs[(size_t)b * 512 + idx_c]);
     };
@@ -230,17 +235,19 @@ __global__ void k_dflash_conv_finish_add_rmsnorm(
 
     auto load_x = [&](int tb, float dst[8]) {
         if constexpr (N_SPLITS > 0) {
-            constexpr int V4 = N_SPLITS / 4;
-            const float4* pp = reinterpret_cast<const float4*>(x_part + ((size_t)tb * HIDDEN_SIZE + d0) * N_SPLITS);
+            // 100% coalesced [B, N_SPLITS, 2048] layout -> 2x float4 LDG.128 per split!
+            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int p = 0; p < N_SPLITS; ++p) {
+                const float4* pp = reinterpret_cast<const float4*>(x_part + ((size_t)tb * N_SPLITS + p) * HIDDEN_SIZE);
+                float4 a = pp[tid * 2 + 0];
+                float4 c = pp[tid * 2 + 1];
+                acc[0] += a.x; acc[1] += a.y; acc[2] += a.z; acc[3] += a.w;
+                acc[4] += c.x; acc[5] += c.y; acc[6] += c.z; acc[7] += c.w;
+            }
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                float s = 0.0f;
-                #pragma unroll
-                for (int p = 0; p < V4; ++p) {
-                    float4 f = pp[j * V4 + p];
-                    s += (f.x + f.y) + (f.z + f.w);
-                }
-                dst[j] = __bfloat162float(__float2bfloat16(s));
+                dst[j] = __bfloat162float(__float2bfloat16(acc[j]));
             }
         } else {
             uint4 xv = reinterpret_cast<const uint4*>(x_bf16 + (size_t)tb * HIDDEN_SIZE)[tid];
@@ -331,11 +338,12 @@ __global__ void k_dflash_ctx_kv_store(
     int slot = pos & (DFLASH_SLIDING_WIN - 1);
 
     const __nv_bfloat16* row = kv_raw + (size_t)b * 512;
-    const float4* prow4 = (kv_part4 != nullptr) ? reinterpret_cast<const float4*>(kv_part4 + (size_t)b * 512 * 4) : nullptr;
+    const float* pbase = (kv_part4 != nullptr) ? (kv_part4 + (size_t)b * 4 * 512) : nullptr;
     auto load_bf16 = [&](int col) -> __nv_bfloat16 {
-        if (prow4 != nullptr) {
-            float4 f = prow4[col];
-            return __float2bfloat16((f.x + f.y) + (f.z + f.w));
+        if (pbase != nullptr) {
+            float s = (pbase[0 * 512 + col] + pbase[1 * 512 + col])
+                    + (pbase[2 * 512 + col] + pbase[3 * 512 + col]);
+            return __float2bfloat16(s);
         }
         return row[col];
     };
@@ -384,11 +392,12 @@ __global__ void k_dflash_block_qknorm_rope(
     int d = threadIdx.x; // 0..127
     int pos = d_start_pos[0] + b;
     const __nv_bfloat16* row = qkv_raw + (size_t)b * 2560;
-    const float4* prow4 = (qkv_part4 != nullptr) ? reinterpret_cast<const float4*>(qkv_part4 + (size_t)b * 2560 * 4) : nullptr;
+    const float* pbase = (qkv_part4 != nullptr) ? (qkv_part4 + (size_t)b * 4 * 2560) : nullptr;
     auto load_bf16 = [&](int col) -> __nv_bfloat16 {
-        if (prow4 != nullptr) {
-            float4 f = prow4[col];
-            return __float2bfloat16((f.x + f.y) + (f.z + f.w));
+        if (pbase != nullptr) {
+            float s = (pbase[0 * 2560 + col] + pbase[1 * 2560 + col])
+                    + (pbase[2 * 2560 + col] + pbase[3 * 2560 + col]);
+            return __float2bfloat16(s);
         }
         return row[col];
     };
@@ -786,8 +795,9 @@ __global__ void k_dflash2_selector_greedy(
             float p_val = __bfloat162float(pred_cb[(size_t)pid * 256 + tid]);
             float h_val;
             if (h_proj_part4 != nullptr) {
-                float4 hf = reinterpret_cast<const float4*>(h_proj_part4 + (size_t)s * 256 * 4)[tid];
-                h_val = __bfloat162float(__float2bfloat16((hf.x + hf.y) + (hf.z + hf.w)));
+                const float* hp = h_proj_part4 + (size_t)s * 4 * 256 + tid;
+                float sum = (hp[0 * 256] + hp[1 * 256]) + (hp[2 * 256] + hp[3 * 256]);
+                h_val = __bfloat162float(__float2bfloat16(sum));
             } else {
                 h_val = __bfloat162float(h_proj[s * 256 + tid]);
             }
