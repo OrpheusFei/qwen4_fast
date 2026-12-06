@@ -9,3 +9,4 @@ __pycache__/
 .env
 *api_key*
 *secret*
+reference/
