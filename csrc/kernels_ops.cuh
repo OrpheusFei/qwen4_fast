@@ -305,11 +305,12 @@ __global__ void k_hc_combine_part_and_norm(
     __nv_bfloat16* __restrict__ hyper_io,         // [B, 8192] updated in place
     const float* __restrict__ out_part8,          // [B, 2048, 8] FP32 from 8-split gdn.out/attn.o (nullable -> uses block_out)
     const __nv_bfloat16* __restrict__ block_out,  // [B, 2048] fallback if out_part8 == nullptr
-    const float* __restrict__ inj_part32,         // [B, 4, 32] FP32 deterministic W_inj splits
+    const float* __restrict__ inj_part32,         // [B, 4, 32] FP32 deterministic W_inj splits (nullable -> uses inj_ready!)
     const __nv_bfloat16* __restrict__ next_nw,    // [8192] (nullptr to skip norm)
     __nv_bfloat16* __restrict__ next_normed,      // [B, 8192]
     uint8_t* __restrict__ next_mxfp8_w = nullptr, // optional inline MXFP8 [B, 8192]
-    uint8_t* __restrict__ next_mxfp8_s = nullptr  // optional inline MXFP8 scales [B, 256]
+    uint8_t* __restrict__ next_mxfp8_s = nullptr, // optional inline MXFP8 scales [B, 256]
+    const float* __restrict__ inj_ready = nullptr // optional pre-computed [B, 4] = 2*sigmoid(sum*0.25)
 ) {
     int b   = blockIdx.x;
     int s   = blockIdx.y; // 0..3
@@ -317,13 +318,18 @@ __global__ void k_hc_combine_part_and_norm(
 
     __shared__ float s_iw;
     __shared__ float smem[8];
-    if (tid < 32) {
-        float iv = inj_part32[((size_t)b * HC_COUNT + s) * 32 + tid];
-        iv = warp_reduce_sum(iv);
-        if (tid == 0) s_iw = 2.0f * sigmoid_f32(iv * 0.25f);
+    float iw;
+    if (inj_ready != nullptr) {
+        iw = inj_ready[b * HC_COUNT + s];
+    } else {
+        if (tid < 32) {
+            float iv = inj_part32[((size_t)b * HC_COUNT + s) * 32 + tid];
+            iv = warp_reduce_sum(iv);
+            if (tid == 0) s_iw = 2.0f * sigmoid_f32(iv * 0.25f);
+        }
+        __syncthreads();
+        iw = s_iw;
     }
-    __syncthreads();
-    float iw = s_iw;
 
     __nv_bfloat16* hp = hyper_io + (size_t)b * HC_DIM + s * HIDDEN_SIZE;
     uint4 hv = reinterpret_cast<const uint4*>(hp)[tid];
@@ -407,11 +413,12 @@ __global__ void k_hc_combine_moe_part_sh_and_norm(
     __nv_bfloat16* __restrict__ hyper_io,         // [B, 8192]
     const float* __restrict__ moe_part8,          // [B, 8, 2048] FP32 (deterministic rank order 0..7!)
     const __nv_bfloat16* __restrict__ sh_out,     // [B, 2048]
-    const float* __restrict__ inj_part32,         // [B, 4, 32] FP32 deterministic W_inj splits
+    const float* __restrict__ inj_part32,         // [B, 4, 32] FP32 (nullable -> uses inj_ready!)
     const __nv_bfloat16* __restrict__ next_nw,    // [8192] (nullptr to skip norm)
     __nv_bfloat16* __restrict__ next_normed,      // [B, 8192]
     uint8_t* __restrict__ next_mxfp8_w = nullptr,
-    uint8_t* __restrict__ next_mxfp8_s = nullptr
+    uint8_t* __restrict__ next_mxfp8_s = nullptr,
+    const float* __restrict__ inj_ready = nullptr
 ) {
     int b   = blockIdx.x;
     int s   = blockIdx.y; // 0..3
@@ -419,13 +426,18 @@ __global__ void k_hc_combine_moe_part_sh_and_norm(
 
     __shared__ float s_iw;
     __shared__ float smem[8];
-    if (tid < 32) {
-        float iv = inj_part32[((size_t)b * HC_COUNT + s) * 32 + tid];
-        iv = warp_reduce_sum(iv);
-        if (tid == 0) s_iw = 2.0f * sigmoid_f32(iv * 0.25f);
+    float iw;
+    if (inj_ready != nullptr) {
+        iw = inj_ready[b * HC_COUNT + s];
+    } else {
+        if (tid < 32) {
+            float iv = inj_part32[((size_t)b * HC_COUNT + s) * 32 + tid];
+            iv = warp_reduce_sum(iv);
+            if (tid == 0) s_iw = 2.0f * sigmoid_f32(iv * 0.25f);
+        }
+        __syncthreads();
+        iw = s_iw;
     }
-    __syncthreads();
-    float iw = s_iw;
 
     __nv_bfloat16* hp = hyper_io + (size_t)b * HC_DIM + s * HIDDEN_SIZE;
     const __nv_bfloat16* sp = sh_out + (size_t)b * HIDDEN_SIZE;

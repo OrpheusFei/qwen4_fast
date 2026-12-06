@@ -5,3 +5,6 @@ w15_init_fp6	8319bc0	jmeans-fp6	3.692	270.9	6.566	412	6.822	535	-	-	PASS	1/1,8/8
 w15_init_fp8	8319bc0	jmeans-fp8	3.527	283.5	6.399	412	6.651	367	824.9	705.9	10/10	1/1,8/8	-	-	DIAG	Initial W15 jmeans-FP8: 10/10 0-diff parity PASS!
 exp1_jmeans_fp8	HEAD	jmeans-fp8	3.367	297.0	5.225	411	5.521	378	1033.0	875.6	10/10	1/1,8/8	-	-	KEEP	Coalesced HC+Shared reduce & split-K stores (-1.174 ms B8, -160 us B1!)
 exp1_nvfp4	HEAD	nvfp4-lm	3.185	313.9	-	413	-	182	-	-	10/10	n/a	-	-	KEEP	Exp1 max-speed NVFP4 lm_head (-243 us B1 vs W14b!)
+exp2_jmeans_fp6	HEAD	jmeans-fp6	3.219	310.7	5.061	408	5.175	347	1081.6	849.9	10/10	1/1,8/8	92.68%	97.50%	KEEP	Wave16 Last-Block HC/Sh/Router + nosplit qkvz/ba + LDG128 MXFP6 (-346 us MEGA, -204 us MXFP6!)
+exp2_jmeans_fp8	HEAD	jmeans-fp8	3.224	310.1	5.057	408	5.181	351	-	-	10/10	1/1,8/8	-	-	KEEP	Wave16 jmeans-FP8 (680 CTAs -> 333-351 us)
+exp2_nvfp4	HEAD	nvfp4-lm	3.081	324.6	4.898	408	5.039	183	-	-	10/10	n/a	93.29%	98.00%	KEEP	Wave16 NVFP4: B1=3.081ms (matches qwengine!), B8=4.898ms (beats Perence V24!)
