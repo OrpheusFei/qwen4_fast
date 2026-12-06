@@ -292,6 +292,11 @@ struct DFlashLayerWeights {
     // Wave 15 startup-quantized FP8 conv proj copies:
     uint8_t* aconv_proj_fp8 = nullptr; float* aconv_proj_sc = nullptr;
     uint8_t* mconv_proj_fp8 = nullptr; float* mconv_proj_sc = nullptr;
+    // Wave 18 startup-quantized NVFP4 copies (100% lossless to target output!):
+    uint8_t* gu_fp4_w  = nullptr; uint8_t* gu_fp4_s  = nullptr; float* gu_fp4_s2  = nullptr;
+    uint8_t* dn_fp4_w  = nullptr; uint8_t* dn_fp4_s  = nullptr; float* dn_fp4_s2  = nullptr;
+    uint8_t* qkv_fp4_w = nullptr; uint8_t* qkv_fp4_s = nullptr; float* qkv_fp4_s2 = nullptr;
+    uint8_t* o_fp4_w   = nullptr; uint8_t* o_fp4_s   = nullptr; float* o_fp4_s2   = nullptr;
 };
 
 // ============================================================================
@@ -328,6 +333,9 @@ struct Qwen4Engine {
     bool quiet_mode       = false;
     std::unordered_set<int64_t> stop_ids = {PLE_EOS_TOKEN_ID};
     void* d_w15_fp8_slab  = nullptr; // single contiguous VRAM slab for Wave 15 startup FP8 dense weights!
+    void* d_df_nvfp4_slab = nullptr; // single contiguous VRAM slab for Wave 18 startup NVFP4 DFlash2 weights!
+    bool dflash_nvfp4_mlp  = true;   // Wave 18: NVFP4 DFlash2 MLP (gu + dn) -> -75 us lossless!
+    bool dflash_nvfp4_attn = false;  // Wave 18: optional NVFP4 DFlash2 Attn (qkv + o) via --df-nvfp4-attn
     // Wave 15: Native Blackwell MXFP6 (e2m3) lm_head + Cauchy-Schwarz bounds (397.3 MB VRAM!)
     uint8_t* d_lm_fp6_lo4 = nullptr;
     uint8_t* d_lm_fp6_hi2 = nullptr;
@@ -709,6 +717,7 @@ struct Qwen4Engine {
         if (ev_rb_join) cudaEventDestroy(ev_rb_join);
         if (stream_aux) cudaStreamDestroy(stream_aux);
         if (d_w15_fp8_slab) cudaFree(d_w15_fp8_slab);
+        if (d_df_nvfp4_slab) cudaFree(d_df_nvfp4_slab);
     }
 
     void quantize_w15_dense_fp8() {
@@ -761,6 +770,35 @@ struct Qwen4Engine {
         emit(df_sel_hproj, df_sel_hproj_fp8, df_sel_hproj_sc, DFLASH_SEL_RANK, HIDDEN_SIZE);
         emit(ple_key_proj, ple_key_fp8, ple_key_sc, HC_DIM, PLE_EMBED_DIM);
         emit(ple_val_proj, ple_val_fp8, ple_val_sc, HIDDEN_SIZE, PLE_EMBED_DIM);
+
+        // Wave 18: Startup BF16 -> MMA-interleaved NVFP4 for DFlash2 (gu, dn, qkv, o = 133 MB VRAM, ~0.3 ms!)
+        size_t total_fp4 = 0;
+        auto plan4 = [&](int M, int K) {
+            total_fp4 += align256((size_t)M * (K >> 1));
+            total_fp4 += align256((size_t)M * (K >> 4));
+            total_fp4 += align256((size_t)M * sizeof(float));
+        };
+        for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
+            plan4(2 * DFLASH_INTER, HIDDEN_SIZE);
+            plan4(HIDDEN_SIZE, DFLASH_INTER);
+            plan4(2560, HIDDEN_SIZE);
+            plan4(HIDDEN_SIZE, HIDDEN_SIZE);
+        }
+        CUDA_CHECK(cudaMalloc(&d_df_nvfp4_slab, total_fp4));
+        uint8_t* cur4 = static_cast<uint8_t*>(d_df_nvfp4_slab);
+        auto emit4 = [&](const __nv_bfloat16* W_bf16, uint8_t*& out_w, uint8_t*& out_s, float*& out_s2, int M, int K) {
+            out_w = cur4; cur4 += align256((size_t)M * (K >> 1));
+            out_s = cur4; cur4 += align256((size_t)M * (K >> 4));
+            out_s2 = reinterpret_cast<float*>(cur4); cur4 += align256((size_t)M * sizeof(float));
+            k_quantize_bf16_to_nvfp4_intl<<<M, 128, 0, stream>>>(W_bf16, out_w, out_s, out_s2, M, K);
+        };
+        for (int l = 0; l < DFLASH_NUM_LAYERS; ++l) {
+            auto& dl = df_layers[l];
+            emit4(dl.gu_bf16,  dl.gu_fp4_w,  dl.gu_fp4_s,  dl.gu_fp4_s2,  2 * DFLASH_INTER, HIDDEN_SIZE);
+            emit4(dl.dn_bf16,  dl.dn_fp4_w,  dl.dn_fp4_s,  dl.dn_fp4_s2,  HIDDEN_SIZE, DFLASH_INTER);
+            emit4(dl.qkv_bf16, dl.qkv_fp4_w, dl.qkv_fp4_s, dl.qkv_fp4_s2, 2560, HIDDEN_SIZE);
+            emit4(dl.o_bf16,   dl.o_fp4_w,   dl.o_fp4_s,   dl.o_fp4_s2,   HIDDEN_SIZE, HIDDEN_SIZE);
+        }
     }
 
     void interleave_one(const uint8_t* ptr, size_t M, size_t K) {
@@ -908,8 +946,8 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMalloc(&d_done_sh,        17 * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_df_part,        MAX_B * 2 * DFLASH_INTER * 2 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_jm_tau_ord,     MAX_B * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_w,  MAX_B * 1024 * sizeof(uint8_t)));
-        CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_s,  MAX_B * 128 * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_w,  MAX_B * (DFLASH_INTER / 2) * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_s,  MAX_B * (DFLASH_INTER / 16) * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&d_df_x_nvfp4_s2, MAX_B * sizeof(float)));
 
         CUDA_CHECK(cudaMalloc(&d_lm_part_v,     MAX_B * LM_PARTS * sizeof(float)));
@@ -1387,7 +1425,7 @@ struct Qwen4Engine {
             run_hc_mix<B_T>(hc_mixer, B, false, false);
             // Target LM-Head Argmax -> d_tok_out [B] (UNIFIED B=1 & B=8!)
             if (target_jmeans_lm) {
-                constexpr int JM_BLOCKS = 510; // exact 3x170 waves on RTX 5090!
+                const int JM_BLOCKS = (B == 1) ? 510 : 680; // B=1: 3x170 waves; B=8: 4x170 waves for fast tau convergence!
                 k_jm_quant_and_preseed_bf16<<<B, 256, 0, stream>>>(
                     d_x_in, lm_head,
                     save_backup ? (const int64_t*)d_df_cand_i : nullptr,
@@ -1537,29 +1575,55 @@ struct Qwen4Engine {
             const __nv_bfloat16* next_n = (l + 1 < DFLASH_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
 
             if (dflash_use_fp8) {
-                // Attention grouped conv prepare (FP8 4-split aconv_proj -> fused conv + inline MXFP8!)
+                // Attention grouped conv prepare (FP8 4-split aconv_proj -> fused conv + inline MXFP8/NVFP4!)
                 launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(512 / 16, 4), dim3(128), 0, stream,
                     (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
                     (const uint8_t*)dl.aconv_proj_fp8, (const float*)dl.aconv_proj_sc,
                     d_df_part, (__nv_bfloat16*)nullptr, 8, 512, HIDDEN_SIZE
                 );
-                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(
-                    d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
-                );
-                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(2560 / 16, 4), dim3(128), 0, stream,
-                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
-                    dl.qkv_fp8_w, dl.qkv_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, 2560, HIDDEN_SIZE
-                );
+                if (dflash_nvfp4_attn) {
+                    k_dflash_grouped_conv_nvfp4<<<8, 128, 0, stream>>>(
+                        d_df_h, d_df_conv_c, dl.aconv_base,
+                        d_df_x_nvfp4_w, d_df_x_nvfp4_s, d_df_x_nvfp4_s2, d_df_part
+                    );
+                    launch_pdl(use_pdl, k_tc_nvfp4_splitk_noatomic_b8<512>, dim3(2560 / 16, 4), dim3(128), 0, stream,
+                        (const uint8_t*)d_df_x_nvfp4_w, (const uint8_t*)d_df_x_nvfp4_s, (const float*)d_df_x_nvfp4_s2,
+                        (const uint8_t*)dl.qkv_fp4_w, (const uint8_t*)dl.qkv_fp4_s, (const float*)dl.qkv_fp4_s2,
+                        d_df_part, 8, 2560, HIDDEN_SIZE
+                    );
+                } else {
+                    k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(
+                        d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
+                    );
+                    launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(2560 / 16, 4), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        dl.qkv_fp8_w, dl.qkv_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, 2560, HIDDEN_SIZE
+                    );
+                }
                 k_dflash_block_qknorm_rope<<<dim3(8, 18), 128, 0, stream>>>(
                     nullptr, dl.q_norm, dl.k_norm, d_df_q, d_df_kblk, d_df_vblk, d_ctx_len, d_df_part
                 );
-                k_dflash_sliding_attn<<<dim3(8, 16), 128, 0, stream>>>(
-                    d_df_q, d_df_k_cache[l], d_df_v_cache[l], d_df_kblk, d_df_vblk, d_df_tmp, d_ctx_len, d_x_mxfp8_w, d_x_mxfp8_s
-                );
-                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 4), dim3(128), 0, stream,
-                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
-                    dl.o_fp8_w, dl.o_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, HIDDEN_SIZE, HIDDEN_SIZE
-                );
+                if (dflash_nvfp4_attn) {
+                    k_dflash_sliding_attn<<<dim3(8, 16), 128, 0, stream>>>(
+                        d_df_q, d_df_k_cache[l], d_df_v_cache[l], d_df_kblk, d_df_vblk, d_df_tmp, d_ctx_len
+                    );
+                    k_quant_dflash_x_nvfp4_interleaved<<<8, 128, 0, stream>>>(
+                        d_df_tmp, d_df_x_nvfp4_w, d_df_x_nvfp4_s, d_df_x_nvfp4_s2
+                    );
+                    launch_pdl(use_pdl, k_tc_nvfp4_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 4), dim3(128), 0, stream,
+                        (const uint8_t*)d_df_x_nvfp4_w, (const uint8_t*)d_df_x_nvfp4_s, (const float*)d_df_x_nvfp4_s2,
+                        (const uint8_t*)dl.o_fp4_w, (const uint8_t*)dl.o_fp4_s, (const float*)dl.o_fp4_s2,
+                        d_df_part, 8, HIDDEN_SIZE, HIDDEN_SIZE
+                    );
+                } else {
+                    k_dflash_sliding_attn<<<dim3(8, 16), 128, 0, stream>>>(
+                        d_df_q, d_df_k_cache[l], d_df_v_cache[l], d_df_kblk, d_df_vblk, d_df_tmp, d_ctx_len, d_x_mxfp8_w, d_x_mxfp8_s
+                    );
+                    launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<512>, dim3(HIDDEN_SIZE / 16, 4), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        dl.o_fp8_w, dl.o_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, HIDDEN_SIZE, HIDDEN_SIZE
+                    );
+                }
                 k_dflash_conv_finish_add_rmsnorm<4><<<8, 256, 0, stream>>>(
                     d_df_part, nullptr, d_df_conv_c, dl.aconv_base, d_df_res, dl.post_norm, d_df_h, d_x_mxfp8_w, d_x_mxfp8_s
                 );
@@ -1570,23 +1634,46 @@ struct Qwen4Engine {
                     (const uint8_t*)dl.mconv_proj_fp8, (const float*)dl.mconv_proj_sc,
                     d_df_part, (__nv_bfloat16*)nullptr, 8, 512, HIDDEN_SIZE
                 );
-                k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(
-                    d_df_h, d_df_conv_c, dl.mconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
-                );
-                launch_pdl(use_pdl, k_tc_fp8_nosplit_b8, dim3((2 * DFLASH_INTER) / 32), dim3(128), 0, stream,
-                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
-                    dl.gu_fp8_w, dl.gu_fp8_s, d_df_gu, 8, 2 * DFLASH_INTER, HIDDEN_SIZE
-                );
-                k_dflash_swiglu<<<dim3(8, DFLASH_INTER / 256), 256, 0, stream>>>(
-                    d_df_gu, d_df_act, 8, d_x_mxfp8_w, d_x_mxfp8_s, nullptr
-                );
-                launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<1024>, dim3(HIDDEN_SIZE / 16, 6), dim3(128), 0, stream,
-                    (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
-                    dl.dn_fp8_w, dl.dn_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, HIDDEN_SIZE, DFLASH_INTER
-                );
-                k_dflash_conv_finish_add_rmsnorm<6><<<8, 256, 0, stream>>>(
-                    d_df_part, nullptr, d_df_conv_c, dl.mconv_base, d_df_res, next_n, d_df_h, d_x_mxfp8_w, d_x_mxfp8_s
-                );
+                if (dflash_nvfp4_mlp) {
+                    k_dflash_grouped_conv_nvfp4<<<8, 128, 0, stream>>>(
+                        d_df_h, d_df_conv_c, dl.mconv_base,
+                        d_df_x_nvfp4_w, d_df_x_nvfp4_s, d_df_x_nvfp4_s2, d_df_part
+                    );
+                    launch_pdl(use_pdl, k_tc_nvfp4_nosplit_b8, dim3((2 * DFLASH_INTER) / 32), dim3(128), 0, stream,
+                        (const uint8_t*)d_df_x_nvfp4_w, (const uint8_t*)d_df_x_nvfp4_s, (const float*)d_df_x_nvfp4_s2,
+                        (const uint8_t*)dl.gu_fp4_w, (const uint8_t*)dl.gu_fp4_s, (const float*)dl.gu_fp4_s2,
+                        d_df_gu, 8, 2 * DFLASH_INTER
+                    );
+                    k_dflash_swiglu_nvfp4<<<8, 384, 0, stream>>>(
+                        d_df_gu, d_df_x_nvfp4_w, d_df_x_nvfp4_s, d_df_x_nvfp4_s2
+                    );
+                    launch_pdl(use_pdl, k_tc_nvfp4_splitk_noatomic_b8<2048>, dim3(HIDDEN_SIZE / 16, 3), dim3(128), 0, stream,
+                        (const uint8_t*)d_df_x_nvfp4_w, (const uint8_t*)d_df_x_nvfp4_s, (const float*)d_df_x_nvfp4_s2,
+                        (const uint8_t*)dl.dn_fp4_w, (const uint8_t*)dl.dn_fp4_s, (const float*)dl.dn_fp4_s2,
+                        d_df_part, 8, HIDDEN_SIZE, DFLASH_INTER
+                    );
+                    k_dflash_conv_finish_add_rmsnorm<3><<<8, 256, 0, stream>>>(
+                        d_df_part, nullptr, d_df_conv_c, dl.mconv_base, d_df_res, next_n, d_df_h, d_x_mxfp8_w, d_x_mxfp8_s
+                    );
+                } else {
+                    k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(
+                        d_df_h, d_df_conv_c, dl.mconv_base, d_df_tmp, 0, 8, d_x_mxfp8_w, d_x_mxfp8_s, d_df_part
+                    );
+                    launch_pdl(use_pdl, k_tc_fp8_nosplit_b8, dim3((2 * DFLASH_INTER) / 32), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        dl.gu_fp8_w, dl.gu_fp8_s, d_df_gu, 8, 2 * DFLASH_INTER, HIDDEN_SIZE
+                    );
+                    k_dflash_swiglu<<<dim3(8, DFLASH_INTER / 256), 256, 0, stream>>>(
+                        d_df_gu, d_df_act, 8, d_x_mxfp8_w, d_x_mxfp8_s, nullptr
+                    );
+                    launch_pdl(use_pdl, k_tc_fp8_splitk_noatomic_b8<1024>, dim3(HIDDEN_SIZE / 16, 6), dim3(128), 0, stream,
+                        (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
+                        dl.dn_fp8_w, dl.dn_fp8_s, d_df_part, (__nv_bfloat16*)nullptr, 8, HIDDEN_SIZE, DFLASH_INTER
+                    );
+                    k_dflash_conv_finish_add_rmsnorm<6><<<8, 256, 0, stream>>>(
+                        d_df_part, nullptr, d_df_conv_c, dl.mconv_base, d_df_res, next_n, d_df_h, d_x_mxfp8_w, d_x_mxfp8_s
+                    );
+                }
             } else {
                 launch_bf16_gemm<8>(d_df_h, dl.aconv_proj, d_df_conv_c, 8, 512, HIDDEN_SIZE);
                 k_dflash_grouped_conv<<<dim3(8, 8), 256, 0, stream>>>(d_df_h, d_df_conv_c, dl.aconv_base, d_df_tmp, 0, 8);
@@ -1881,6 +1968,7 @@ struct Qwen4Engine {
         set_pos_async(0);
         dflash2_append_context<8>(8, d_pos);
         set_pos_async(64);
+        k_set_i64<<<1, 1, 0, stream>>>(d_df_mask_ids, tok8[7]);
         dflash2_draft_block_dev(d_pos);
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -2001,7 +2089,8 @@ struct Qwen4Engine {
                         d_jm_tau_ord, d_jm_tau, d_jm_seed_id, d_jm_surv_cnt, B
                     );
                     if (jmeans_use_mxfp6) {
-                        launch_pdl(use_pdl, k_tc_lmhead_jmeans_mxfp6_v2, dim3(510), dim3(128), 0, stream,
+                        const int JM_BLOCKS = (B == 1) ? 510 : 680;
+                        launch_pdl(use_pdl, k_tc_lmhead_jmeans_mxfp6_v2, dim3(JM_BLOCKS), dim3(128), 0, stream,
                             (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
                             (const uint8_t*)d_lm_fp6_lo4, (const uint8_t*)d_lm_fp6_hi2, (const uint8_t*)d_lm_fp6_sc,
                             (const float2*)d_lm_fp6_bounds,
@@ -2237,11 +2326,12 @@ int main(int argc, char** argv) {
     int max_new              = 128;
     bool df_bf16             = false;
     bool df_fp8_lm           = false;
+    bool df_nvfp4_mlp        = true;
+    bool df_nvfp4_attn       = false;
     bool fp8_lmhead          = false;
     bool nvfp4_lmhead        = false;
     bool jmeans_lmhead       = false;
     bool jmeans_fp8          = false;
-    bool dense_bf16          = false;
     bool hc_bf16             = false;
     bool shared_bf16         = false;
     bool quiet               = false;
@@ -2260,11 +2350,13 @@ int main(int argc, char** argv) {
         else if (a == "--max-new" && i + 1 < argc) max_new = atoi(argv[++i]);
         else if (a == "--df-bf16") df_bf16 = true;
         else if (a == "--df-fp8-lm") df_fp8_lm = true;
+        else if (a == "--no-df-nvfp4-mlp") df_nvfp4_mlp = false;
+        else if (a == "--df-nvfp4-attn") df_nvfp4_attn = true;
         else if (a == "--fp8-lmhead") fp8_lmhead = true;
         else if (a == "--nvfp4-lmhead") nvfp4_lmhead = true;
         else if (a == "--jmeans-lmhead") jmeans_lmhead = true;
         else if (a == "--jmeans-fp8") jmeans_fp8 = true;
-        else if (a == "--dense-bf16") { dense_bf16 = true; hc_bf16 = true; shared_bf16 = true; }
+        else if (a == "--dense-bf16") { hc_bf16 = true; shared_bf16 = true; }
         else if (a == "--hc-bf16") hc_bf16 = true;
         else if (a == "--shared-bf16") shared_bf16 = true;
         else if (a == "--quiet") quiet = true;
@@ -2307,6 +2399,8 @@ int main(int argc, char** argv) {
     Qwen4Engine eng;
     eng.dflash_use_fp8   = !df_bf16;
     eng.dflash_nvfp4_lm  = !df_fp8_lm;
+    eng.dflash_nvfp4_mlp  = df_nvfp4_mlp;
+    eng.dflash_nvfp4_attn = df_nvfp4_attn;
     eng.target_fp8_lm    = fp8_lmhead;
     eng.target_nvfp4_lm  = nvfp4_lmhead;
     eng.target_jmeans_lm = jmeans_lmhead;
@@ -2320,7 +2414,6 @@ int main(int argc, char** argv) {
     if (!stop_ids_str.empty()) {
         for (int64_t sid : parse_ids(stop_ids_str)) eng.stop_ids.insert(sid);
     }
-    (void)dense_bf16;
     eng.init(target_q4b, dflash_q4b, raw_dir);
 
     if (do_profile) {

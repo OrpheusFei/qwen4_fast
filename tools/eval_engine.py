@@ -41,7 +41,8 @@ def main():
     i = 0
     while i < len(extra):
         f = extra[i]
-        if f in ("--df-bf16", "--df-fp8-lm", "--fp8-lmhead", "--nvfp4-lmhead", "--jmeans-lmhead", "--jmeans-fp8",
+        if f in ("--df-bf16", "--df-fp8-lm", "--no-df-nvfp4-mlp", "--df-nvfp4-attn",
+                 "--fp8-lmhead", "--nvfp4-lmhead", "--jmeans-lmhead", "--jmeans-fp8",
                  "--dense-bf16", "--hc-bf16", "--shared-bf16", "--no-pdl", "--no-l2pin", "--l2pin", "--quiet"):
             cmd.append(f)
         elif f in ("--df-vocab", "--stop-ids") and i + 1 < len(extra):
