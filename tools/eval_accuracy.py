@@ -424,12 +424,21 @@ def main():
     args = ap.parse_args()
 
     CONFIG_MAP = {
-        "REF":      ["--dense-bf16", "--jmeans-lmhead"],
-        "FLAGSHIP": ["--jmeans-lmhead"],
-        "FAST4":    ["--nvfp4-lmhead"],
-        "HC_BF16":  ["--hc-bf16", "--jmeans-lmhead"],
-        "SH_BF16":  ["--shared-bf16", "--jmeans-lmhead"],
-        "JM_FP8":   ["--jmeans-lmhead", "--jmeans-fp8"],
+        "REF":       ["--dense-bf16", "--jmeans-lmhead"],
+        "FLAGSHIP":  ["--jmeans-lmhead"],
+        "FAST4":     ["--nvfp4-lmhead", "--shared-fp8"],
+        "HC_BF16":   ["--hc-bf16", "--jmeans-lmhead"],
+        "SH_BF16":   ["--shared-bf16", "--jmeans-lmhead"],
+        "SH_MXFP8":  ["--jmeans-lmhead", "--shared-mxfp8"],
+        "ATTN_FP6":  ["--jmeans-lmhead", "--attn-mxfp6"],
+        "FP6_EXACT": ["--fp6"],
+        "MOE_W4A4":  ["--jmeans-lmhead", "--moe-w4a4"],
+        "FP6_W4A4":  ["--fp6", "--moe-w4a4"],
+        "FP4_EXLM":  ["--jmeans-lmhead", "--shared-mxfp8", "--attn-nvfp4", "--moe-w4a4"],
+        "FP4_ATTN_EXLM": ["--jmeans-lmhead", "--shared-mxfp8", "--attn-nvfp4"],
+        "FP4_W4A4":  ["--fp4", "--moe-w4a4"],
+        "FP4_TURBO": ["--fp4"],
+        "JM_FP8":    ["--jmeans-lmhead", "--jmeans-fp8"],
     }
     configs = [(c.strip(), CONFIG_MAP[c.strip()]) for c in args.configs.split(",") if c.strip()]
 

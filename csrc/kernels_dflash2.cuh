@@ -228,6 +228,7 @@ __global__ void k_dflash_conv_finish_add_rmsnorm(
     uint4 b1v = (b >= 1) ? reinterpret_cast<const uint4*>(base + 3 * HIDDEN_SIZE)[tid] : make_uint4(0, 0, 0, 0);
     uint4 rv  = reinterpret_cast<const uint4*>(residual + (size_t)b * HIDDEN_SIZE)[tid];
     uint4 wv  = reinterpret_cast<const uint4*>(weight)[tid];
+    PDL_WAIT();
     const __nv_bfloat162* b0p = reinterpret_cast<const __nv_bfloat162*>(&b0v);
     const __nv_bfloat162* b1p = reinterpret_cast<const __nv_bfloat162*>(&b1v);
     const __nv_bfloat162* rp  = reinterpret_cast<const __nv_bfloat162*>(&rv);
@@ -391,6 +392,7 @@ __global__ void k_dflash_block_qknorm_rope(
     int h = blockIdx.y; // 0..15 = Q, 16..17 = KV
     int d = threadIdx.x; // 0..127
     int pos = d_start_pos[0] + b;
+    PDL_WAIT();
     const __nv_bfloat16* row = qkv_raw + (size_t)b * 2560;
     const float* pbase = (qkv_part4 != nullptr) ? (qkv_part4 + (size_t)b * 4 * 2560) : nullptr;
     auto load_bf16 = [&](int col) -> __nv_bfloat16 {
@@ -436,6 +438,7 @@ __global__ void k_dflash_block_qknorm_rope(
     } else {
         k_blk[((size_t)b * 2 + (h - 16)) * 128 + d] = __float2bfloat16(out_v);
     }
+    PDL_LAUNCH_DEPENDENTS();
 }
 
 // ============================================================================
@@ -463,6 +466,7 @@ __global__ void k_dflash_sliding_attn(
     const int lane    = tid & 31;    // 0..31 -> 4 dims: lane*4 .. lane*4+3
     const int ctx_len = d_ctx_len[0];
     constexpr float SCALE = 0.08838834764831845f; // 1 / sqrt(128)
+    PDL_WAIT();
 
     uint2 q2 = reinterpret_cast<const uint2*>(q_in + ((size_t)b * 16 + h) * 128)[lane];
     const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&q2);
@@ -549,10 +553,10 @@ __global__ void k_dflash_sliding_attn(
     size_t idx = (size_t)b * HIDDEN_SIZE + h * 128 + tid;
     if (mxfp8_w != nullptr) {
         warp_store_mxfp8(__bfloat162float(out_bf16), mxfp8_w, mxfp8_s, idx, idx >> 5, lane);
-        PDL_LAUNCH_DEPENDENTS();
     } else {
         out[idx] = out_bf16;
     }
+    PDL_LAUNCH_DEPENDENTS();
 }
 
 // SwiGLU activation for DFlash2 MLP: gu [B, 12288] (or 2-split FP32 gu_part2) -> act [B, 6144]
@@ -718,6 +722,7 @@ __global__ void k_dflash_lmhead_topk16_stage2(
     int s = blockIdx.x; // 0..6
     int tid = threadIdx.x; // 0..127
     constexpr int N_TOT = DF_TOPK_BLOCKS * 16; // 4096
+    PDL_WAIT();
 
     __shared__ float sv[N_TOT];
     __shared__ int   si[N_TOT];
@@ -752,6 +757,7 @@ __global__ void k_dflash_lmhead_topk16_stage2(
         }
         __syncthreads();
     }
+    PDL_LAUNCH_DEPENDENTS();
 }
 
 // ============================================================================
@@ -787,6 +793,7 @@ __global__ void k_dflash2_selector_greedy(
         s_cur_pred = anc;
         out_block[0] = anc;
     }
+    PDL_WAIT();
     __syncthreads();
 
     for (int s = 0; s < 7; ++s) {
@@ -832,6 +839,7 @@ __global__ void k_dflash2_selector_greedy(
         }
         __syncthreads();
     }
+    PDL_LAUNCH_DEPENDENTS();
 }
 
 } // namespace q4

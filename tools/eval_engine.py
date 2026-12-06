@@ -43,7 +43,11 @@ def main():
         f = extra[i]
         if f in ("--df-bf16", "--df-fp8-lm", "--no-df-nvfp4-mlp", "--df-nvfp4-attn",
                  "--fp8-lmhead", "--nvfp4-lmhead", "--jmeans-lmhead", "--jmeans-fp8",
-                 "--dense-bf16", "--hc-bf16", "--shared-bf16", "--shared-fp8", "--no-pdl", "--no-l2pin", "--l2pin", "--quiet"):
+                 "--fp6", "--fp4", "--dense-bf16", "--hc-bf16",
+                 "--shared-bf16", "--shared-fp8", "--shared-mxfp8",
+                 "--attn-mxfp8", "--attn-mxfp6", "--attn-nvfp4",
+                 "--moe-w4a4", "--no-moe-w4a4", "--no-hc-16split", "--no-hc-up-nosplit",
+                 "--no-pdl", "--no-l2pin", "--l2pin", "--quiet"):
             cmd.append(f)
         elif f in ("--df-vocab", "--stop-ids") and i + 1 < len(extra):
             cmd.extend([f, extra[i + 1]])

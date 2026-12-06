@@ -1,0 +1,41 @@
+Tokenizer loaded. Stop IDs: [248044, 248046]
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Generating test split:   0%|          | 0/164 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 164/164 [00:00<00:00, 16750.25 examples/s]
+
+[HumanEval-164] Running FLAGSHIP (--jmeans-lmhead) ...
+  => FLAGSHIP: pass@1 = 152/164 (92.68%) | exact_vs_ref = 164/164 | avg_tps = 1232.2 tok/s (avg_accept=7.019, wall=58.7s)
+
+[HumanEval-164] Running SH_MXFP8 (--jmeans-lmhead --shared-mxfp8) ...
+  => SH_MXFP8: pass@1 = 154/164 (93.90%) | exact_vs_ref = 88/164 | avg_tps = 1234.2 tok/s (avg_accept=6.956, wall=57.0s)
+
+[HumanEval-164] Running FP6_EXACT (--fp6) ...
+  => FP6_EXACT: pass@1 = 154/164 (93.90%) | exact_vs_ref = 92/164 | avg_tps = 1275.9 tok/s (avg_accept=7.023, wall=56.7s)
+
+[HumanEval-164] Running FP6_W4A4 (--fp6 --moe-w4a4) ...
+  => FP6_W4A4: pass@1 = 149/164 (90.85%) | exact_vs_ref = 76/164 | avg_tps = 1258.5 tok/s (avg_accept=6.990, wall=57.7s)
+
+[HumanEval-164] Running FP4_EXLM (--jmeans-lmhead --shared-mxfp8 --attn-nvfp4 --moe-w4a4) ...
+  => FP4_EXLM: pass@1 = 149/164 (90.85%) | exact_vs_ref = 52/164 | avg_tps = 1304.0 tok/s (avg_accept=6.993, wall=58.3s)
+
+[HumanEval-164] Running FP4_TURBO (--fp4) ...
+  => FP4_TURBO: pass@1 = 150/164 (91.46%) | exact_vs_ref = 57/164 | avg_tps = 1339.0 tok/s (avg_accept=6.995, wall=57.8s)
+Generating train split:   0%|          | 0/7473 [00:00<?, ? examples/s]Generating train split: 100%|██████████| 7473/7473 [00:00<00:00, 944154.28 examples/s]
+Generating test split:   0%|          | 0/1319 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 1319/1319 [00:00<00:00, 667666.78 examples/s]
+
+[GSM8K-200] Running FLAGSHIP (--jmeans-lmhead) ...
+  => FLAGSHIP: accuracy = 196/200 (98.00%) | exact_vs_ref = 200/200 | avg_tps = 1017.2 tok/s (avg_accept=5.593, wall=58.3s)
+
+[GSM8K-200] Running SH_MXFP8 (--jmeans-lmhead --shared-mxfp8) ...
+  => SH_MXFP8: accuracy = 196/200 (98.00%) | exact_vs_ref = 27/200 | avg_tps = 1019.1 tok/s (avg_accept=5.555, wall=58.9s)
+
+[GSM8K-200] Running FP6_EXACT (--fp6) ...
+  => FP6_EXACT: accuracy = 197/200 (98.50%) | exact_vs_ref = 31/200 | avg_tps = 1051.0 tok/s (avg_accept=5.586, wall=58.1s)
+
+[GSM8K-200] Running FP6_W4A4 (--fp6 --moe-w4a4) ...
+  => FP6_W4A4: accuracy = 196/200 (98.00%) | exact_vs_ref = 12/200 | avg_tps = 1035.2 tok/s (avg_accept=5.542, wall=57.9s)
+
+[GSM8K-200] Running FP4_EXLM (--jmeans-lmhead --shared-mxfp8 --attn-nvfp4 --moe-w4a4) ...
+  => FP4_EXLM: accuracy = 196/200 (98.00%) | exact_vs_ref = 5/200 | avg_tps = 1051.6 tok/s (avg_accept=5.442, wall=59.3s)
+
+[GSM8K-200] Running FP4_TURBO (--fp4) ...
+  => FP4_TURBO: accuracy = 197/200 (98.50%) | exact_vs_ref = 3/200 | avg_tps = 1076.5 tok/s (avg_accept=5.416, wall=58.4s)

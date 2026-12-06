@@ -1746,6 +1746,7 @@ __global__ void k_dflash_grouped_conv_nvfp4(
     const int b16 = threadIdx.x; // 0..127 = group g AND 16-elem NVFP4 block!
 
     // Cooperatively reduce all 4x128 = 512 coeffs for token b, keeping side=0 tap0/tap1 in registers!
+    PDL_WAIT();
     float c0_c = 0.0f, c1_c = 0.0f;
     const float* cp_b = coeffs_part4 + (size_t)b * 4 * 512;
     #pragma unroll
@@ -1849,6 +1850,7 @@ __global__ void k_dflash_swiglu_nvfp4(
     const int b   = blockIdx.x;
     const int b16 = threadIdx.x; // 0..383
 
+    PDL_WAIT();
     const uint4* g_u4 = reinterpret_cast<const uint4*>(gu + (size_t)b * (2 * DFLASH_INTER)) + b16 * 2;
     const uint4* u_u4 = reinterpret_cast<const uint4*>(gu + (size_t)b * (2 * DFLASH_INTER) + DFLASH_INTER) + b16 * 2;
     uint4 g0 = g_u4[0], g1 = g_u4[1];

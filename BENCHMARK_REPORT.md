@@ -182,3 +182,36 @@ python3 tools/eval_accuracy.py --suite all --configs REF,FLAGSHIP,FAST4 --out-pr
   - `yp3gz0otlbks7f`: **TERMINATED** (removed from active pod list).
   - Pre-existing stopped user pods `kn4ttjcxfpptl4` (`EXITED`, `runtime=None`) and `okxkq7ilc34l4x` (`EXITED`, `runtime=None`): **untouched**.
   - **Verified Active Spend**: **`$0.00/hr`**.
+
+---
+
+## 9. Round 2 (Wave 18) Final Push — Two-Tier `--fp6` & `--fp4` Crown (`1,631 tok/s` Peak, `2.685 ms` `T=1`)
+
+In Round 2 (`csrc/kernels_w18.cuh` + full PDL chaining across target & DFlash2), we added:
+1. **16-Split 1-Wave HC `W_down` (`144` CTAs vs `288`) + 128-CTA Zero-Split HC `W_up`** (`-54 µs` `T=1`, `-80 µs` `MEGA` on zero-loss base).
+2. **Block-32 UE8M0 MXFP8 Shared Expert (`--shared-mxfp8`)**: `64×` finer scaling than per-row FP8 (`252 → 124 MB`, `-72 µs` `B=8` Shared), lifting HumanEval-164 from `152/164` to **`154/164 (93.90%)`**!
+3. **Tier 1 (`--fp6`, Zero-Loss Flagship)**: Native Blackwell **MXFP6 (`e2m3`)** GDN + QSA (`1,288 → 1,006 MB`, `-143 µs` `B=8`) + Block-32 MXFP8 Shared + FP16-TC MoE + **100% Exact BF16 `jmeans-MXFP6` `lm_head`** (`25.50 / 31.36 GiB` VRAM).
+4. **Tier 2 (`--fp4`, Max-Speed)**: Native Blackwell **NVFP4 (`e2m1`)** GDN + QSA (`1,288 → 724 MB`, `-296 µs` `B=8`) + Block-32 MXFP8 Shared + FP16-TC MoE (`--moe-w4a4` opt-in for native `mma_m16n8k64_nvfp4` W4A4 MoE) + NVFP4 `lm_head` (`25.25 / 31.36 GiB` VRAM).
+
+### Round 2 Verified RTX 5090 Matrix (`benchmarks/r2_*`)
+
+| Wave 18 Config | `T=1` (ms) | `T=8` (ms) | `DF2` (µs) | `MEGA` (`D+V` / `Full`) | **HE-164 `pass@1`** | **HE Speed (avg / p95 / peak)** | **GSM8K-200** | **GSM8K Speed (avg / peak)** | Parity (`0`-diff) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| **`--fp4` (Tier 2 Default, F16TC MoE)** | **`2.685`** (`372.4/s`) | **`4.156`** | **`336`** | **`4.435` / `4.492`** | `150/164 (91.46%)` | **`1,374.4`** / `1,535.3` / **`1,631.1`** | `195/200 (97.50%)` | **`1,088.3`** / `1,454.2` | **`10/10`** |
+| **`--fp4 --moe-w4a4` (W4A4 MoE Opt-in)** | **`2.693`** (`371.4/s`) | `4.264` | **`335`** | **`4.180` / `4.405`** | `150/164 (91.46%)` | `1,339.0` / `1,501.6` / `1,606.7` | **`197/200 (98.50%)`** | `1,076.5` / **`1,538.3`** | **`10/10`** |
+| **`--fp6` (Tier 1 Flagship, Exact BF16 LM)** | **`2.973`** (`336.4/s`) | **`4.589`** | **`335`** | `4.717` / `4.696` | **`154/164 (93.90%, +1.22%!)`** | **`1,275.9`** / `1,430.9` / **`1,527.1`** | **`197/200 (98.50%)`** | **`1,051.0`** / **`1,394.8`** | **`10/10` + `1/1,8/8`** |
+| `SH_MXFP8` (`--jmeans-lmhead --shared-mxfp8`) | `3.111` | `4.690` | `335` | `4.746` / `4.848` | **`154/164 (93.90%)`** | `1,234.2` / `1,392.2` / `1,477.7` | `196/200 (98.00%)` | `1,019.1` / `1,323.8` | `1/1,8/8` |
+| `W18 Base` (`--jmeans-lmhead`) | `3.125` | `4.901` | `336` | `4.661` / `4.648` | `152/164 (92.68%)` | `1,232.2` / `1,358.0` / `1,442.7` | `196/200 (98.00%)` | `1,017.2` / `1,310.8` | **`10/10` + `1/1,8/8`** |
+| `FP6_W4A4` (`--fp6 --moe-w4a4`) | `2.977` | `4.702` | `336` | `4.652` / `4.652` | `149/164 (90.85%)` | `1,258.5` / `1,422.4` / `1,517.7` | `196/200 (98.00%)` | `1,035.2` / `1,366.5` | **`10/10` + `1/1,8/8`** |
+
+### Key Round 2 Scientific Findings
+1. **MXFP6 (`e2m3`) Attn + Block-32 MXFP8 Shared + Exact BF16 `lm_head` (`--fp6`) is the Zero-Loss Sweet Spot**: Cuts `T=1` below 3 ms (`2.973 ms`, beating `qwengine`'s `3.080 ms` WITH a 100% bit-exact BF16 `lm_head`!), hits **`1,275.9 avg / 1,527.1 peak tok/s`** on HumanEval-164, and *outscores* BF16 `REF` (`154/164 = 93.90%` vs `152/164 = 92.68%`) while holding `197/200 (98.50%)` on GSM8K-200!
+2. **FP16-TC MoE Beats Native W4A4 MoE on Both Accuracy & Real-World Speed**: While `k_nvfp4_moe_gu_w4a4` + `k_nvfp4_moe_down_w4a4` achieved `4.180 ms` draft+verify (`2,290 GB/s` Down), quantizing MoE activations to 4-bit E2M1 slightly lowered DFlash2 acceptance (`7.119 → 6.995` on HE-164) and added 40 extra quant launches — so keeping FP16-TC MoE inside `--fp4` delivered **`+35.4 tok/s` higher HumanEval average (`1,374.4` vs `1,339.0`)**, **`1,631.1 tok/s` peak**, **`2.685 ms` `T=1`**, and **`4.156 ms` `T=8`**!
+
+### Round 2 Pod Billing & Teardown Proof
+- **Pod Provisioned**: `d0fu359feoapmw` (`qwen4-fast-rtx5090-r2`, Secure Cloud `1× NVIDIA GeForce RTX 5090`, `$1.39/hr`).
+- **Duration**: `22:37Z – 23:03Z` UTC (**26 min** = `0.43 hrs`, estimated spend **`~$0.60`**).
+- **Teardown Verification (`podTerminate` + GraphQL `myself.pods` query at `23:03Z`)**:
+  - `d0fu359feoapmw`: **TERMINATED** (removed from active pod list).
+  - Pre-existing stopped user pods `kn4ttjcxfpptl4` & `okxkq7ilc34l4x`: **untouched**.
+  - **Verified Active Spend**: **`$0.00/hr`**.

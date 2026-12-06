@@ -335,6 +335,7 @@ __global__ void k_hc_combine_part_and_norm(
     uint4 hv = reinterpret_cast<const uint4*>(hp)[tid];
     const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
 
+    PDL_WAIT();
     float bf[8];
     if (out_part8 != nullptr) {
         // Wave 17: 100% coalesced [B, 4, 2048] layout -> 2x float4 LDG.128 per split!
@@ -448,6 +449,7 @@ __global__ void k_hc_combine_moe_part_sh_and_norm(
     __nv_bfloat16* hp = hyper_io + (size_t)b * HC_DIM + s * HIDDEN_SIZE;
     const __nv_bfloat16* sp = sh_out + (size_t)b * HIDDEN_SIZE;
     uint4 hv = reinterpret_cast<const uint4*>(hp)[tid];
+    PDL_WAIT();
     uint4 sv = reinterpret_cast<const uint4*>(sp)[tid];
     const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
     const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
@@ -827,6 +829,7 @@ __global__ void k_gdn_conv1d_silu(
     buf[0] = __bfloat162float(cs0);
     buf[1] = __bfloat162float(cs1);
     buf[2] = __bfloat162float(cs2);
+    PDL_WAIT();
     for (int b = 0; b < B; ++b) {
         __nv_bfloat16 raw;
         if (qkvz_part2 != nullptr) {
@@ -848,6 +851,7 @@ __global__ void k_gdn_conv1d_silu(
         conv_state_out[1 * GDN_CONV_DIM + c] = __float2bfloat16(buf[commit_n + 1]);
         conv_state_out[2 * GDN_CONV_DIM + c] = __float2bfloat16(buf[commit_n + 2]);
     }
+    PDL_LAUNCH_DEPENDENTS();
 }
 
 // Exact GDN conv_state rollback helper: takes [conv_bk (3), preconv_save (acc_len)] -> last 3 into conv_state
@@ -1077,6 +1081,8 @@ __global__ void k_fused_gdn_recurrent_v2(
     __shared__ float smem_q[4];
     __shared__ float smem_k[4];
 
+    // Prefetch 60 MiB GDN state BEFORE PDL_WAIT to overlap with gdn_conv1d_silu!
+    PDL_WAIT();
     // Hoist ALL B tokens' beta & decay computation ONCE before the loop (eliminates redundant ba reads & expf!)
     if (tid < B) {
         float b_raw, a_raw;
@@ -1181,6 +1187,7 @@ __global__ void k_fused_gdn_recurrent_v2(
         s_out_p[0] = make_float4(S[0], S[1], S[2], S[3]);
         s_out_p[1] = make_float4(S[4], S[5], S[6], S[7]);
     }
+    PDL_LAUNCH_DEPENDENTS();
 }
 
 // RMSNormGated for Gated DeltaNet: norm(core_out) * weight * sigmoid(z)
@@ -1197,6 +1204,8 @@ __global__ void k_gdn_rmsnorm_gated(
     int h = blockIdx.y; // 0..31
     int d = threadIdx.x; // 0..127
 
+    float w = __bfloat162float(norm_w[d]);
+    PDL_WAIT();
     float x = __bfloat162float(core_out[(size_t)b * GDN_VAL_DIM + h * 128 + d]);
     float z;
     if (z_part2 != nullptr) {
@@ -1205,7 +1214,6 @@ __global__ void k_gdn_rmsnorm_gated(
     } else {
         z = __bfloat162float(qkvz[(size_t)b * 12288 + 8192 + h * 128 + d]);
     }
-    float w = __bfloat162float(norm_w[d]);
 
     float sq = warp_reduce_sum(x * x);
     __shared__ float smem[4];
@@ -1225,10 +1233,10 @@ __global__ void k_gdn_rmsnorm_gated(
     size_t idx = (size_t)b * GDN_VAL_DIM + h * 128 + d;
     if (mxfp8_w != nullptr) {
         warp_store_mxfp8(__bfloat162float(out_bf16), mxfp8_w, mxfp8_s, idx, idx >> 5, d & 31);
-        PDL_LAUNCH_DEPENDENTS();
     } else {
         core_out[idx] = out_bf16;
     }
+    PDL_LAUNCH_DEPENDENTS();
 }
 
 // ============================================================================

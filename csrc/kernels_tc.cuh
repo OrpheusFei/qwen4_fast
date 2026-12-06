@@ -534,6 +534,7 @@ __global__ void k_moe_topk_and_pack_fast(
 ) {
     int tid  = threadIdx.x; // 0..255
     int wid  = tid >> 5;    // 0..7 -> token b = wid!
+    PDL_WAIT();
     int lane = tid & 31;    // 0..31 -> handles 8 experts: lane + j*32!
 
     if (clear_moe_out != nullptr) {

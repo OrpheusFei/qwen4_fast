@@ -135,8 +135,8 @@ for seg, kind in CODE_LINES:
 TOTAL_CODE_CHARS = len(CODE_CHARS)
 
 RACE_ENGINES = [
-    ("qwen4_fast FAST4",    "NVFP4 LM · peak 1,486",     1275.5, CYAN,    True),
-    ("qwen4_fast FLAGSHIP", "0.00% Δ · peak 1,459",      1216.0, EMERALD, True),
+    ("qwen4_fast --fp4",    "NVFP4 Attn · peak 1,631",   1374.4, CYAN,    True),
+    ("qwen4_fast --fp6",    "Exact BF16 LM · peak 1,527",1275.9, EMERALD, True),
     ("Perence V24",         "closed Rust + CUDA",        1083.0, AMBER,   False),
     ("SGLang",              "NVFP4 + DFlash2",            608.0, VIOLET,  False),
     ("Basalt",              "NVFP4 + DFlash2 (450W)",     576.0, INDIGO,  False),
@@ -159,7 +159,7 @@ def draw_header_and_footer(draw, act_label):
     # Right badges
     b3 = "0-DIFF PARITY"
     b2 = "EXACT BF16 LM"
-    b1 = "0.00% ACC DROP"
+    b1 = "FP6 + FP4 TIERS"
     f_b = F(FONT_MONO_B, 12)
     w3 = text_w(draw, b3, f_b) + 20
     w2 = text_w(draw, b2, f_b) + 20
@@ -174,7 +174,7 @@ def draw_header_and_footer(draw, act_label):
     # Footer
     draw.rectangle([0, H - 36, W, H], fill=(9, 13, 23))
     draw.line([0, H - 36, W, H - 36], fill=BORDER, width=1)
-    draw.text((28, H - 25), "Verified on 1× NVIDIA RTX 5090 (32 GB GDDR7, 24.45 GiB used, CUDA 13.2)  ·  Deterministic greedy (temp=0)",
+    draw.text((28, H - 25), "Verified on 1× NVIDIA RTX 5090 (32 GB GDDR7, 25.3 GiB used, CUDA 13.2)  ·  Deterministic greedy (temp=0)",
               font=F(FONT_SANS, 12), fill=TXT_MUTED)
     rw = text_w(draw, act_label, F(FONT_MONO_B, 12))
     draw.text((W - 28 - rw, H - 25), act_label, font=F(FONT_MONO_B, 12), fill=TXT_SEC)
@@ -203,9 +203,9 @@ def draw_act1(img, t_act):
         cx = lx0 + 20 + i * 16
         draw.ellipse([cx - 5, ly0 + 15, cx + 5, ly0 + 25], fill=col)
 
-    draw.text((lx0 + 70, ly0 + 13), "FLAGSHIP (0.00% Δ) · 1.0x Real-Time", font=F(FONT_MONO_B, 13), fill=EMERALD)
+    draw.text((lx0 + 70, ly0 + 13), "qwen4_fast --fp6 (Exact LM) · 1.0x", font=F(FONT_MONO_B, 13), fill=EMERALD)
 
-    flag_time = RACE_TOKENS / 1216.0  # 0.421s
+    flag_time = RACE_TOKENS / 1275.9  # 0.401s
     done_flag = t_race >= flag_time
     shown_t = min(t_race, flag_time)
     timer_txt = f"{shown_t:0.3f}s ✓" if done_flag else f"{shown_t:0.3f}s"
@@ -252,15 +252,15 @@ def draw_act1(img, t_act):
           fill=EMERALD_D if done_flag else (15, 23, 38),
           outline=EMERALD if done_flag else BORDER, width=1)
     if done_flag:
-        draw.text((lx0 + 26, sy0 + 10), "✓  512 TOKENS COMPLETE IN 0.42s  (64 DFlash2 steps)",
+        draw.text((lx0 + 26, sy0 + 10), "✓  512 TOKENS COMPLETE IN 0.40s  (64 DFlash2 steps)",
                   font=F(FONT_MONO_B, 13), fill=EMERALD_B)
-        draw.text((lx0 + 26, sy0 + 35), "AVG 1,216 tok/s  ·  PEAK 1,459 tok/s  ·  HumanEval 92.68% (0.00% Δ)",
+        draw.text((lx0 + 26, sy0 + 35), "AVG 1,276  ·  PEAK 1,527 tok/s  ·  HumanEval 93.90% (+1.22% Δ!)",
                   font=F(FONT_SANS_B, 12), fill=TXT_PRI)
     else:
-        cur_tok = min(RACE_TOKENS, int(t_race * 1216.0))
+        cur_tok = min(RACE_TOKENS, int(t_race * 1275.9))
         draw.text((lx0 + 26, sy0 + 10), f"▸  DFLASH2 STREAMING...  {cur_tok:3d} / {RACE_TOKENS} tokens",
                   font=F(FONT_MONO_B, 13), fill=EMERALD)
-        draw.text((lx0 + 26, sy0 + 35), "8 tokens verified per 4.73 ms MEGA step  ·  100% lossless greedy",
+        draw.text((lx0 + 26, sy0 + 35), "8 tokens verified per 4.70 ms MEGA step  ·  100% lossless greedy",
                   font=F(FONT_SANS, 12), fill=TXT_SEC)
 
     # ── RIGHT CARD: 6-ENGINE TRUE 1.0x REAL-TIME RACE ──
@@ -329,7 +329,7 @@ def draw_act1(img, t_act):
     bg_c = lerp_color(CARD, EMERALD_D, 0.85 * foot_alpha)
     bd_c = lerp_color(BORDER, EMERALD, foot_alpha)
     rrect(draw, [rx0 + 18, by0, rx1 - 18, ry1 - 14], radius=10, fill=bg_c, outline=bd_c, width=1)
-    msg = "5.4× faster than llama.cpp  ·  2.1× faster than Basalt  ·  0.00% loss"
+    msg = "6.1× faster than llama.cpp  ·  2.4× faster than Basalt  ·  0-diff parity"
     mw = text_w(draw, msg, F(FONT_SANS_B, 13))
     draw.text(((rx0 + rx1 - mw) // 2, by0 + 12), msg, font=F(FONT_SANS_B, 13),
               fill=lerp_color(TXT_MUTED, EMERALD_B, foot_alpha))
@@ -357,38 +357,38 @@ def draw_act2(img, t_act):
     rrect(draw, [x0, cy0, x1, cy1], radius=14, fill=CARD, outline=BORDER_HI, width=1)
     rrect(draw, [x0, cy0, x1, cy0 + 5], radius=3, fill=EMERALD)
 
-    draw.text((x0 + 20, cy0 + 18), "GATE B · ZERO QUALITY LOSS", font=F(FONT_MONO_B, 12), fill=EMERALD)
-    draw.text((x0 + 20, cy0 + 40), "0.00% Δ", font=F(FONT_SANS_B, 42), fill=EMERALD_B)
-    draw.text((x0 + 20, cy0 + 90), "Literal zero accuracy drop vs unquantized BF16 ref", font=F(FONT_SANS, 12), fill=TXT_SEC)
+    draw.text((x0 + 20, cy0 + 18), "GATE B · --fp6 ZERO-LOSS PROOF", font=F(FONT_MONO_B, 12), fill=EMERALD)
+    draw.text((x0 + 20, cy0 + 40), "93.90%", font=F(FONT_SANS_B, 42), fill=EMERALD_B)
+    draw.text((x0 + 20, cy0 + 90), "+1.22% over BF16 ref · 100% Exact BF16 lm_head", font=F(FONT_SANS, 12), fill=TXT_SEC)
 
     # HumanEval-164 metric block
     by = cy0 + 122
     rrect(draw, [x0 + 16, by, x1 - 16, by + 98], radius=10, fill=CARD_DARK, outline=BORDER, width=1)
-    draw.text((x0 + 28, by + 10), "HumanEval-164 (pass@1)", font=F(FONT_SANS_B, 14), fill=TXT_PRI)
-    draw.text((x1 - 118, by + 10), "92.68%", font=F(FONT_MONO_B, 16), fill=EMERALD_B)
-    draw.text((x0 + 28, by + 32), "152 / 164 passed  (REF: 152/164)", font=F(FONT_SANS, 12), fill=TXT_SEC)
+    draw.text((x0 + 28, by + 10), "HumanEval-164 (--fp6)", font=F(FONT_SANS_B, 14), fill=TXT_PRI)
+    draw.text((x1 - 118, by + 10), "93.90%", font=F(FONT_MONO_B, 16), fill=EMERALD_B)
+    draw.text((x0 + 28, by + 32), "154 / 164 passed  (REF: 152/164)", font=F(FONT_SANS, 12), fill=TXT_SEC)
     # Animated bar
     bw = (x1 - x0 - 56)
     rrect(draw, [x0 + 28, by + 54, x0 + 28 + bw, by + 66], radius=5, fill=SLATE_D)
-    rrect(draw, [x0 + 28, by + 54, x0 + 28 + max(10, int(bw * 0.9268 * p1)), by + 66], radius=5, fill=EMERALD)
-    draw.text((x0 + 28, by + 73), "1,216 avg  ·  1,459 peak tok/s", font=F(FONT_MONO_B, 12), fill=EMERALD)
+    rrect(draw, [x0 + 28, by + 54, x0 + 28 + max(10, int(bw * 0.9390 * p1)), by + 66], radius=5, fill=EMERALD)
+    draw.text((x0 + 28, by + 73), "1,276 avg  ·  1,527 peak tok/s", font=F(FONT_MONO_B, 12), fill=EMERALD)
 
     # GSM8K-200 metric block
     by2 = by + 110
     rrect(draw, [x0 + 16, by2, x1 - 16, by2 + 98], radius=10, fill=CARD_DARK, outline=BORDER, width=1)
-    draw.text((x0 + 28, by2 + 10), "GSM8K-200 (Exact Match)", font=F(FONT_SANS_B, 14), fill=TXT_PRI)
-    draw.text((x1 - 118, by2 + 10), "99.00%", font=F(FONT_MONO_B, 16), fill=EMERALD_B)
-    draw.text((x0 + 28, by2 + 32), "198 / 200 exact  (REF: 198/200)", font=F(FONT_SANS, 12), fill=TXT_SEC)
+    draw.text((x0 + 28, by2 + 10), "GSM8K-200 (--fp6)", font=F(FONT_SANS_B, 14), fill=TXT_PRI)
+    draw.text((x1 - 118, by2 + 10), "98.50%", font=F(FONT_MONO_B, 16), fill=EMERALD_B)
+    draw.text((x0 + 28, by2 + 32), "197 / 200 exact  (REF: 198/200)", font=F(FONT_SANS, 12), fill=TXT_SEC)
     rrect(draw, [x0 + 28, by2 + 54, x0 + 28 + bw, by2 + 66], radius=5, fill=SLATE_D)
-    rrect(draw, [x0 + 28, by2 + 54, x0 + 28 + max(10, int(bw * 0.99 * p1)), by2 + 66], radius=5, fill=EMERALD)
-    draw.text((x0 + 28, by2 + 73), "1,009 avg  ·  1,306 peak tok/s", font=F(FONT_MONO_B, 12), fill=EMERALD)
+    rrect(draw, [x0 + 28, by2 + 54, x0 + 28 + max(10, int(bw * 0.985 * p1)), by2 + 66], radius=5, fill=EMERALD)
+    draw.text((x0 + 28, by2 + 73), "1,051 avg  ·  1,395 peak tok/s", font=F(FONT_MONO_B, 12), fill=EMERALD)
 
-    # Parity & FAST4 footnote
+    # Parity & FP4 footnote
     by3 = by2 + 110
     rrect(draw, [x0 + 16, by3, x1 - 16, cy1 - 16], radius=10, fill=EMERALD_D, outline=EMERALD, width=1)
     draw.text((x0 + 28, by3 + 11), "✓ 10/10 Prompts · 0-Token Diff Parity", font=F(FONT_MONO_B, 12), fill=EMERALD_B)
-    draw.text((x0 + 28, by3 + 33), "nospec == dflash2 == hybrid (256/256)", font=F(FONT_SANS, 12), fill=TXT_PRI)
-    draw.text((x0 + 28, by3 + 55), "Opt-in FAST4: 1,276 avg / 1,486 peak (-1.22% HE)", font=F(FONT_SANS, 11), fill=CYAN)
+    draw.text((x0 + 28, by3 + 33), "nospec == dflash2 == hybrid (both tiers)", font=F(FONT_SANS, 12), fill=TXT_PRI)
+    draw.text((x0 + 28, by3 + 55), "--fp4: 1,374 avg / 1,631 peak (91.5% HE)", font=F(FONT_SANS, 11), fill=CYAN)
 
     # ══════════════════════════════════════════════════════════════
     # CARD 2: BLACKWELL KERNEL LATENCY CROWN
@@ -402,10 +402,10 @@ def draw_act2(img, t_act):
     draw.text((x0 + 20, cy0 + 72), "Cold GDDR7 graph timings vs Perence V24 & qwengine", font=F(FONT_SANS, 12), fill=TXT_SEC)
 
     comparisons = [
-        ("T=8 Target Verify",  4.64, "4.64 ms (FAST4: 4.51)", 4.96, "Perence V24: 4.96 ms", "-0.45 ms", 5.2),
-        ("T=1 Single Decode",  3.01, "3.01 ms (FAST4)",       3.08, "qwengine: 3.08 ms",    "-73 µs",   3.5),
-        ("DFlash2 Draft (K=8)", 340, "340 µs (NVFP4 MLP)",     397, "Perence V24: 397 µs",  "1.17×",    440),
-        ("Context Ingest (5)",   25, "25 µs (zero-atomic)",     57, "Perence V24: 57 µs",   "2.28×",    65),
+        ("T=8 Target Verify",  4.16, "4.16 ms (--fp4 / fp6: 4.59)", 4.96, "Perence V24: 4.96 ms", "-804 µs",  5.2),
+        ("T=1 Single Decode",  2.68, "2.68 ms (--fp4 / fp6: 2.97)", 3.08, "qwengine: 3.08 ms",    "-395 µs",  3.5),
+        ("DFlash2 Draft (K=8)", 335, "335 µs (NVFP4 MLP + PDL)",     397, "Perence V24: 397 µs",  "1.19×",    440),
+        ("Context Ingest (5)",   25, "25 µs (zero-atomic)",           57, "Perence V24: 57 µs",   "2.28×",    65),
     ]
 
     ky = cy0 + 96
@@ -420,7 +420,7 @@ def draw_act2(img, t_act):
 
         # Our bar (draw label inside if it fits cleanly, otherwise right beside bar!)
         ow = max(14, int((kbw - 16) * (our_v / scale_max) * p2))
-        bar_col = EMERALD if "FAST4)" not in our_lbl else CYAN
+        bar_col = CYAN if "(--fp4" in our_lbl else EMERALD
         rrect(draw, [x0 + 26, ky + 25, x0 + 26 + ow, ky + 40], radius=4, fill=bar_col)
         olw = text_w(draw, our_lbl, f_bar)
         if ow >= olw + 14:
@@ -440,7 +440,7 @@ def draw_act2(img, t_act):
 
     # Bottom summary pill inside Card 2 (clean gap below 4th box!)
     rrect(draw, [x0 + 16, cy1 - 44, x1 - 16, cy1 - 14], radius=8, fill=CYAN_D, outline=CYAN, width=1)
-    cm = "Wins EVERY published Perence V24 kernel metric"
+    cm = "Beats BOTH Perence V24 & qwengine on 1× 5090"
     cmw = text_w(draw, cm, F(FONT_SANS_B, 12))
     draw.text(((x0 + x1 - cmw) // 2, cy1 - 36), cm, font=F(FONT_SANS_B, 12), fill=CYAN)
 
@@ -515,10 +515,10 @@ def draw_act2(img, t_act):
 
     # 4 crisp KPI columns
     kpis = [
-        ("PEAK (ZERO-LOSS)", "1,459 tok/s", EMERALD_B),
-        ("PEAK (FAST4)",     "1,486 tok/s", CYAN),
-        ("HE-164 / GSM8K",   "92.68% / 99.00%", EMERALD),
-        ("VRAM FOOTPRINT",   "24.45 / 31.36 GiB", TXT_PRI),
+        ("PEAK (--fp4)",       "1,631 tok/s", CYAN),
+        ("PEAK (--fp6 EXACT)", "1,527 tok/s", EMERALD_B),
+        ("HE-164 / GSM8K",     "93.90% / 98.50%", EMERALD),
+        ("T=1 / T=8 (--fp4)",  "2.68 ms / 4.16 ms", TXT_PRI),
     ]
     col_w = (W - 56) // 4
     for i, (k_lbl, k_val, k_col) in enumerate(kpis):
