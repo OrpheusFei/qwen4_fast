@@ -363,7 +363,7 @@ In Round 5 (`csrc/kernels_w22_qsa.cuh`, `csrc/engine.cu`), we activated Qwen4-35
 | **`524,288` (`512K`)** | `--fp4`, **INT4 KV** (W22a, `31.03 GiB`) | `10,874` / `10,827` | `48.22 / 48.43 s` | `238.2 tok/s` | `530.3 tok/s` | `3.45` | **`128/128`** | **PASS** |
 | **`1,000,000` (`1M`)** | `--fp4`, **INT4 KV** (W22a, `31.03 GiB`) | **`9,027`** / `9,024` | **`110.78 / 110.81 s`** | **`199.9 tok/s`** | **`430.8 tok/s`** | `3.05` | **`128/128`** | **PASS** |
 
-- **Live Pelican-Riding-a-Bicycle SVG Capture (`assets/pelican_bike_demo.gif`)**: `qwen4_fast --fp6` (`100%` exact BF16 `lm_head`, `--kv fp8`, `1× RTX 5090`) generated `4,096` SVG tokens in **`4.92s` real-time (`833.2 tok/s`, `avg_accept=4.497`, `4096/4096` 0-diff bit-exact parity `nospec == dflash2`)**; `--fp4` also generated a complete `4,071`-token pelican SVG in `4.17s` (`975.3 tok/s`, `4096/4096` parity).
+- **Live Pelican-Riding-a-Bicycle SVG Capture (`assets/pelican_bike_fp6_demo.gif`)**: `qwen4_fast --fp6` (`100%` exact BF16 `lm_head`, `--kv fp8`, `1× RTX 5090`) generated `4,096` SVG tokens in **`4.92s` real-time (`833.2 tok/s`, `avg_accept=4.497`, `4096/4096` 0-diff bit-exact parity `nospec == dflash2`)**; `--fp4` also generated a complete `4,071`-token pelican SVG in `4.17s` (`975.3 tok/s`, `4096/4096` parity).
 
 ### Round 5 Pod Billing & Teardown Proof
 - **Pod Provisioned**: `nnbpmb5qzltztl` (`qwen4_w22_5090`, Secure Cloud `1× NVIDIA GeForce RTX 5090`, `$1.39/hr`).

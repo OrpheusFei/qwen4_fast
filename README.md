@@ -12,10 +12,14 @@
 Prompt: `"Generate an SVG of a pelican riding a bicycle."` — `qwen4_fast --fp6` (**100% bit-exact BF16 `lm_head`**, `--kv fp8`, `28.52 / 31.36 GiB` VRAM) streams & renders **`4,096` SVG tokens in `4.92s` real-time** (**`833.2 tok/s`**, `avg_accept = 4.50`, **`4096/4096` 0-diff bit-exact parity** vs unspeculated decode):  
 提示词 `"Generate an SVG of a pelican riding a bicycle."` —— `qwen4_fast --fp6`（**100% 精确 BF16 `lm_head`**，FP8 KV，占 `28.52 / 31.36 GiB` 显存）**1.0× 真实倍速仅用 `4.92 秒`** 流式生成并实时渲染 **`4,096` 个 SVG token**（**`833.2 tok/s`**，`4096/4096` 零差异比特一致）：
 
-![qwen4_fast Pelican Riding a Bicycle 1.0x Real-Time SVG Demo](assets/pelican_bike_demo.gif)
+![qwen4_fast --fp6 Pelican Riding a Bicycle 1.0x Real-Time SVG Demo](assets/pelican_bike_fp6_demo.gif)
 
 <details>
-<summary><b>Short-Context Speed Comparison GIF / 短上下文速度对比动图（点击展开）</b></summary>
+<summary><b>4-Bird SVG Gallery (`--fp6` vs `--fp4` on `1× RTX 5090`) & Short-Context GIF / 四只小鸟骑车 SVG 实测画廊（点击展开）</b></summary>
+
+| `--fp6` Pelican (`833 tok/s` · Exact BF16 LM) | `--fp4` Pelican (`975 tok/s`) | `--fp6` Green Bird (`873 tok/s`) | `--fp4` Singing Blue Bird (`976 tok/s`) |
+|:---:|:---:|:---:|:---:|
+| ![fp6 pelican](assets/bird_fp6_pelican.png) | ![fp4 pelican](assets/bird_fp4_pelican.png) | ![fp6 green bird](assets/bird_fp6_green.png) | ![fp4 blue bird](assets/bird_fp4_blue.png) |
 
 ![qwen4_fast RTX 5090 Real-Time Benchmark](assets/qwen4_fast_rtx5090_benchmark.gif)
 
