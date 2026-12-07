@@ -323,3 +323,51 @@ In Round 4 (`csrc/kernels_w20.cuh`, `csrc/kernels_w21.cuh`, `csrc/kernels_w21c.c
   - `usuvxh51dczwyk`: **TERMINATED** (removed from active pod list).
   - Pre-existing stopped user pods `kn4ttjcxfpptl4` (`EXITED`, `runtime=None`) & `okxkq7ilc34l4x` (`EXITED`, `runtime=None`): **untouched**.
   - **Verified Active Spend**: **`$0.00/hr`**.
+
+---
+
+## 12. Round 5 (Waves 22 & 22b) — Native Qwen4 QSA Top-2048 Sparse Attention (`512K` in 8-Bit FP8 KV @ `11.9k / 561 tok/s`, `1M` in `111s / 431 tok/s`)
+
+In Round 5 (`csrc/kernels_w22_qsa.cuh`, `csrc/engine.cu`), we activated Qwen4-35B-A3B's **official trained QSA (Qwen Sparse Attention) Top-2048 Indexer** (`L{l}.attn.idx_qk/qn/kn`, already packed inside `qwen4_gpu.q4b` with zero repacking) natively on Blackwell FP8 Tensor Cores, achieving near-flat `O(1)` long-context scaling while keeping **0.0% short-context regression** and **100.000% `0`-token-diff parity (`nospec == dflash2 == hybrid`)** up to `1,000,000` tokens:
+
+### Architecture & Wave 22b Optimizations
+1. **Exact Official QSA Indexer (`csrc/kernels_w22_qsa.cuh`)**:
+   - `Q_idx`: `[4, 128]` RMSNorm(`1 + idx_qn`) → RoPE(`rotary_dim=64, theta=1e7, pos`) → FP8 E4M3.
+   - `K_idx`: group-4 mean in FP32 → BF16 → RMSNorm(`1 + idx_kn`) → RoPE(`64`, `pos0 = 4*g`) → compressed FP8 cache (`32×` smaller than full KV!).
+   - Race-free 1-CTA `k_qsa_idx_update_tail` cleanly commits DFlash2 accepted tokens into `d_idx_tail[3, 128]` overlapped inside `rollback_states_device_only` (zero visible latency, 100% bit-exact!).
+2. **Wave 22b Indexer & Sparse Kernel Upgrades (`STACK: 0` on all hot decode & scorer kernels!)**:
+   - **Zero-Bin SMEM Atomic Skip + `256`-Bin Monotonic Histogram**: skips all `score <= 0.0f` (`70–95%` of groups!) in `k_qsa_idx_score_fp8tc<1/8>` (`REG:40, STACK:0`, `7.1 / 17.9 KB` SMEM → `5–6+ CTAs/SM`, `680 / 510` splits) with exact deterministic `(score DESC, g ASC)` tie-breaking + fine 1024-bin sub-radix overflow fallback.
+   - **High-Reuse 32-Query Prefill Scorer (`k_pf_qsa_idx_score_q32`, `REG:72, STACK:0`, `38.8 KB` SMEM)**: reads `d_idx_k_fp8` **once for 32 queries** (`4×` less GDDR7 bandwidth!) with zero cross-warp SMEM atomic contention (each warp owns 4 private queries!). Cut `PF QSA @ 1M (10×)` from `188.0 ms` (W22a) → **`88.54 ms`** (`~18×` faster than dense!).
+   - **`64`-Split Unified Zero-Spill Sparse FlashDecoding (`k_qsa_sparse_splitkv_fp8tc<1/2>`, `STACK: 0`) + 16-Way Warp-Ballot Union Prefill (`k_pf_qsa_attn_fp8tc_sparse<1/2>`, `REG: 128`)**: cut 10× decode QSA to **`0.395 / 0.549 ms` @ `128K`**, **`0.523 / 0.649 ms` @ `256K` (`9.5×` faster)**, and **`0.911 / 1.093 ms` @ `1M` (`14×` faster!)**.
+   - **Zero-Overhead Short-Context CUDA Graphs (`total_len <= 2051`)**: restores `T=1 = 2.617 ms` (`382.1 steps/s`), `MEGA FULL STEP = 4.164 ms` (`240.2 spec steps/s`), and `10/10` (`256/256`) parity on both `--fp4` and `--fp6` (`1/1 & 8/8` exact BF16 `lm_head`).
+   - **Auto-KV Precision Upgraded to 8-Bit FP8 up to `512K`**: `512K` (`524,544` context) fits natively in **8-bit FP8 KV** (`30.45 / 31.36 GiB`, `0.91 GiB` free!) on a single 32 GiB RTX 5090.
+
+### Round 5 Verified RTX 5090 Results — Highest-Precision KV per Context Window (`benchmarks/r5_w22*`)
+
+| Filled Context | Mode & KV Precision | Prefill (`NoSpec` / `DF2`) | TTFT | NoSpec Decode | DFlash2 Decode | `avg_accept` | Parity (`ns==df`) | 50% Needle |
+|---:|---|---:|---:|---:|---:|---:|:---:|:---:|
+| **`2,048`** | `--fp4`, **BF16 KV** (`64K` lossless, `26.48 GiB`) | **`18,702`** / `16,920` | `0.110 / 0.121 s` | **`375.1 tok/s`** | **`761.0 tok/s`** | `3.73` | **`128/128`** | **PASS** |
+| **`8,192`** | `--fp4`, **BF16 KV** (`64K` lossless, `26.48 GiB`) | **`16,097`** / `15,737` | `0.509 / 0.521 s` | **`362.2 tok/s`** | **`693.4 tok/s`** | `3.53` | **`128/128`** | **PASS** |
+| **`32,768`** | `--fp4`, **BF16 KV** (`64K` lossless, `26.48 GiB`) | `11,692` / `11,646` | `2.803 / 2.814 s` | `318.4 tok/s` | `435.3 tok/s` | `2.43` | **`128/128`** | **PASS** |
+| **`64,000`** | `--fp4`, **BF16 KV** (`64K` lossless, `26.48 GiB`) | `8,381` / `8,349` | `7.636 / 7.666 s` | `279.1 tok/s` | `498.5 tok/s` | `3.02` | **`128/128`** | **PASS** |
+| **`36,000`** *(Holon, `512` tok)* | `--fp4`, **BF16 KV** (`64K`, `26.48 GiB`) | `11,232` / `11,160` | `3.205 / 3.226 s` | `313.5 tok/s` | **`778.8 tok/s`** | `4.45` | **`512/512`** | **PASS** |
+| **`41,397`** *(Holon, `512` tok)* | `--fp4`, **BF16 KV** (`64K`, `26.48 GiB`) | `10,537` / `10,492` | `3.929 / 3.946 s` | `307.6 tok/s` | **`753.8 tok/s`** | `4.33` | **`512/512`** | **PASS** |
+| **`36,000`** *(Holon, `512` tok)* | `--fp4`, **FP8 KV** + QSA-Top2048 (`27.88 GiB`) | **`15,314`** / `15,242` | `2.351 / 2.362 s` | `313.1 tok/s` | **`844.2 tok/s`** | `4.69` | **`512/512`** | **PASS** |
+| **`41,397`** *(Holon, `512` tok)* | `--fp4`, **FP8 KV** + QSA-Top2048 (`27.88 GiB`) | **`15,222`** / `15,113` | `2.720 / 2.739 s` | `311.8 tok/s` | **`833.2 tok/s`** | `4.61` | **`512/512`** | **PASS** |
+| **`107,951`** *(Holon, `512` tok)* | `--fp4`, **FP8 KV** + QSA-Top2048 (`27.88 GiB`) | **`14,401`** / `14,369` | `7.496 / 7.513 s` | `306.4 tok/s` | **`718.3 tok/s`** | `3.99` | **`512/512`** | **PASS** |
+| **`127,251`** *(Holon, `512` tok)* | `--fp4`, **FP8 KV** + QSA-Top2048 (`27.88 GiB`) | **`14,294`** / `14,259` | `8.902 / 8.924 s` | **`307.7 tok/s`** | **`814.5 tok/s`** | `4.53` | **`512/512`** | **PASS** |
+| **`260,000`** | `--fp4`, **FP8 KV** + QSA-Top2048 (`27.88 GiB`) | **`13,577`** / `13,530` | **`19.15 / 19.22 s`** | **`302.0 tok/s`** | **`594.9 tok/s`** | `3.53` | **`128/128`** | **PASS** |
+| **`524,288` (`512K`)** | `--fp4`, **FP8 KV (8-bit!)** + QSA-Top2048 (`30.45 GiB`) | **`11,939`** / `11,885` | **`43.91 / 44.12 s`** | **`283.3 tok/s`** | **`561.4 tok/s`** | `3.62` | **`128/128`** | **PASS** |
+| **`131,072` / `260,000`** | `--fp6`, **FP8 KV** + QSA-Top2048 (`28.52 GiB`) | `13,522` / `12,812` | `9.69 / 20.29 s` | `279.1 / 264.6` | `464.1 / 399.4` | `2.78 / 2.46` | **`128/128`** | **PASS** |
+| **`2K / 8K / 32K / 128K`** | `--fp4`, **FP8 KV** (**Hard Prose**, `27.88 GiB`) | `19.1k → 14.3k` | `0.11 → 9.14 s` | `320.4 → 305.9` | `481.3 → 381.0` | `1.88–2.56` | **`128/128`** | **PASS (`4/4`)** |
+| **`524,288` (`512K`)** | `--fp4`, **INT4 KV** (W22a, `31.03 GiB`) | `10,874` / `10,827` | `48.22 / 48.43 s` | `238.2 tok/s` | `530.3 tok/s` | `3.45` | **`128/128`** | **PASS** |
+| **`1,000,000` (`1M`)** | `--fp4`, **INT4 KV** (W22a, `31.03 GiB`) | **`9,027`** / `9,024` | **`110.78 / 110.81 s`** | **`199.9 tok/s`** | **`430.8 tok/s`** | `3.05` | **`128/128`** | **PASS** |
+
+- **Live Pelican-Riding-a-Bicycle SVG Capture (`assets/pelican_bike_demo.gif`)**: `qwen4_fast --fp4` (`--kv fp8`, `1× RTX 5090`) generated `4,071` SVG tokens (`7,629` chars) in **`4.17s` real-time (`975.3 tok/s`, `avg_accept=4.922`, `4096/4096` 0-diff bit-exact parity `nospec == dflash2`)**.
+
+### Round 5 Pod Billing & Teardown Proof
+- **Pod Provisioned**: `nnbpmb5qzltztl` (`qwen4_w22_5090`, Secure Cloud `1× NVIDIA GeForce RTX 5090`, `$1.39/hr`).
+- **Teardown Verification (`podTerminate` + GraphQL `myself.pods` query at `06:20Z`)**:
+  - `nnbpmb5qzltztl`: **TERMINATED** (removed from active pod list).
+  - Pre-existing stopped user pods `kn4ttjcxfpptl4` (`EXITED`) & `okxkq7ilc34l4x` (`EXITED`): **untouched**.
+  - **Verified Active Spend**: **`$0.00/hr`**.

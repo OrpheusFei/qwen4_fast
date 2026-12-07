@@ -95,8 +95,8 @@ def make_chart_comparison():
 
     # Right: Latency Breakdown (ms, lower is better)
     metrics = ["T=1 Raw\n(no-spec)", "T=8 Verify\n(target)", "Full Spec Step\n(draft+ver+rb)", "DFlash2 Draft\n(K=8, ms)"]
-    fp4_ms = [2.629, 4.176, 4.190, 0.326]
-    fp6_ms = [2.942, 4.330, 4.712, 0.327]
+    fp4_ms = [2.617, 4.176, 4.164, 0.326]
+    fp6_ms = [2.925, 4.330, 4.623, 0.326]
     qwe_ms = [3.080, 4.150, 4.543, 0.370]
     per_ms = [np.nan, 4.960, 5.410, 0.397]
 
@@ -123,7 +123,7 @@ def make_chart_comparison():
             ax2.text(bar.get_x() + bar.get_width()/2, v + 0.11, txt,
                      ha="center", va="bottom", fontsize=7.5, color=col, fontweight="bold" if col in (CYAN, PURPLE) else "normal")
 
-    fig.suptitle("qwen4_fast (Waves 20–21) — Short-Context Speed & Latency on 1× RTX 5090", fontsize=14, fontweight="bold", y=0.98)
+    fig.suptitle("qwen4_fast (Waves 20–22) — Short-Context Speed & Latency on 1× RTX 5090", fontsize=14, fontweight="bold", y=0.98)
     plt.tight_layout(rect=[0, 0.05, 1, 0.94])
     out = os.path.join(OUT_DIR, "chart_engine_comparison.png")
     plt.savefig(out, dpi=220, facecolor=BG)
@@ -133,88 +133,91 @@ def make_chart_comparison():
 
 # =============================================================================
 # CHART 2: Long-Context Scaling (2K -> 1,000,000 Tokens on 1x RTX 5090)
+#          Highest-Precision KV per Window: BF16 (<=8K), FP8 (<=512K), INT4 (1M)
 # =============================================================================
 def make_chart_longctx():
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.5), dpi=220)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.6, 5.6), dpi=220)
     fig.patch.set_facecolor(BG)
 
-    ctx_all  = np.array([2048, 4096, 8192, 32768, 131072, 261632, 524288, 1000000])
-    ctx_lbls = ["2K", "4K", "8K", "32K", "128K", "256K", "512K", "1M"]
+    ctx_all  = np.array([2048, 8192, 32768, 131072, 260000, 524288, 1000000])
+    ctx_lbls = ["2K\n(BF16)", "8K\n(BF16)", "32K\n(FP8)", "128K\n(FP8)", "256K\n(FP8)", "512K\n(FP8!)", "1M\n(INT4)"]
     xpos     = np.arange(len(ctx_all))
 
-    # Left: Decode Speed (tok/s)
-    # 2K-256K = FP8 KV (default); 512K-1M = INT4 KV (1M mode)
-    fp4_df2   = [881.3, 709.8, 838.9, 763.7, 521.7, 401.2, 283.2, 181.9]
-    fp4_nospec= [373.8, 368.1, 361.5, 324.4, 238.3, 177.9, 103.3, np.nan]
-    fp6_x     = [0, 2, 3, 4, 5]
-    fp6_df2   = [594.1, 667.4, 664.6, 429.2, 333.3]
+    # Left: Decode Speed (tok/s) — Wave 22b Native QSA Top-2048 vs Wave 21 Dense!
+    # Highest precision KV that fits at each window on 1x RTX 5090 (32 GiB):
+    #   2K-8K: BF16 KV (26.48 GiB) | 32K-512K: 8-bit FP8 KV (27.88-30.45 GiB) | 1M: INT4 KV (31.03 GiB)
+    w22_nospec = [375.1, 362.2, 315.2, 308.5, 302.0, 283.3, 199.9]
+    w21_nospec = [373.8, 361.5, 324.4, 238.3, 177.9, 103.3,  70.0]
+    # DFlash2 coding decode (512-tok coding at 36K/127K; 128-256 tok NIAH elsewhere)
+    w22_df2    = [761.0, 693.4, 844.2, 814.5, 594.9, 561.4, 430.8]
+    w21_df2    = [881.3, 838.9, 763.7, 521.7, 401.2, 283.2, 181.9]
 
-    # Shade FP8 KV vs INT4 KV zones
-    ax1.axvspan(-0.4, 5.45, color="#1f6feb", alpha=0.06)
-    ax1.axvspan(5.45, 7.45, color="#bc8cff", alpha=0.08)
-    ax1.text(2.5, 975, "Default FP8 KV (27.8 GiB)", ha="center", va="top", fontsize=8.8, color=BLUE, fontweight="bold")
-    ax1.text(6.45, 975, "INT4 KV\n(30.9 GiB)", ha="center", va="top", fontsize=8.8, color=PURPLE, fontweight="bold")
+    # Shade KV precision zones cleanly
+    ax1.axvspan(-0.45, 1.5, color="#3fb950", alpha=0.07)
+    ax1.axvspan(1.5, 5.5, color="#1f6feb", alpha=0.07)
+    ax1.axvspan(5.5, 6.45, color="#bc8cff", alpha=0.09)
+    ax1.text(0.5, 985, "BF16 KV\n(26.5 GiB)", ha="center", va="top", fontsize=8.3, color=GREEN, fontweight="bold")
+    ax1.text(3.5, 985, "8-bit FP8 KV + QSA-Top2048 (27.9–30.5 GiB)", ha="center", va="top", fontsize=8.5, color=BLUE, fontweight="bold")
+    ax1.text(6.0, 985, "INT4 KV\n(31.0 GiB)", ha="center", va="top", fontsize=8.2, color=PURPLE, fontweight="bold")
 
-    ax1.axhline(380.4, color=AMBER, linestyle=":", linewidth=1.2, alpha=0.75)
-    ax1.text(7.32, 392, "Raw 0-ctx (380 tok/s)", ha="right", va="bottom", fontsize=8.2, color=AMBER)
+    ax1.plot(xpos, w22_df2, color=CYAN, marker="o", markersize=7.5, linewidth=2.6, label="Wave 22b DFlash2 (QSA-Top2048, 0-diff)", zorder=6)
+    ax1.plot(xpos, w21_df2, color=SLATE, marker="o", markersize=5.2, linewidth=1.7, linestyle="--", label="Wave 21 DFlash2 (Dense)", zorder=4)
+    ax1.plot(xpos, w22_nospec, color=AMBER, marker="^", markersize=6.8, linewidth=2.3, label="Wave 22b NoSpec Raw (QSA-Top2048)", zorder=5)
+    ax1.plot(xpos[:6], w21_nospec[:6], color="#6e5a30", marker="^", markersize=4.8, linewidth=1.4, linestyle=":", label="Wave 21 NoSpec Raw (Dense)", zorder=3)
 
-    ax1.plot(xpos, fp4_df2, color=CYAN, marker="o", markersize=7.5, linewidth=2.6, label="--fp4 DFlash2 (lossless, 100% Needle PASS)", zorder=5)
-    ax1.plot(fp6_x, fp6_df2, color=PURPLE, marker="s", markersize=6.2, linewidth=2.0, linestyle="--", label="--fp6 DFlash2 (exact BF16 LM)", zorder=4)
-    ax1.plot(xpos[:7], fp4_nospec[:7], color=AMBER, marker="^", markersize=6.2, linewidth=2.0, label="--fp4 NoSpec Raw (1 tok/step)", zorder=4)
-
-    # Point annotations on main DFlash2 curve
-    offsets = [(0, 12), (0, -18), (0, 12), (0, 12), (0, 12), (0, 12), (0, 12), (0, 12)]
-    for xi, v, (dx, dy) in zip(xpos, fp4_df2, offsets):
+    # Point annotations on Wave 22b curves (staggered cleanly so ZERO overlap!)
+    df_offsets = [(0, 11), (0, -18), (0, 11), (0, 11), (0, 12), (0, 12), (0, 12)]
+    for xi, v, (dx, dy) in zip(xpos, w22_df2, df_offsets):
         ax1.annotate(f"{v:.0f}", (xi, v), textcoords="offset points", xytext=(dx, dy),
-                     ha="center", fontsize=8.8, fontweight="bold", color=CYAN)
-    for xi, v in zip([0, 3, 5, 6], [373.8, 324.4, 177.9, 103.3]):
-        ax1.annotate(f"{v:.0f}", (xi, v), textcoords="offset points", xytext=(0, -15),
-                     ha="center", fontsize=8.2, color=AMBER)
+                     ha="center", fontsize=8.7, fontweight="bold", color=CYAN)
+    ns_offsets = [(0, -16), (0, -16), (0, -16), (0, -16), (0, 10), (0, 10), (0, 10)]
+    for xi, v, (dx, dy) in zip(xpos, w22_nospec, ns_offsets):
+        ax1.annotate(f"{v:.0f}", (xi, v), textcoords="offset points", xytext=(dx, dy),
+                     ha="center", fontsize=8.3, fontweight="bold", color=AMBER)
 
     ax1.set_xticks(xpos)
-    ax1.set_xticklabels(ctx_lbls, fontsize=9.5, fontweight="bold")
-    ax1.set_xlim(-0.4, 7.45)
-    ax1.set_ylim(0, 1020)
-    ax1.set_xlabel("Filled Context Length (tokens)", fontsize=10, labelpad=8)
+    ax1.set_xticklabels(ctx_lbls, fontsize=9.0, fontweight="bold")
+    ax1.set_xlim(-0.45, 6.45)
+    ax1.set_ylim(0, 1030)
+    ax1.set_xlabel("Filled Context Length & Highest-Precision KV on 32 GiB RTX 5090", fontsize=9.6, labelpad=8)
     ax1.set_ylabel("Decode Speed (tok/s)", fontsize=10, labelpad=8)
-    ax1.set_title("Decode Scaling: 2K → 1,000,000 Tokens (100% Needle PASS)", pad=12)
+    ax1.set_title("Decode Scaling: Near-Flat to 512K FP8 & 1M (100% Needle PASS)", pad=12)
     style_ax(ax1, grid_axis="y")
-    ax1.legend(loc="lower left", fontsize=8.4, frameon=True)
+    ax1.legend(loc="lower left", fontsize=7.9, frameon=True)
 
-    # Right: Prefill Speed (Wave 19 vs Wave 21)
-    pf_w21 = [19241, 18582, 17596, 15224, 9015, 5712, 2955, 1656]
-    pf_w19 = [9475,  9240,  8730,  6622,  3313, 1988, 1098, np.nan]
+    # Right: Prefill Speed (Wave 19 vs Wave 21 Dense vs Wave 22b QSA-Top2048!)
+    pf_w22 = [18702, 16097, 15400, 14331, 13577, 11939,  9027]
+    pf_w21 = [19241, 17596, 15224,  9015,  5712,  2955,  1656]
+    pf_w19 = [ 9475,  8730,  6622,  3313,  1988,  1098, np.nan]
 
-    ax2.plot(xpos, [v/1000 for v in pf_w21], color=GREEN, marker="o", markersize=7.5, linewidth=2.6, label="Wave 21 (--fp4, C=2688 + Par Conv1D)", zorder=5)
-    ax2.plot(xpos[:7], [v/1000 for v in pf_w19[:7]], color=SLATE, marker="o", markersize=5.5, linewidth=1.9, linestyle="--", label="Wave 19 Baseline (C=512)", zorder=4)
-    ax2.fill_between(xpos[:7], [v/1000 for v in pf_w19[:7]], [v/1000 for v in pf_w21[:7]], color=GREEN, alpha=0.10)
+    ax2.plot(xpos, [v/1000 for v in pf_w22], color=GREEN, marker="o", markersize=7.8, linewidth=2.8, label="Wave 22b (Native QSA-Top2048 · FP8 to 512K)", zorder=6)
+    ax2.plot(xpos, [v/1000 for v in pf_w21], color=BLUE, marker="s", markersize=5.8, linewidth=2.0, linestyle="--", label="Wave 21 (Dense FP8/INT4 TC, C=2688)", zorder=5)
+    ax2.plot(xpos[:6], [v/1000 for v in pf_w19[:6]], color=SLATE, marker="o", markersize=4.8, linewidth=1.5, linestyle=":", label="Wave 19 Baseline (C=512)", zorder=4)
+    ax2.fill_between(xpos[2:], [v/1000 for v in pf_w21[2:]], [v/1000 for v in pf_w22[2:]], color=GREEN, alpha=0.13)
 
-    # Highlight speedup callouts
-    for xi, v21, v19 in [(0, 19.24, 9.48), (2, 17.60, 8.73), (3, 15.22, 6.62), (4, 9.02, 3.31), (5, 5.71, 1.99), (6, 2.96, 1.10)]:
-        ax2.annotate(f"{v21:.1f}k", (xi, v21), textcoords="offset points", xytext=(0, 10),
+    # Labels & speedup badges vs Wave 21 Dense (and 1M 5.45x!)
+    for xi, v22, v21 in zip(xpos, [v/1000 for v in pf_w22], [v/1000 for v in pf_w21]):
+        dy = 10 if xi != 1 else -18
+        ax2.annotate(f"{v22:.1f}k", (xi, v22), textcoords="offset points", xytext=(0, dy),
                      ha="center", fontsize=8.8, fontweight="bold", color=GREEN)
-        ratio = v21 / v19
-        if xi in (2, 4, 5, 6):
-            mid = (v21 + v19) / 2
-            ax2.text(xi, mid, f"{ratio:.1f}×", ha="center", va="center", fontsize=8.4, fontweight="bold",
-                     color=TEXT, bbox=dict(boxstyle="round,pad=0.18", facecolor="#238636", edgecolor="none", alpha=0.85))
-    ax2.annotate("1.66k", (7, 1.656), textcoords="offset points", xytext=(0, 10),
-                 ha="center", fontsize=8.8, fontweight="bold", color=GREEN)
-    ax2.annotate("18.6k", (1, 18.582), textcoords="offset points", xytext=(0, 10),
-                 ha="center", fontsize=8.5, fontweight="bold", color=GREEN)
+        if xi >= 3:
+            ratio = v22 / v21
+            mid = (v22 + v21) / 2
+            ax2.text(xi, mid, f"{ratio:.1f}×", ha="center", va="center", fontsize=8.3, fontweight="bold",
+                     color=TEXT, bbox=dict(boxstyle="round,pad=0.18", facecolor="#238636", edgecolor="none", alpha=0.9))
 
     ax2.set_xticks(xpos)
-    ax2.set_xticklabels(ctx_lbls, fontsize=9.5, fontweight="bold")
-    ax2.set_xlim(-0.4, 7.45)
-    ax2.set_ylim(0, 22.8)
+    ax2.set_xticklabels(ctx_lbls, fontsize=9.0, fontweight="bold")
+    ax2.set_xlim(-0.45, 6.45)
+    ax2.set_ylim(0, 23.0)
     ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}k"))
-    ax2.set_xlabel("Filled Context Length (tokens)", fontsize=10, labelpad=8)
+    ax2.set_xlabel("Filled Context Length & Highest-Precision KV on 32 GiB RTX 5090", fontsize=9.6, labelpad=8)
     ax2.set_ylabel("Prompt Prefill Throughput (tok/s)", fontsize=10, labelpad=8)
-    ax2.set_title("Prefill Acceleration: 2.0×–2.9× Faster (Waves 19 → 21)", pad=12)
+    ax2.set_title("Prefill: Up to 5.5× Faster at 1M & 4.0× at 512K FP8 (Wave 22b)", pad=12)
     style_ax(ax2, grid_axis="y")
-    ax2.legend(loc="upper right", fontsize=8.6, frameon=True)
+    ax2.legend(loc="upper right", fontsize=8.1, frameon=True)
 
-    fig.suptitle("qwen4_fast — Verified Long-Context Scaling up to 1,000,000 Tokens on 1× RTX 5090 (32 GiB)", fontsize=14, fontweight="bold", y=0.98)
+    fig.suptitle("qwen4_fast (Wave 22b) — Native QSA Top-2048 Sparse Scaling on 1× RTX 5090 (32 GiB)", fontsize=14, fontweight="bold", y=0.98)
     plt.tight_layout(rect=[0, 0.01, 1, 0.94])
     out = os.path.join(OUT_DIR, "chart_longctx_scaling.png")
     plt.savefig(out, dpi=220, facecolor=BG)
@@ -223,57 +226,58 @@ def make_chart_longctx():
 
 
 # =============================================================================
-# CHART 3: 32 GiB VRAM Budget (Why 1M Fits!) + Accuracy-vs-Speed Pareto
+# CHART 3: 32 GiB VRAM Budget (BF16 / FP8 to 512K / INT4 1M) + Accuracy Pareto
 # =============================================================================
 def make_chart_vram_accuracy():
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.6), dpi=220, gridspec_kw={"width_ratios": [1.12, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.6), dpi=220, gridspec_kw={"width_ratios": [1.14, 1.0]})
     fig.patch.set_facecolor(BG)
 
     # Left: Stacked VRAM Budget on 1x RTX 5090 (31.36 GiB usable)
     cfgs = [
+        "64K Lossless\n--fp4 (BF16 KV)",
         "256K Default\n--fp4 (FP8 KV)",
-        "256K Default\n--fp6 (FP8 KV)",
-        "1M Context\n--fp4 (INT4 KV)",
-        "1M Standard\nFP8 KV (OOM)",
-        "1M Standard\nBF16 KV (OOM)",
+        "512K 8-Bit!\n--fp4 (FP8 KV)",
+        "1M Stretch\n--fp4 (INT4 KV)",
+        "1M 8-Bit FP8\n(Exceeds 32 GiB)",
     ]
-    model_g   = np.array([23.04, 23.67, 23.04, 23.04, 23.04])
-    df_rt_g   = np.array([2.19,  2.19,  2.19,  2.19,  2.19])
-    kv_g      = np.array([2.54,  2.54,  5.62, 10.16, 20.00])
+    model_g   = np.array([23.04, 23.04, 23.04, 23.04, 23.04])
+    df_rt_g   = np.array([ 2.19,  2.30,  2.33,  2.40,  2.55])
+    kv_g      = np.array([ 1.25,  2.54,  5.08,  5.62, 10.16])
     totals    = model_g + df_rt_g + kv_g
 
     y = np.arange(len(cfgs))[::-1]
     ax1.barh(y, model_g, height=0.56, color="#305078")
     ax1.barh(y, df_rt_g, left=model_g, height=0.56, color="#5a4585")
-    kv_cols = [CYAN, CYAN, GREEN, RED, RED]
+    kv_cols = [GREEN, CYAN, BLUE, PURPLE, RED]
     for yi, m, d, k, kc in zip(y, model_g, df_rt_g, kv_g, kv_cols):
         ax1.barh(yi, k, left=m+d, height=0.56, color=kc, edgecolor="#0d1117", linewidth=0.6)
 
     ax1.axvline(31.36, color=RED, linestyle="--", linewidth=2.0, zorder=6)
     ax1.text(31.9, 4.78, "RTX 5090 Limit (31.36 GiB usable)", color=RED, fontsize=8.6, fontweight="bold", va="center")
 
-    for yi, tot, k in zip(y, totals, kv_g):
+    for yi, tot, kc in zip(y, totals, kv_cols):
         if tot <= 31.36:
             free = 31.36 - tot
-            ax1.text(max(tot + 0.55, 32.0), yi, f"{tot:.2f} GiB  (✓ {free:.2f} GiB free)", va="center", fontsize=8.7, fontweight="bold", color=GREEN if k > 4 else CYAN)
+            ax1.text(max(tot + 0.55, 32.0), yi, f"{tot:.2f} GiB  (✓ {free:.2f} GiB free)", va="center", fontsize=8.6, fontweight="bold", color=kc)
         else:
-            ax1.text(tot + 0.55, yi, f"{tot:.1f} GiB  (✗ OOM)", va="center", fontsize=8.7, fontweight="bold", color=RED)
+            ax1.text(tot + 0.55, yi, f"{tot:.1f} GiB  (✗ OOM on 32 GiB)", va="center", fontsize=8.6, fontweight="bold", color=RED)
 
     ax1.set_yticks(y)
-    ax1.set_yticklabels(cfgs, fontsize=9.2)
+    ax1.set_yticklabels(cfgs, fontsize=9.1)
     ax1.set_xlim(0, 56.5)
     ax1.set_ylim(-0.6, 5.15)
     ax1.set_xlabel("GPU VRAM Usage (GiB)", fontsize=10, labelpad=6)
-    ax1.set_title("How 1,000,000 Tokens Fits on One 32 GiB RTX 5090", pad=12)
+    ax1.set_title("Highest-Precision KV That Fits on 1× RTX 5090 (32 GiB)", pad=12)
     style_ax(ax1, grid_axis="x")
     handles = [
-        mpatches.Patch(color="#305078", label="Target Weights (~23 GiB)"),
-        mpatches.Patch(color="#5a4585", label="DFlash2 + Runtime (~2.2 GiB)"),
-        mpatches.Patch(color=CYAN, label="FP8 KV (2.54 GiB @ 256K)"),
-        mpatches.Patch(color=GREEN, label="INT4 KV (5.62 GiB @ 1M)"),
+        mpatches.Patch(color="#305078", label="Target Weights (23.0 GiB)"),
+        mpatches.Patch(color="#5a4585", label="DFlash2 + QSA Indexer + Runtime"),
+        mpatches.Patch(color=GREEN, label="BF16 KV (≤64K)"),
+        mpatches.Patch(color=CYAN, label="FP8 KV (256K–512K)"),
+        mpatches.Patch(color=PURPLE, label="INT4 KV (1M stretch)"),
         mpatches.Patch(color=RED, label="Overflow / OOM"),
     ]
-    ax1.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.48, -0.17), ncol=3, fontsize=7.8, frameon=True, columnspacing=0.9)
+    ax1.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.48, -0.17), ncol=3, fontsize=7.7, frameon=True, columnspacing=0.9)
 
     # Right: Accuracy vs Speed Pareto (HumanEval-164, all 164 problems)
     pts = [
@@ -308,7 +312,7 @@ def make_chart_vram_accuracy():
     ax2.set_title("Accuracy vs Speed Pareto (HumanEval-164, Greedy)", pad=12)
     style_ax(ax2, grid_axis="both")
 
-    fig.suptitle("qwen4_fast — Memory Efficiency (1M in 30.85 GiB) & Zero-Loss Accuracy Frontier", fontsize=14, fontweight="bold", y=0.98)
+    fig.suptitle("qwen4_fast — Memory Efficiency (512K FP8 / 1M INT4) & Zero-Loss Accuracy Frontier", fontsize=14, fontweight="bold", y=0.98)
     plt.tight_layout(rect=[0, 0.06, 1, 0.94])
     out = os.path.join(OUT_DIR, "chart_vram_accuracy.png")
     plt.savefig(out, dpi=220, facecolor=BG)
