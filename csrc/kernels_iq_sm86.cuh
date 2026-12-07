@@ -1421,32 +1421,35 @@ __global__ void __launch_bounds__(256) k_grouped_rmsnorm_2048_iq(
 // HC Down-Inject post-op: silu(down[b, 0..255] / 4) -> Q8_1 [B, 8], and inj[b, 0..3] = 2*sigmoid(raw/4)
 // Grid: (B), Block: (256)
 __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj(
-    const float* __restrict__ down_inj,  // [B, 260] F32 (rows 0..255 = down, 256..259 = inj)
-    __nv_bfloat16* __restrict__ down_bf, // [B, 256] BF16 (used by prefill FP16-TC & BF16 output_hc)
-    block_q8_1* __restrict__ down_q8,    // [B, 8]
-    float* __restrict__ inj_out          // [B, 4] (nullable for output_hc)
+    const float* __restrict__ down_inj,  // [B, in_stride] F32 (rows 0..255 = down, 256..259 = inj)
+    __nv_bfloat16* __restrict__ down_bf, // [B, 256] BF16 (used by prefill BF16-TC & BF16 output_hc)
+    block_q8_1* __restrict__ down_q8,    // [B, 8] (nullable for B > 64 prefill!)
+    float* __restrict__ inj_out,         // [B, 4] (nullable for output_hc)
+    int in_stride = 260
 ) {
     int b = blockIdx.x;
     int tid = threadIdx.x; // 0..255
-    const float* src = down_inj + (size_t)b * 260;
+    const float* src = down_inj + (size_t)b * in_stride;
     float v = silu_f32(src[tid] * 0.25f);
     __nv_bfloat16 vb = __float2bfloat16(v);
     down_bf[(size_t)b * 256 + tid] = vb;
-    v = __bfloat162float(vb);
 
-    // 1 warp = 32 elements = 1 block_q8_1!
-    int lane = tid & 31;
-    int blk  = tid >> 5;
-    float amax = warp_reduce_max(fabsf(v));
-    float d = amax * (1.0f / 127.0f);
-    int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
-    q = max(-127, min(127, q));
-    int sum_q = q;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
-    block_q8_1* dst = down_q8 + (size_t)b * 8 + blk;
-    dst->qs[lane] = (int8_t)q;
-    if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    if (down_q8 != nullptr) {
+        v = __bfloat162float(vb);
+        // 1 warp = 32 elements = 1 block_q8_1!
+        int lane = tid & 31;
+        int blk  = tid >> 5;
+        float amax = warp_reduce_max(fabsf(v));
+        float d = amax * (1.0f / 127.0f);
+        int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
+        q = max(-127, min(127, q));
+        int sum_q = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        block_q8_1* dst = down_q8 + (size_t)b * 8 + blk;
+        dst->qs[lane] = (int8_t)q;
+        if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
 
     if (tid < 4 && inj_out != nullptr) {
         inj_out[(size_t)b * 4 + tid] = 2.0f * sigmoid_f32(src[256 + tid] * 0.25f);
@@ -1756,7 +1759,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
     float* __restrict__ scores_out,          // [B_TOK, scores_stride]
     const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B
 ) {
-    int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
     int n_groups = (base_pos + active_B) >> 2;
     if (n_groups <= 0) return;
     constexpr int M_TILES = (B_TOK <= 4) ? 1 : 2;
@@ -1858,7 +1861,7 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride
 ) {
     constexpr int GRP_BUDGET = 512;
-    int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
     int b = blockIdx.x;
     int tid = threadIdx.x;
     int valid_g = (base_pos + b + 1) >> 2;
@@ -3795,3 +3798,5 @@ __global__ void __launch_bounds__(256) k_df_embed_block_iq(
     }
 
 } // namespace q4iq
+
+#include "kernels_iq_w4.cuh"

@@ -396,9 +396,46 @@ In Round 5 (`csrc/kernels_w22_qsa.cuh`, `csrc/engine.cu`), we activated Qwen4-35
   - Full 16 GB VRAM (`14.25 / 15.58 GiB`, `100%` experts): `69.6 tok/s` `nospec`, `136.6` Code, `133.3` Hybrid JSON, **`220.9 tok/s` Hybrid Edit**, **`4/4` `0-diff PASS`**.
   - 12 GB VRAM Cap (`--force-vram-mb 12288`, `11.63 GiB` exact RTX 4070/4070 Ti footprint, `profiles/expert_profile_q4ep.bin` 19.1M hits): `77.0%` hot experts in VRAM at `64K` INT8 (`188.9 tok/s` Edit, **`64K` Needle PASS** @ `60.3 tok/s`), `71.0%` at `128K` INT8 (`167.6 tok/s`), `69.9%` at `256K` INT4 (`165.6 tok/s`), **`12/12` `0-diff PASS`**.
 
-### Multi-Arch Pod Billing & Teardown Proof
+### Multi-Arch Pod Billing & Teardown Proof (Waves 1–3)
 - **Pods Provisioned**: `xahb38iu2uiom5` (`1× RTX 3090` Community `$0.22/hr`), `jfqnmyp9yxbuik` & `po3z0d06i3biiz` (`1× RTX 2000 Ada` Secure `$0.24/hr`).
 - **Teardown Verification (`podTerminate` + GraphQL `myself.pods` query at `10:08Z`)**:
   - All 3 pods: **TERMINATED** (removed from active pod list).
   - Pre-existing stopped pods `kn4ttjcxfpptl4` (`EXITED`) & `okxkq7ilc34l4x` (`EXITED`): **untouched**.
+  - **Verified Active Spend**: **`$0.00/hr`**.
+
+---
+
+## 9. Multi-Arch Wave 4.7 (`qwen4_fast_iq` on `1× RTX 3090`, `sm_86`, 24 GB) — `1,042 tok/s` Sustained Edit, `5,337 tok/s` Prefill & `564 tok/s` HumanEval-164
+
+> **Engine**: `csrc/engine_iq.cu` + `csrc/kernels_iq_w4.cuh` + `csrc/kernels_iq_sm86.cuh` (`-lcublas`; **0 bytes register spill** across every kernel on `sm_86` CUDA 12.4, and **0 spills** across all Wave 4.7 kernels on `sm_86 + sm_89` CUDA 12.8; `csrc/engine.cu` RTX 5090 untouched).
+> **Weights**: Exact same `GSQ-RCO-IQ3_XXS` (`14.03 GB`) + `ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf` (`10.73 GiB` UVA host RAM) + `Q4_0` `DFlash2` (`159 MiB` VRAM) + optional `--cvec`.
+> **Raw Logs**: [`benchmarks/rtx3090/w47_rtx3090_full.json`](benchmarks/rtx3090/w47_rtx3090_full.json), [`benchmarks/rtx3090/w47_3090_humaneval164.{json,txt}`](benchmarks/rtx3090/w47_3090_humaneval164.txt), [`benchmarks/rtx3090/w47_3090_gsm8k200.{json,txt}`](benchmarks/rtx3090/w47_3090_gsm8k200.txt).
+
+### Key Wave 4.5–4.7 Kernel Innovations (`csrc/kernels_iq_w4.cuh` & `csrc/engine_iq.cu`)
+1. **FP16/BF16 Tensor-Core Prefill (`114 TFLOPS` cuBLAS `CUBLAS_COMPUTE_16F`)**: On GA102 (`sm_86`), `FP16×FP16→FP16` Tensor Cores run at `142 TFLOPS` (`2×` higher than `BF16→FP32`'s `71 TFLOPS`). We dequantize packed dense weights on-the-fly (`k_dequant_s8tc_to_bf16`, padding `hc_down_inj` `N=260→264` for 8-aligned Tensor-Core dispatch), route `out_f32==false` (`K≤4096`) prefill GEMMs through `CUBLAS_COMPUTE_16F` + in-place `k_half_to_bf16_inplace` (`114 TFLOPS` on `gdn_qkvz`, `107.5 TFLOPS` on `attn_q`), and keep exact `CUBLAS_COMPUTE_32F` BF16-TC on `hc_down_inj`, `router`, `gdn.ba`, and `K>4096` — with `16/16` exact token parity vs FP32-accum and `4/4` long-context Needle PASS.
+2. **64-Token Ping-Pong Direct-INT8-TC Prefill MoE (All 6 I-Quants Including Exact `IQ1_M`)**: `k_moe_group_tokens_wl` + `k_moe_gu_silu_s8tc_pf_wl` + `k_moe_down_s8tc_pf_wl` pack all 6 I-quant types (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, and exact signed int8 `IQ1_M` via `8*(g-1) ± 1` since `IQ1M_DELTA = 0.125f`) directly into `mma.m16n8k32.s8` work-tiles with `pf_chunk=2048` (`<=256K`), `1024` (`512K`), `512` (`1M`), lifting cold `pp2048`/`pp8192` prefill **`4.0×–4.2×`** (`1,333 / 1,250` → **`5,336.8 / 5,197.2 tok/s`**) and `240K` prefill to **`4,304.6 tok/s` (`55.7 s`)**.
+3. **Chunk-64 Schur-Complement WY Gated DeltaNet (`Prefill + T≥64 Verify + n_acc≥32 Commit`)**: `k_pf_gdn_conv1d_save_halo_iq` + `k_pf_gdn_conv1d_silu_par_iq` + `k_pf_gdn_wy_prep_iq` + `k_pf_gdn_wy_state_and_out_iq` (supporting read-only `state_out=nullptr` verify and state-only `core_out=nullptr` commit) cut `T=64` verify to **`38.61–38.91 ms`** and `T=128` verify to **`73.55–73.71 ms`** with **`1536/1536` `0-DIFF PASS`**.
+4. **Packed INT8-TC Verify (`T=1..128`) + Race-Free 1-Barrier Router + Multi-Slot 4-Gram AIMD Hybrid**: Capping batch-tile `BT≤4` via `grid.z`/`grid.y` eliminated register spills across all dense `s8tc` kernels (`T=8` verify dropped `13.00 → 9.72–9.90 ms`, `DF+Verify mega = 11.97–12.02 ms`, `DFlash2 = 1.31 ms`). Separate `s_wm[8]`/`s_ws[8]` fixed a subtle warp race in `k_router_topk8_1bar_iq`. Uniform `n_splits=16` QSA + direct FP32 HC combine guarantees **100% `0-DIFF PASS`** across `T=1..128`, while multi-slot 4-gram `PosRing[4]` + AIMD window scaling (`8→16→32→64→128`) pushed sustained 220-line MonitorSoak code editing to **`1,042.1 tok/s` (`avg_accept = 52.767`, `1536/1536` `0-DIFF PASS`)**.
+
+### Verified Wave 4.7 RTX 3090 Head-to-Head Summary (`w47_rtx3090_full.json` & Gate B)
+
+| Metric (`1× RTX 3090`, 24 GB, `GSQ-RCO-IQ3_XXS`, 100% VRAM Experts) | Wave 3 Baseline | **Wave 4.7 Verified (`qwen4_fast_iq`)** | Speedup / Status |
+|---|---:|---:|:---:|
+| **Cold Prefill `pp2048` / `pp8192`** | `1,333 / 1,250 tok/s` | **`5,336.8 / 5,197.2 tok/s`** (`0.384s / 1.576s`) | **`4.00× / 4.16×`** |
+| **Step Latency (`T=1` / `T=8` / `DF+Ver` / `T=64` / `T=128`)** | `6.15 / 13.00 / ~16.2 / — / — ms` | **`6.25 / 9.72 / 11.97 / 38.61 / 73.55 ms`** | **0 spills (`sm_86`)** |
+| **Prose (`DFlash2`, Think ON, `max_new=256`)** | `196.4 tok/s` | **`290.7 tok/s`** (`3.56×`) | **`+48.0%`** · **`256/256` `0`-diff** |
+| **Code Quicksort (`DFlash2`, Think OFF / ON)** | `289.6 / 309.0 tok/s` | **`304.9 / 337.5 tok/s`** (`3.85× / 4.13×`) | **`+9.2%`** · **`256/256` `0`-diff** |
+| **Structured JSON (`DFlash2`, Think OFF)** | `224.6 tok/s` | **`410.5 tok/s`** (`5.12×`) | **`+82.8%`** · **`256/256` `0`-diff** |
+| **Short Agentic Edit (`MonitorSoak`, `212` tok, DF2 / Hybrid)** | `463.2 / 482.2 tok/s` | **`606.1 / 654.2 tok/s`** (`7.89× / 14.07×`) | **`+35.7%`** · **`212/212` `0`-diff** |
+| **Sustained 220-Line Agentic Edit (`1,536` tok, Hybrid `T≤128`)** | — | **`1,042.1 tok/s`** (`avg_accept=52.77`, `5,297` PF) | **`1536/1536` `0`-diff PASS** |
+| **Gate B: HumanEval-164 (all 164 probs, greedy)** | `428.9 tok/s` (`91.46%`) | **`563.7 avg / 640.0 peak tok/s`** (`149/164 = 90.85%`) | **`+31.4%`** (`7.17×`) |
+| **Gate B: GSM8K-200 (all 200 probs, greedy)** | `353.3 tok/s` (`98.00%`) | **`463.7 avg / 591.5 peak tok/s`** (**`196/200 = 98.00%`**) | **`+31.2%`** (`0.0%` Δ acc!) |
+| **Long-Context Needle (`64K` BF16 / `240K` INT8 / `512K` INT8 / `1M` INT4)** | `1.3k / 1.3k / 1.2k / 1.0k` PF | **`4,923 / 4,305 / 4,430 / 3,849 tok/s`** PF (`100%` VRAM exp) | **`4/4` PASS** (`17.5–21.4 GiB`) |
+| **`--cvec` Control Vector & `12 GB` Cap (`--force-vram-mb 12288`)** | `0.00 ms` Δ · `11.63 GiB` | `161.2 / 203.8 tok/s` · **`11.63 GiB`** (`75.2%` exp) | **`128/128` `0`-diff PASS** |
+
+### Wave 4.7 Pod Billing & Teardown Proof
+- **Pod Provisioned**: `876d8zaltr1579` (`qwen4-iq-3090-w4`, Community Cloud `1× NVIDIA GeForce RTX 3090`, `$0.22/hr`).
+- **Teardown Verification (`podTerminate` + GraphQL `myself.pods` query at `16:37Z`)**:
+  - `876d8zaltr1579`: **TERMINATED** (removed from active pod list).
+  - Pre-existing stopped user pods `kn4ttjcxfpptl4` (`EXITED`, `runtime: null`) & `okxkq7ilc34l4x` (`EXITED`, `runtime: null`): **untouched**.
   - **Verified Active Spend**: **`$0.00/hr`**.

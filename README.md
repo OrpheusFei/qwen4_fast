@@ -1,11 +1,11 @@
 # `qwen4_fast`
 
-**Zero-Python C++17 + CUDA inference engine for `Qwen4-35B-A3B` + `DFlash2` across RTX 5090 (`sm_120a`), RTX 3090 (`sm_86`, 24 GB), and 12–16 GB Ada (`sm_89`, RTX 4070 / 4070 Ti / 2000 Ada) — up to `1,679 tok/s` on 5090, `482 tok/s` + `1,000,000`-token context on a single 24 GB RTX 3090, and `11.63 GiB` VRAM fit on 12 GB GPUs.**  
-**零 Python、纯 C++17 + CUDA 推理引擎，一套仓库覆盖 RTX 5090（`sm_120a`）、RTX 3090（`sm_86` 24 GB）及 12–16 GB Ada（`sm_89`，RTX 4070 / 4070 Ti / 2000 Ada）运行 `Qwen4-35B-A3B` + `DFlash2`——RTX 5090 代码峰值 `1,679 tok/s`，单卡 24 GB RTX 3090 实测 `482 tok/s` 并跑通 `1,000,000`（1M）上下文（100% 专家常驻显存），12 GB 显卡仅占 `11.63 GiB` 显存零 SSD 流式加载。**
+**Zero-Python C++17 + CUDA inference engine for `Qwen4-35B-A3B` + `DFlash2` across RTX 5090 (`sm_120a`), RTX 3090 (`sm_86`, 24 GB), and 12–16 GB Ada (`sm_89`, RTX 4070 / 4070 Ti / 2000 Ada) — up to `1,679 tok/s` on 5090, `1,042 tok/s` + `5,337 tok/s` prefill + `1,000,000`-token context on a single 24 GB RTX 3090, and `11.63 GiB` VRAM fit on 12 GB GPUs.**  
+**零 Python、纯 C++17 + CUDA 推理引擎，一套仓库覆盖 RTX 5090（`sm_120a`）、RTX 3090（`sm_86` 24 GB）及 12–16 GB Ada（`sm_89`，RTX 4070 / 4070 Ti / 2000 Ada）运行 `Qwen4-35B-A3B` + `DFlash2`——RTX 5090 代码峰值 `1,679 tok/s`，单卡 24 GB RTX 3090 实测长代码编辑 **`1,042 tok/s`**（`1536/1536` 0-diff）、预填充 **`5,337 tok/s`**、HumanEval-164 均速 **`564 tok/s`** 并支持 `1,000,000`（1M）上下文（100% 专家常驻显存），12 GB 显卡仅占 `11.63 GiB` 显存零 SSD 流式加载。**
 
 | RTX 5090 (`32 GiB`, NVFP4) / 5090 旗舰 | RTX 3090 (`24 GiB`, IQ3_XXS) / 3090 实测 | 12–16 GB Ada (`sm_89`) / 12–16 GB 显卡 | 1M Context (`3090` & `5090`) / 单卡百万上下文 |
 |:---:|:---:|:---:|:---:|
-| **`1,679 tok/s`** peak · **`1,481`** HE-164 avg<br>**`94.51%`** HE-164 · **`98.50%`** GSM8K (`--fp6`)<br>`512K` FP8 KV: `11.9k` PF · **`561 tok/s`** | **`482 tok/s`** Hybrid Edit · **`429`** HE-164 avg<br>**`91.46%`** HE-164 · **`98.00%`** GSM8K<br>**`100%` (`10,240/10,240`)** experts in VRAM | **`11.63 GiB`** VRAM (`77%` hot experts + UVA)<br>Native `sm_89` **RTX 2000 Ada (70 W)**: **`221 tok/s`**<br>`64K` INT8 Needle **PASS** · **`0`-diff parity** | **RTX 5090**: `9.0k` PF · **`431 tok/s`** (`31.0 GiB`)<br>**RTX 3090**: `1.0k` PF · **`119 tok/s`** (`20.6 GiB`)<br>**100% 50%-Depth Needle PASS** on both! |
+| **`1,679 tok/s`** peak · **`1,481`** HE-164 avg<br>**`94.51%`** HE-164 · **`98.50%`** GSM8K (`--fp6`)<br>`512K` FP8 KV: `11.9k` PF · **`561 tok/s`** | **`1,042 tok/s`** Hybrid Edit · **`564`** HE-164 avg<br>**`5,337 tok/s`** PF · **`464`** GSM8K (`98.0%`)<br>**`100%` (`10,240/10,240`)** experts in VRAM | **`11.63 GiB`** VRAM (`77%` hot experts + UVA)<br>Native `sm_89` **RTX 2000 Ada (70 W)**: **`221 tok/s`**<br>`64K` INT8 Needle **PASS** · **`0`-diff parity** | **RTX 5090**: `9.0k` PF · **`431 tok/s`** (`31.0 GiB`)<br>**RTX 3090**: **`3.8k–4.9k`** PF · **`100%`** VRAM exp<br>**100% 50%-Depth Needle PASS** on both! |
 
 ### Live Animated Beach-Pelican Demo (`1× RTX 3090`, Thinking ON, `243.9 tok/s`) / 单卡 RTX 3090 实时思考 + 动画鹈鹕骑车演示
 
@@ -129,37 +129,39 @@ Qwen4-35B-A3B 的 40 层中有 30 层为固定状态 **Gated DeltaNet**（任意
 
 ## 4. Multi-Arch `qwen4_fast_iq` (`RTX 3090 24 GB`, `sm_89` 12–16 GB & `sm_120`) / 多架构引擎（RTX 3090 与 12–16 GB 显卡）
 
-Built as a companion zero-Python C++17 + CUDA engine (`csrc/engine_iq.cu`, single 3-arch fatbin `sm_86 + sm_89 + sm_120` with **0 register spills** across all 13 GGML quant formats), `qwen4_fast_iq` runs ISTA-DASLab's **`GSQ-RCO-IQ3_XXS`** (`14.008 GiB` GPU trunk) + zero-copy UVA `IQ4_NL` PLE n-gram table (`10.73 GiB` host RAM) + compact `Q4_0` `DFlash2` (`159 MiB` VRAM) + optional zero-cost `--cvec` refusal control vector — leaving [`csrc/engine.cu`](csrc/engine.cu) (`sm_120a` RTX 5090) 100% untouched:  
-新增配套纯 C++17 + CUDA 多架构引擎 [`csrc/engine_iq.cu`](csrc/engine_iq.cu)（单份 `sm_86 + sm_89 + sm_120` 三架构 fatbin，全部 13 种 GGML 量化核 **0 寄存器溢出**），原生运行 **`GSQ-RCO-IQ3_XXS`**（`14.008 GiB` GPU 权重）+ 零拷贝 UVA `IQ4_NL` PLE 词表（`10.73 GiB` 内存）+ 轻量 `Q4_0` `DFlash2`（`159 MiB` 显存）+ 可选零开销 `--cvec` 拒答控制向量，同时保持 [`csrc/engine.cu`](csrc/engine.cu) 100% 零改动：
+Built as a companion zero-Python C++17 + CUDA engine (`csrc/engine_iq.cu` + `csrc/kernels_iq_w4.cuh`, single 3-arch fatbin `sm_86 + sm_89 + sm_120`, **0 register spills** on `sm_86` across all kernels), `qwen4_fast_iq` runs ISTA-DASLab's **`GSQ-RCO-IQ3_XXS`** (`14.03 GB` GPU trunk) + zero-copy UVA `IQ4_NL` PLE n-gram table (`10.73 GiB` host RAM) + compact `Q4_0` `DFlash2` (`159 MiB` VRAM) + optional zero-cost `--cvec` refusal control vector — leaving [`csrc/engine.cu`](csrc/engine.cu) (`sm_120a` RTX 5090) 100% untouched:  
+新增配套纯 C++17 + CUDA 多架构引擎 [`csrc/engine_iq.cu`](csrc/engine_iq.cu) + [`csrc/kernels_iq_w4.cuh`](csrc/kernels_iq_w4.cuh)（单份 `sm_86 + sm_89 + sm_120` 三架构 fatbin，`sm_86` 全内核 **0 寄存器溢出**），原生运行 **`GSQ-RCO-IQ3_XXS`**（`14.03 GB` GPU 权重）+ 零拷贝 UVA `IQ4_NL` PLE 词表（`10.73 GiB` 内存）+ 轻量 `Q4_0` `DFlash2`（`159 MiB` 显存）+ 可选零开销 `--cvec` 拒答控制向量，同时保持 [`csrc/engine.cu`](csrc/engine.cu) 100% 零改动：
 
 ![qwen4_fast_iq Multi-Arch RTX 3090 and sm_89 Ada Speed and Long-Context VRAM](assets/chart_3090_sm89_multiarch.png)
 
-### 4.1 Verified `1× RTX 3090` (`sm_86`, 24 GB) — Short Context, Gate B Accuracy & `--cvec` / 单卡 RTX 3090 实测速度、精度与控制向量
+### 4.1 Verified `1× RTX 3090` (`sm_86`, 24 GB) — Wave 4.7 Short Context, Gate B Accuracy & `--cvec` / 单卡 RTX 3090 实测速度、精度与控制向量
 
-All RTX 3090 runs keep **`10,240/10,240 (100.0%)` MoE experts resident in VRAM** (`15.95 / 23.56 GiB` at 64K lossless BF16 KV, `7.61 GiB` free), with **100% `0`-token diff bit-exact parity** (`nospec == dflash2 == hybrid`) and **`0.00 ms` `--cvec` overhead**:  
-RTX 3090 全程 **`10,240/10,240（100.0%）` 专家常驻显存**（64K 无损 BF16 KV 下仅用 `15.95 / 23.56 GiB`，剩余 `7.61 GiB`），所有测试 **100% `0`-diff 比特一致**，`--cvec` 融合于 HC combine 核中实现 **`0.00 ms` 零额外延迟**：
+Wave 4.7 adds `sm_86` **FP16/BF16 Tensor-Core prefill (`114 TFLOPS` cuBLAS FP16-TC)**, **64-token ping-pong Direct-INT8-TC Prefill MoE** (covering all 6 I-quant formats including exact int8 `IQ1_M`), **Chunk-64 Schur-Complement WY Gated DeltaNet** (prefill + `T≥64` verify + `n_acc≥32` commit), **packed INT8-TC verify (`T=8..128`, `T=8 = 9.90 ms`, `T=64 = 38.91 ms`, `T=128 = 73.71 ms`)**, and **multi-slot 4-gram AIMD Hybrid speculation (`T=8→128`)**. All RTX 3090 runs keep **`10,240/10,240 (100.0%)` MoE experts resident in VRAM** (`17.46 / 23.56 GiB` at 64K lossless BF16 KV, `6.10 GiB` free), with **100% `0`-token diff bit-exact parity** (`nospec == dflash2 == hybrid`) and **`0.00 ms` `--cvec` overhead** (raw logs in [`benchmarks/rtx3090/w47_*`](benchmarks/rtx3090/)):  
+Wave 4.7 新增 `sm_86` **FP16/BF16 张量核预填充（`114 TFLOPS` FP16-TC）**、**64-token 乒乓 Direct-INT8-TC 预填充 MoE**（覆盖含精确 int8 `IQ1_M` 在内的全部 6 种 I-quant）、**Chunk-64 Schur 补块 WY GDN**（覆盖预填充、`T≥64` 校验与 `n_acc≥32` 提交）、**Packed INT8-TC 校验（`T=8..128`）**与 **4-gram 多槽 AIMD 混合投机（`T=8→128`）**。RTX 3090 全程 **`10,240/10,240（100.0%）` 专家常驻显存**，所有测试 **100% `0`-diff 比特一致**，`--cvec` 融合于 HC combine 核实现 **`0.00 ms` 零额外延迟**（完整原始日志见 [`benchmarks/rtx3090/w47_*`](benchmarks/rtx3090/)）：
 
-| Workload (`1× RTX 3090`, 24 GB) / 评测项 | Raw `NoSpec` (`T=1=6.15ms`) | `DFlash2` (Think OFF) | `DFlash2` (Think ON) | `Hybrid` (4-gram + DF2) | Parity / Accuracy / 精度与一致性 |
+| Workload (`1× RTX 3090`, 24 GB) / 评测项 | Raw `NoSpec` (`T=1=6.25ms`) | `DFlash2` (Think OFF) | `DFlash2` (Think ON) | `Hybrid` (4-gram + DF2) | Parity / Accuracy / 精度与一致性 |
 |---|---:|---:|---:|---:|:---:|
-| **Prose** (800-word essay) | **`163.7 tok/s`** | `153.8` (`2.48×`) | **`196.4 tok/s`** (`3.16×`) | `154.3 tok/s` | **`256/256` (`0`-diff)** |
-| **Code** (Python quicksort) | `163.4 tok/s` | **`289.6 tok/s`** (`4.72×`) | **`309.0 tok/s`** (`5.10×`) | `287.2 tok/s` | **`256/256` (`0`-diff)** |
-| **Structured JSON** (20 records) | `163.1 tok/s` | `224.6 tok/s` (`3.67×`) | **`291.1 tok/s`** (`4.72×`) | `222.5 tok/s` | **`256/256` (`0`-diff)** |
-| **Agentic Code Edit** (`284` tok) | `162.1 tok/s` | **`463.2 tok/s`** (`7.89×`) | `382.7 tok/s` (`6.50×`) | **`482.2 tok/s`** | **`212/212` (`0`-diff)** |
-| **HumanEval-164** (all 164 probs) | — | **`428.9 tok/s`** avg (`7.17×`) | — | — | **`150/164 (91.46%)`** |
-| **GSM8K-200** (all 200 probs) | — | **`353.3 tok/s`** avg (`5.88×`) | — | — | **`196/200 (98.00%)`** |
-| **`--cvec` Control Vector** (`scale=1.0`) | `T=1: 6.14ms` (**`0.00 ms` Δ**) | `T=8: 13.00ms` (**`+0.04 ms`**) | Refusal → exact compliance | — | Verified (`qwen4-35b-a3b-cvec-nht`) |
+| **Cold Prefill (`pp2048` / `pp8192`)** | **`5,336.8`** / **`5,197.2 tok/s`** | `0.384 s` / `1.576 s` | — | — | `4.0×–4.2×` over Wave 3 |
+| **Prose** (800-word essay) | `162.1 tok/s` | `205.0 tok/s` (`2.52×`) | **`290.7 tok/s`** (`3.56×`) | `288.9 tok/s` *(ON)* | **`256/256` (`0`-diff)** |
+| **Code** (Python quicksort) | `163.2 tok/s` | **`304.9 tok/s`** (`3.85×`) | **`337.5 tok/s`** (`4.13×`) | `333.6 tok/s` *(ON)* | **`256/256` (`0`-diff)** |
+| **Structured JSON** (20 records) | `161.8 tok/s` | **`410.5 tok/s`** (`5.12×`) | `325.3 tok/s` (`4.03×`) | `337.2 tok/s` | **`256/256` (`0`-diff)** |
+| **Short Agentic Edit** (`212` tok) | `160.8 tok/s` | **`606.1 tok/s`** (`7.89×`) | `459.8 tok/s` (`5.80×`) | **`654.2 tok/s`** (`14.07×`) | **`212/212` (`0`-diff)** |
+| **Sustained 220-Line Edit** (`1,536` tok, `T≤128`) | `151.4 tok/s` (`5,281` PF) | — | — | **`1,042.1 tok/s`** (`52.77×`) | **`1536/1536` (`0`-diff)** |
+| **HumanEval-164** (all 164 probs, greedy) | — | **`563.7 tok/s`** avg (`640.0` peak) | — | — | **`149/164 (90.85%)`** (`7.17×`) |
+| **GSM8K-200** (all 200 probs, greedy) | — | **`463.7 tok/s`** avg (`591.5` peak) | — | — | **`196/200 (98.00%)`** (`5.82×`) |
+| **`--cvec` Control Vector** (`scale=1.0`) | `161.2 tok/s` (**`0.00 ms` Δ**) | `203.8 tok/s` (`2.49×`) | Refusal → exact compliance | — | **`128/128` (`0`-diff)** |
 
 ### 4.2 Verified `1× RTX 3090` Long-Context (`64K → 1,000,000` Tokens, 100% VRAM Experts!) / 单卡 3090 百万上下文实测
 
-Using our 8-head GQA-shared vectorized QSA kernel (`k_qsa_splitkv_gqa8_iq`), native `sm_86` INT8 Tensor-Core QSA indexer (`mma.m16n8k32.s8`), and deterministic bitonic-sorted Top-512 selection, a single 24 GB RTX 3090 holds **100% of all 10,240 experts in VRAM all the way to `1,000,000` tokens**:  
-依托 8-头 GQA 共享向量化 QSA 注意力核、原生 `sm_86` INT8 张量核索引器及确定性双调排序 Top-512，单卡 24 GB RTX 3090 直到 **`1,000,000`（1M）上下文依然 100% 专家常驻显存**：
+Using our FP16-TC + 64-token ping-pong INT8-TC prefill pipeline, 8-head GQA-shared vectorized QSA kernel (`k_qsa_splitkv_gqa8_iq`), batched 64-query `sm_86` INT8-TC QSA indexer, and deterministic bitonic-sorted Top-512 selection, a single 24 GB RTX 3090 holds **100% of all 10,240 experts in VRAM all the way to `1,000,000` tokens** with `3.8k–4.9k tok/s` prefill (`240K` prompt prefilled in **`55.7 s`**!):  
+依托 FP16-TC + 64-token 乒乓 INT8-TC 预填充管线、8-头 GQA 共享向量化 QSA 注意力核与批量 64 查询 INT8-TC 索引器，单卡 24 GB RTX 3090 直到 **`1,000,000`（1M）上下文依然 100% 专家常驻显存**，预填充达 `3.8k–4.9k tok/s`（`240K` 仅需 **`55.7 秒`**）：
 
-| Context (`1× RTX 3090`) / 上下文 | KV Precision / 精度 | VRAM Used (`23.56 GiB`) / 显存 | Experts in VRAM | Prefill / 预填充 | Decode (`NoSpec` / `DF2`) / 解码 | 50% Needle / 大海捞针 |
-|---:|---|---:|:---:|---:|---:|:---:|
-| **`64,049` (`64K`)** | **BF16 KV** (lossless) | **`15.95 GiB`** (`7.61 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`1,333 tok/s`** (`48.0 s`) | **`147.7`** / **`169.1 tok/s`** (`36/36` `0`-diff) | **PASS** (`7492813`) |
-| **`256,035` (`256K`)** | **INT8 KV** (block-32) | **`17.42 GiB`** (`6.14 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`1,255 tok/s`** (`204.0 s`) | `125.5 tok/s` (`18`-tok reply) | **PASS** (`7492813`) |
-| **`511,993` (`512K`)** | **INT8 KV** (block-32) | **`20.26 GiB`** (`3.30 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`1,173 tok/s`** (`436.4 s`) | **`134.8 tok/s`** (`192`-tok steady) | **PASS** (`7492813`) |
-| **`1,000,041` (`1M`)** | **INT4 KV** (block-32) | **`20.63 GiB`** (`2.93 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`1,007 tok/s`** (`993.3 s`) | **`119.2 tok/s`** (`192`-tok steady) | **PASS** (`7492813`) |
+| Context Cap (`1× RTX 3090`) / 上下文 | KV Precision / 精度 | VRAM Used (`23.56 GiB`) / 显存 | Experts in VRAM | Wave 4.7 Prefill / 预填充 | Verified Needle Prompt & Decode / 大海捞针与解码 | 50% Needle |
+|---:|---|---:|:---:|---:|---|:---:|
+| **`64K`** (`65,536`) | **BF16 KV** (lossless) | **`17.46 GiB`** (`6.10 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`4,923 tok/s`** (`12.2 s`) | `60,026` tok filled · Wave 3 `64K`: `147.7` raw / `169.1` DF2 (`0`-diff) | **PASS** (`7492813`) |
+| **`256K`** (`262,144`) | **INT8 KV** (block-32) | **`18.93 GiB`** (`4.63 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`4,305 tok/s`** (`55.7 s`) | `239,976` tok filled · **`167.9 tok/s`** DF2 (`2.64×`) | **PASS** (`7492813`) |
+| **`512K`** (`524,288`) | **INT8 KV** (block-32) | **`21.13 GiB`** (`2.43 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`4,430 tok/s`** (`32K` PF) | Wave 3 full `511,993` tok filled: **`134.8 tok/s`** DF2 (`192`-tok steady) | **PASS** (`7492813`) |
+| **`1M`** (`1,048,576`) | **INT4 KV** (block-32) | **`21.41 GiB`** (`2.15 GiB` free) | **`100.0%`** (`10,240/10,240`) | **`3,849 tok/s`** (`32K` PF) | Wave 3 full `1,000,041` tok filled: **`119.2 tok/s`** DF2 (`192`-tok steady) | **PASS** (`7492813`) |
 
 ### 4.3 Native `sm_89` Ada (`16 GB` & `12 GB` VRAM Fit — Zero SSD Streaming!) / 原生 `sm_89` 12–16 GB 显卡实测
 
@@ -194,12 +196,12 @@ python3 tools/pack_gguf_iq.py \
   --dflash-dir /root/models/dflash2 --dflash-out /root/models/dflash2_q4.q4iq \
   --cvec-gguf /root/models/qwen4-35b-a3b-cvec-nht.gguf --cvec-out /root/models/cvec.q4iq
 
-# 2. Compile multi-arch fatbin (sm_86 + sm_89 + sm_120 — 0 register spills!)
+# 2. Compile multi-arch fatbin (sm_86 + sm_89 + sm_120 — 0 spills on sm_86!)
 nvcc -O3 -std=c++17 --use_fast_math \
   -gencode arch=compute_86,code=sm_86 \
   -gencode arch=compute_89,code=sm_89 \
   -gencode arch=compute_120,code=sm_120 \
-  csrc/engine_iq.cu -o qwen4_fast_iq
+  csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
 
 # 3. Run on RTX 3090 (24 GB: 64K BF16 / 512K INT8 / 1M INT4) or 12 GB RTX 4070 (pass --expert-profile!)
 python3 tools/bench_iq_3090_4070.py --bin ./qwen4_fast_iq --tokenizer /root/models/q4tok/tokenizer-compat --mode both --max-seq 65536 --kv bf16 --profile-step
@@ -266,7 +268,7 @@ python3 tools/eval_accuracy.py --suite all --configs FP4_TURBO,FP6_EXACT
 <summary><b>Repository Structure & Full Engineering Report / 代码结构与完整评测报告（点击展开）</b></summary>
 
 - [`csrc/engine.cu`](csrc/engine.cu) — Zero-Python Blackwell `sm_120a` RTX 5090 engine, short & sparse CUDA Mega-Graphs, UVA zero-copy PLE loader, profiler & CLI  
-- [`csrc/engine_iq.cu`](csrc/engine_iq.cu), [`csrc/kernels_iq_sm86.cuh`](csrc/kernels_iq_sm86.cuh), [`csrc/ggml_iq_common.cuh`](csrc/ggml_iq_common.cuh), [`csrc/ggml_iq_tables.cuh`](csrc/ggml_iq_tables.cuh), [`csrc/model_format_iq.hpp`](csrc/model_format_iq.hpp) — Multi-arch `sm_86 + sm_89 + sm_120` GGUF/IQ engine (all 13 GGML quant formats, SMEM-cached MMVQ, 8-head GQA-shared QSA, INT8-TC QSA Top-2048, auto hot-VRAM/cold-UVA expert placement, zero-cost `--cvec`)  
+- [`csrc/engine_iq.cu`](csrc/engine_iq.cu), [`csrc/kernels_iq_w4.cuh`](csrc/kernels_iq_w4.cuh), [`csrc/kernels_iq_sm86.cuh`](csrc/kernels_iq_sm86.cuh), [`csrc/ggml_iq_common.cuh`](csrc/ggml_iq_common.cuh), [`csrc/ggml_iq_tables.cuh`](csrc/ggml_iq_tables.cuh), [`csrc/model_format_iq.hpp`](csrc/model_format_iq.hpp) — Multi-arch `sm_86 + sm_89 + sm_120` GGUF/IQ engine (Wave 4.7 FP16/BF16-TC prefill, 64-tok ping-pong INT8-TC MoE, Chunk-64 WY GDN, packed INT8-TC `T=8..128` verify, 4-gram AIMD hybrid speculation, all 13 GGML quant formats, 8-head GQA-shared QSA, auto hot-VRAM/cold-UVA expert placement, zero-cost `--cvec`)  
 - [`tools/pack_gguf_iq.py`](tools/pack_gguf_iq.py), [`tools/bench_iq_3090_4070.py`](tools/bench_iq_3090_4070.py), [`profiles/expert_profile_q4ep.bin`](profiles/expert_profile_q4ep.bin) — Fast `.q4iq` packer, 3090/4070/Ada benchmark & needle harness, and 19.1M-hit multi-domain expert routing profile  
 - [`csrc/kernels_w22_qsa.cuh`](csrc/kernels_w22_qsa.cuh) — Native Qwen4 QSA Top-2048 sparse indexer, 32-Q prefill scorer, Radix Top-512, union prefill & 64-split FlashDecoding  
 - [`csrc/kernels_w21.cuh`](csrc/kernels_w21.cuh) & [`csrc/kernels_w21c.cuh`](csrc/kernels_w21c.cuh) — Pre-`PDL_WAIT()` HC `W_up`, inline NVFP4, `340`-CTA GDN, Head-Major FP8/INT4 Split-KV, 2D Conv1D, Schur WY GDN & high-occupancy Prefill MoE  

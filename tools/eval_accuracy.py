@@ -59,15 +59,12 @@ def format_chat(tok, user_msg, assistant_prefix=""):
         text = tok.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
         )
-    except TypeError:
-        try:
-            text = tok.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
-            if "<think>" not in text:
-                pass
-        except Exception:
-            text = f"User: {user_msg}\nAssistant:\n"
+    except Exception:
+        text = (
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+            f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>"
+        )
     return text + assistant_prefix
 
 
@@ -436,6 +433,10 @@ def main():
                       "--ple-gguf", "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
                       "--dflash", "/root/models/dflash2_q4.q4iq",
                       "--max-seq", "8192", "--kv", "bf16"],
+        "IQ3_3090_W4": ["--model", "/root/models/qwen4_iq3xxs.q4iq",
+                        "--ple-gguf", "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+                        "--dflash", "/root/models/dflash2_q4.q4iq",
+                        "--max-seq", "8192", "--kv", "bf16"],
         "REF":       ["--dense-bf16", "--jmeans-lmhead"],
         "FLAGSHIP":  ["--jmeans-lmhead"],
         "FAST4":     ["--nvfp4-lmhead", "--shared-fp8"],

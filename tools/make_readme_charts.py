@@ -320,7 +320,100 @@ def make_chart_vram_accuracy():
     print("Saved", out)
 
 
+# =============================================================================
+# CHART 4: Multi-Arch qwen4_fast_iq (Wave 4.7 RTX 3090 + sm_89 Ada 12-16 GB)
+# =============================================================================
+def make_chart_3090_sm89_multiarch():
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 5.9), dpi=220, gridspec_kw={"width_ratios": [1.18, 1.0]})
+    fig.patch.set_facecolor(BG)
+
+    # Left: Multi-Arch Decode Throughput (0-diff verified)
+    labels = [
+        "RTX 3090 (24 GB) · Sustained Edit (Hybrid T≤128)",
+        "RTX 3090 (24 GB) · Short Edit (Hybrid)",
+        "RTX 3090 (24 GB) · HumanEval-164 avg (peak 640)",
+        "RTX 3090 (24 GB) · GSM8K-200 avg (98.0%)",
+        "RTX 3090 (24 GB) · Structured JSON (DF2)",
+        "RTX 3090 (24 GB) · Code Quicksort (Think ON)",
+        "RTX 3090 (24 GB) · Prose (Think ON)",
+        "RTX 3090 (24 GB) · Raw T=1 NoSpec",
+        "RTX 2000 Ada (16 GB, 70 W) · Hybrid Edit",
+        "RTX 2000 Ada (12 GB cap, 70 W) · DF2 Edit",
+        "RTX 2000 Ada (16 GB, 70 W) · DF2 Code",
+    ]
+    vals = [1042.1, 654.2, 563.7, 463.7, 410.5, 337.5, 290.7, 163.2, 220.9, 188.9, 136.6]
+    colors = [CYAN, "#2bb7bf", GREEN, GREEN, BLUE, BLUE, BLUE, SLATE, PURPLE, AMBER, PURPLE]
+
+    y = np.arange(len(labels))[::-1]
+    ax1.barh(y, vals, height=0.64, color=colors, edgecolor="#0d1117", linewidth=0.7)
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(labels, fontsize=8.9)
+    ax1.set_xlim(0, 1280)
+    ax1.set_xlabel("Tokens / second (higher is better · 100% 0-diff parity verified)", fontsize=9.8, labelpad=8)
+    ax1.set_title("qwen4_fast_iq Wave 4.7 Speed (GSQ-RCO-IQ3_XXS)", pad=12, color=TEXT)
+    style_ax(ax1, grid_axis="x")
+
+    for yi, v, c in zip(y, vals, colors):
+        ax1.text(v + 16, yi, f"{v:,.1f} tok/s", va="center", ha="left", fontsize=9.0,
+                 fontweight="bold", color=CYAN if v > 1000 else TEXT)
+
+    # Right: VRAM Footprint + 4x Wave 4.7 Prefill + 50%-Depth Needle PASS (64K -> 1M)
+    xlabels = [
+        "12 GB Cap\n64K INT8\n(77% exp)",
+        "12 GB Cap\n256K INT4\n(70% exp)",
+        "RTX 3090\n64K BF16\n(100% exp)",
+        "RTX 3090\n256K INT8\n(100% exp)",
+        "RTX 3090\n512K INT8\n(100% exp)",
+        "RTX 3090\n1,000,000\nINT4 (100%)",
+    ]
+    vrams = [11.63, 11.63, 17.46, 18.93, 21.13, 21.41]
+    notes = [
+        "11.63 GiB\nPASS\n60 tok/s*",
+        "11.63 GiB\n0-diff\n166 tok/s*",
+        "17.46 GiB\nPASS\n4.9k PF",
+        "18.93 GiB\nPASS\n4.3k PF",
+        "21.13 GiB\nPASS\n4.4k PF",
+        "21.41 GiB\nPASS\n3.8k PF",
+    ]
+    bcols = [AMBER, AMBER, BLUE, CYAN, GREEN, CORAL]
+
+    x = np.arange(len(xlabels))
+    ax2.bar(x, vrams, width=0.58, color=bcols, edgecolor="#0d1117", linewidth=0.7)
+    ax2.axhline(12.0, color=AMBER, linestyle=":", linewidth=1.5, zorder=2, label="12 GB GPU VRAM (RTX 4070 / 4070 Ti)")
+    ax2.axhline(23.56, color=CYAN, linestyle="--", linewidth=1.5, zorder=2, label="24 GB Usable VRAM (RTX 3090 = 23.56 GiB)")
+
+    for xi, v, nt in zip(x, vrams, notes):
+        ax2.text(xi, v + 0.35, nt, ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=TEXT, zorder=5,
+                 bbox=dict(boxstyle="round,pad=0.12", facecolor=PANEL, edgecolor="none", alpha=0.82))
+
+    ax2.text(0.02, 0.76, "RTX 3090 Cold Prefill (Wave 4.7):\npp2048 = 5,337 tok/s  ·  pp8192 = 5,197 tok/s",
+             transform=ax2.transAxes, fontsize=8.1, fontweight="bold", color=CYAN, zorder=6,
+             bbox=dict(boxstyle="round,pad=0.35", facecolor="#0d1117", edgecolor=CYAN, alpha=0.95))
+
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(xlabels, fontsize=8.3)
+    ax2.set_ylim(0, 32.5)
+    ax2.set_ylabel("Measured VRAM Used (GiB)", fontsize=9.8, labelpad=6)
+    ax2.set_title("VRAM, Prefill & Needle PASS (64K → 1M)", pad=12, color=TEXT)
+    style_ax(ax2, grid_axis="y")
+    ax2.legend(loc="upper left", fontsize=8.0, frameon=True)
+
+    fig.text(0.5, 0.015,
+             "*12 GB Cap rows measured natively on sm_89 NVIDIA RTX 2000 Ada (70 W, 224 GB/s) with --force-vram-mb 12288 & 19.1M-hit Q4EP profile.",
+             ha="center", fontsize=8.2, color=MUTED)
+    plt.tight_layout(rect=[0, 0.04, 1, 0.99])
+    out = os.path.join(OUT_DIR, "chart_3090_sm89_multiarch.png")
+    plt.savefig(out, dpi=220, facecolor=BG)
+    plt.close(fig)
+    print("Saved", out)
+
+
 if __name__ == "__main__":
-    make_chart_comparison()
-    make_chart_longctx()
-    make_chart_vram_accuracy()
+    import sys
+    if "--multiarch-only" in sys.argv:
+        make_chart_3090_sm89_multiarch()
+    else:
+        make_chart_comparison()
+        make_chart_longctx()
+        make_chart_vram_accuracy()
+        make_chart_3090_sm89_multiarch()
