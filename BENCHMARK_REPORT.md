@@ -371,3 +371,34 @@ In Round 5 (`csrc/kernels_w22_qsa.cuh`, `csrc/engine.cu`), we activated Qwen4-35
   - `nnbpmb5qzltztl`: **TERMINATED** (removed from active pod list).
   - Pre-existing stopped user pods `kn4ttjcxfpptl4` (`EXITED`) & `okxkq7ilc34l4x` (`EXITED`): **untouched**.
   - **Verified Active Spend**: **`$0.00/hr`**.
+
+---
+
+## 8. Multi-Arch `qwen4_fast_iq` Verification (`RTX 3090 sm_86` 24 GB & `RTX 2000 Ada sm_89` 16 GB / 12 GB Cap)
+
+> **Engine**: `csrc/engine_iq.cu` + `csrc/kernels_iq_sm86.cuh` + `csrc/ggml_iq_common.cuh` (single 3-arch fatbin `sm_86 + sm_89 + sm_120`, **0 register spills** across all 13 GGML quant formats; `csrc/engine.cu` RTX 5090 untouched).
+> **Weights**: `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF` (`GSQ-RCO-IQ3_XXS`, `14.008 GiB` GPU trunk) + `ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf` (`10.73 GiB` zero-copy UVA host RAM) + `RadixArk/Qwen4-35B-A3B-Dflash2` (`Q4_0`, `159.0 MiB` VRAM + 0-VRAM UVA codebooks) + optional `qwen4-35b-a3b-cvec-nht.gguf`.
+> **Date**: December 7, 2026.
+
+### Key Architectural Fixes & Wave 2–3 Optimizations
+1. **Exact GGUF Tiled GDN V-Head Reorder (`kh = vh & 15`)**: Matched `llama.cpp`'s `_LinearAttentionVReorderBase` tiled V-head mapping (vs HF grouped `vh >> 1`), validated 40/40 layers (`cos = 0.99995–1.00000`) and all 13 GGML dequantizers (`dq_maxerr <= 3e-5`).
+2. **SMEM-Cached `X_q8` MMVQ (`492` blocks) + `s8tc_16r` Drafter**: Hit **`855 GB/s` (`0.488 ms`, 91.3% of RTX 3090 peak)** on `B=1` `Q6_K` `lm_head`, cut `B=8` `lm_head` from `1.57 → 0.90 ms` with **100% 0-diff bit-exact parity**, and accelerated `Q4_0` DFlash2 layers `1.46×` on INT8 Tensor Cores (`mma.m16n8k32.s8`).
+3. **Read-Only GDN Verify + Static `commit[1..8]` & `DF+Verify` Mega-Graphs**: Eliminated `120 MB/step` GDN state backup writes (freeing `60 MiB` VRAM) and captured full speculative steps into two graph launches (`DF+Verify` + `commit[n_acc-1]`).
+4. **8-Head GQA-Shared Vectorized QSA (`k_qsa_splitkv_gqa8_iq`) + Deterministic Bitonic-Sorted Top-512 + Chunk-8 Prefill MoE**: Cut `10×` sparse QSA prefill from `128.5 ms → ~12 ms` and `64K` sparse decode from `1.74 ms → ~0.25 ms`, raising `64K` RTX 3090 prefill from `805 → 1,333 tok/s`, `64K` `nospec` from `125.1 → 147.7 tok/s`, and guaranteeing **`36/36 0-diff` sparse parity** + **50%-depth Needle PASS from `64K` all the way to `1,000,041` tokens**!
+
+### Verified Hardware Results (`benchmarks/rtx3090/` & `benchmarks/sm89/`)
+- **`1× RTX 3090` (`sm_86`, 24 GB, 100% VRAM experts)**:
+  - Short context (`64K` BF16 KV, `15.95 / 23.56 GiB`): `163.7 tok/s` `nospec` (`T=1 = 6.15 ms`), `289.6–309.0 tok/s` Code, `224.6–291.1 tok/s` JSON, `463.2 tok/s` DFlash2 Edit / **`482.2 tok/s` Hybrid Edit**, **`8/8` `0-diff PASS`** (Think OFF + Think ON).
+  - Gate B Accuracy (`temp=0`): **HumanEval-164 = `150/164 (91.46%)` @ `428.9 tok/s` avg** (`7.17×`); **GSM8K-200 = `196/200 (98.00%)` @ `353.3 tok/s` avg** (`5.88×`).
+  - `--cvec` Refusal Control Vector: **`0.00 ms` latency overhead** (`T=1: 6.216 → 6.140 ms`, `T=8: 12.956 → 12.999 ms`), cleanly flipping refusal to exact compliance.
+  - Long-Context Scaling (**100.0% of all 10,240 experts in 24 GB VRAM**): `64K` BF16 (`15.95 GiB`, `1,333` PF, `147.7` raw / `169.1` DF2, `36/36` `0`-diff, **PASS**), `256K` INT8 (`17.42 GiB`, `1,255` PF, `125.5` DF2, **PASS**), `512K` INT8 (`20.26 GiB`, `1,173` PF, `134.8` DF2, **PASS**), **`1,000,041` (1M) INT4 (`20.63 / 23.56 GiB`, `2.93 GiB` free, `1,007` PF, `119.2` DF2, 50%-depth Needle PASS!)**.
+- **`1× NVIDIA RTX 2000 Ada` (`sm_89`, 16 GB, 70 W, `224 GB/s`)**:
+  - Full 16 GB VRAM (`14.25 / 15.58 GiB`, `100%` experts): `69.6 tok/s` `nospec`, `136.6` Code, `133.3` Hybrid JSON, **`220.9 tok/s` Hybrid Edit**, **`4/4` `0-diff PASS`**.
+  - 12 GB VRAM Cap (`--force-vram-mb 12288`, `11.63 GiB` exact RTX 4070/4070 Ti footprint, `profiles/expert_profile_q4ep.bin` 19.1M hits): `77.0%` hot experts in VRAM at `64K` INT8 (`188.9 tok/s` Edit, **`64K` Needle PASS** @ `60.3 tok/s`), `71.0%` at `128K` INT8 (`167.6 tok/s`), `69.9%` at `256K` INT4 (`165.6 tok/s`), **`12/12` `0-diff PASS`**.
+
+### Multi-Arch Pod Billing & Teardown Proof
+- **Pods Provisioned**: `xahb38iu2uiom5` (`1× RTX 3090` Community `$0.22/hr`), `jfqnmyp9yxbuik` & `po3z0d06i3biiz` (`1× RTX 2000 Ada` Secure `$0.24/hr`).
+- **Teardown Verification (`podTerminate` + GraphQL `myself.pods` query at `10:08Z`)**:
+  - All 3 pods: **TERMINATED** (removed from active pod list).
+  - Pre-existing stopped pods `kn4ttjcxfpptl4` (`EXITED`) & `okxkq7ilc34l4x` (`EXITED`): **untouched**.
+  - **Verified Active Spend**: **`$0.00/hr`**.

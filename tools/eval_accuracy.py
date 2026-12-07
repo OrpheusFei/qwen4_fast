@@ -108,7 +108,9 @@ def load_gsm8k(limit=200):
     return rows
 
 
-def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_path=ENGINE_BIN):
+def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_path=None):
+    if bin_path is None:
+        bin_path = ENGINE_BIN
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
         for ids in prompt_id_lists:
             tf.write(",".join(str(x) for x in ids) + "\n")
@@ -412,6 +414,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
 
 
 def main():
+    global ENGINE_BIN, MODEL_DIR
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", choices=["humaneval", "gsm8k", "all"], default="all")
     ap.add_argument("--configs", default="REF,FLAGSHIP,FAST4",
@@ -420,10 +423,19 @@ def main():
     ap.add_argument("--max-new-gsm", type=int, default=512)
     ap.add_argument("--he-limit", type=int, default=164)
     ap.add_argument("--gsm-limit", type=int, default=200)
+    ap.add_argument("--bin", default=ENGINE_BIN)
+    ap.add_argument("--tokenizer", default=MODEL_DIR)
+    ap.add_argument("--extra-flags", default="")
     ap.add_argument("--out-prefix", default="/root/qwen4_engine/eval_out")
     args = ap.parse_args()
+    ENGINE_BIN = args.bin
+    MODEL_DIR = args.tokenizer
 
     CONFIG_MAP = {
+        "IQ3_3090":  ["--model", "/root/models/qwen4_iq.q4iq",
+                      "--ple-gguf", "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+                      "--dflash", "/root/models/dflash2_q4.q4iq",
+                      "--max-seq", "8192", "--kv", "bf16"],
         "REF":       ["--dense-bf16", "--jmeans-lmhead"],
         "FLAGSHIP":  ["--jmeans-lmhead"],
         "FAST4":     ["--nvfp4-lmhead", "--shared-fp8"],
@@ -440,9 +452,10 @@ def main():
         "FP4_TURBO": ["--fp4"],
         "JM_FP8":    ["--jmeans-lmhead", "--jmeans-fp8"],
     }
-    configs = [(c.strip(), CONFIG_MAP[c.strip()]) for c in args.configs.split(",") if c.strip()]
+    extra_cli = args.extra_flags.split() if args.extra_flags.strip() else []
+    configs = [(c.strip(), CONFIG_MAP[c.strip()] + extra_cli) for c in args.configs.split(",") if c.strip()]
 
-    tok = load_tokenizer()
+    tok = load_tokenizer(args.tokenizer)
     stop_ids = get_stop_ids(tok)
     print(f"Tokenizer loaded. Stop IDs: {stop_ids}", flush=True)
 

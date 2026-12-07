@@ -1,7 +1,11 @@
 *.q4b
+*.q4iq
+*.gguf
 *.safetensors
 *.bin
+!profiles/expert_profile_q4ep.bin
 qwen4_fast
+qwen4_fast_iq
 *.o
 *.so
 __pycache__/
