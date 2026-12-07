@@ -7,19 +7,29 @@
 |:---:|:---:|:---:|:---:|
 | **`1,679 tok/s`** peak<br>`1,481` avg (HumanEval-164)<br>`2.62 ms` `T=1` (`382 tok/s` raw) | **`94.51%`** HumanEval (`155/164`)<br>**`98.50%`** GSM8K-200 (`--fp6`)<br>**100% bit-exact BF16 `lm_head`** | **`128K`**: `14.3k` PF · **`815 tok/s`** DF2<br>**`260K`**: `13.6k` PF (`19s`) · **`595 tok/s`**<br>**`512K`**: `11.9k` PF (`44s`) · **`561 tok/s`** | **`1,000,000` (1M)** in `31.0 GiB` (INT4)<br>**`9.0k tok/s`** PF (`111s`)<br>**`431 tok/s`** DF2 · **100% Needle PASS** |
 
-### Live 1.0× Real-Time Demo (`1× RTX 5090`, `--fp6` Zero-Loss) / 单卡 RTX 5090 1.0× 实时演示
+### Live 1.0× Real-Time Demo (`1× RTX 5090`, `--fp6 --kv bf16` + Thinking) / 单卡 RTX 5090 1.0× 实时思考与绘图演示
 
-Prompt: `"Generate an SVG of a pelican riding a bicycle."` — `qwen4_fast --fp6` (**100% bit-exact BF16 `lm_head`**, `--kv fp8`, `28.52 / 31.36 GiB` VRAM) streams & renders **`4,096` SVG tokens in `4.92s` real-time** (**`833.2 tok/s`**, `avg_accept = 4.50`, **`4096/4096` 0-diff bit-exact parity** vs unspeculated decode):  
-提示词 `"Generate an SVG of a pelican riding a bicycle."` —— `qwen4_fast --fp6`（**100% 精确 BF16 `lm_head`**，FP8 KV，占 `28.52 / 31.36 GiB` 显存）**1.0× 真实倍速仅用 `4.92 秒`** 流式生成并实时渲染 **`4,096` 个 SVG token**（**`833.2 tok/s`**，`4096/4096` 零差异比特一致）：
+Prompt: `"Generate a detailed, colorful SVG of a pelican riding a bicycle along a sunny beach boardwalk."` — `qwen4_fast --fp6 --kv bf16` (**exact BF16 `lm_head` + lossless BF16 KV**, `27.11 / 31.36 GiB` VRAM) plans the full scene in `<think>` (`3,212` tokens in `4.2s`) and live-renders the SVG (`6,167` tokens in `8.0s`) — **`9,379` tokens total in `12.22s` real-time** (**`767.5 tok/s`**, `avg_accept = 3.97`):  
+提示词 `"Generate a detailed, colorful SVG of a pelican riding a bicycle along a sunny beach boardwalk."` —— `qwen4_fast --fp6 --kv bf16`（**精确 BF16 `lm_head` + 无损 BF16 KV**，`27.11 / 31.36 GiB` 显存）**1.0× 真实倍速**：先在 `<think>` 中规划全场景几何（`3,212` tokens，`4.2 秒`），随即流式绘制并实时渲染完整 SVG（`6,167` tokens，`8.0 秒`），总计 **`9,379` tokens 仅用 `12.22 秒`**（**`767.5 tok/s`**）：
 
-![qwen4_fast --fp6 Pelican Riding a Bicycle 1.0x Real-Time SVG Demo](assets/pelican_bike_fp6_demo.gif)
+![qwen4_fast --fp6 --kv bf16 Thinking-ON Beach Pelican 1.0x Real-Time SVG Demo](assets/pelican_bike_fp6_think_demo.gif)
 
 <details>
-<summary><b>4-Bird SVG Gallery (`--fp6` vs `--fp4` on `1× RTX 5090`) & Short-Context GIF / 四只小鸟骑车 SVG 实测画廊（点击展开）</b></summary>
+<summary><b>7-Bird SVG Gallery (Thinking ON vs OFF · `--fp6` vs `--fp4` on `1× RTX 5090`) & Non-Thinking 4.9s GIF / 七只小鸟骑车 SVG 实测画廊（点击展开）</b></summary>
 
-| `--fp6` Pelican (`833 tok/s` · Exact BF16 LM) | `--fp4` Pelican (`975 tok/s`) | `--fp6` Green Bird (`873 tok/s`) | `--fp4` Singing Blue Bird (`976 tok/s`) |
+**Thinking ON (`--fp6 --kv bf16`, exact BF16 `lm_head` + lossless BF16 KV):**
+
+| Beach Pelican (`768 tok/s` · `12.2s`) | Helmet Pelican (`738 tok/s` · `11.2s`) | Scarf Blue Bird (`806 tok/s` · `5.0s`) |
+|:---:|:---:|:---:|
+| ![fp6 think beach pelican](assets/bird_fp6_think_beach.png) | ![fp6 think pelican](assets/bird_fp6_think_pelican.png) | ![fp6 think blue bird](assets/bird_fp6_think_blue.png) |
+
+**Thinking OFF (`--fp6` vs `--fp4`, `4096/4096` 0-diff parity):**
+
+| `--fp6` Pelican (`833 tok/s` · `4.9s`) | `--fp4` Pelican (`975 tok/s`) | `--fp6` Green Bird (`873 tok/s`) | `--fp4` Singing Blue Bird (`976 tok/s`) |
 |:---:|:---:|:---:|:---:|
 | ![fp6 pelican](assets/bird_fp6_pelican.png) | ![fp4 pelican](assets/bird_fp4_pelican.png) | ![fp6 green bird](assets/bird_fp6_green.png) | ![fp4 blue bird](assets/bird_fp4_blue.png) |
+
+![qwen4_fast --fp6 Non-Thinking Pelican 4.9s Demo](assets/pelican_bike_fp6_demo.gif)
 
 ![qwen4_fast RTX 5090 Real-Time Benchmark](assets/qwen4_fast_rtx5090_benchmark.gif)
 
