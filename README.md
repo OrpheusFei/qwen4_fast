@@ -7,10 +7,10 @@
 |:---:|:---:|:---:|:---:|
 | **`1,679 tok/s`** peak<br>`1,481` avg (HumanEval-164)<br>`2.62 ms` `T=1` (`382 tok/s` raw) | **`94.51%`** HumanEval (`155/164`)<br>**`98.50%`** GSM8K-200 (`--fp6`)<br>**100% bit-exact BF16 `lm_head`** | **`128K`**: `14.3k` PF · **`815 tok/s`** DF2<br>**`260K`**: `13.6k` PF (`19s`) · **`595 tok/s`**<br>**`512K`**: `11.9k` PF (`44s`) · **`561 tok/s`** | **`1,000,000` (1M)** in `31.0 GiB` (INT4)<br>**`9.0k tok/s`** PF (`111s`)<br>**`431 tok/s`** DF2 · **100% Needle PASS** |
 
-### Live 1.0× Real-Time Demo (`1× RTX 5090`) / 单卡 RTX 5090 1.0× 实时演示
+### Live 1.0× Real-Time Demo (`1× RTX 5090`, `--fp6` Zero-Loss) / 单卡 RTX 5090 1.0× 实时演示
 
-Prompt: `"Generate an SVG of a pelican riding a bicycle."` — `qwen4_fast --fp4` (`--kv fp8`, `27.88 / 31.36 GiB` VRAM) streams & renders **`4,071` SVG tokens in `4.17s` real-time** (**`975.3 tok/s`**, `avg_accept = 4.92`, **`4096/4096` 0-diff bit-exact parity** vs unspeculated decode):  
-提示词 `"Generate an SVG of a pelican riding a bicycle."` —— `qwen4_fast --fp4`（FP8 KV，占 `27.88 / 31.36 GiB` 显存）**1.0× 真实倍速仅用 `4.17 秒`** 流式生成并实时渲染 **`4,071` 个 SVG token**（**`975.3 tok/s`**，`4096/4096` 零差异比特一致）：
+Prompt: `"Generate an SVG of a pelican riding a bicycle."` — `qwen4_fast --fp6` (**100% bit-exact BF16 `lm_head`**, `--kv fp8`, `28.52 / 31.36 GiB` VRAM) streams & renders **`4,096` SVG tokens in `4.92s` real-time** (**`833.2 tok/s`**, `avg_accept = 4.50`, **`4096/4096` 0-diff bit-exact parity** vs unspeculated decode):  
+提示词 `"Generate an SVG of a pelican riding a bicycle."` —— `qwen4_fast --fp6`（**100% 精确 BF16 `lm_head`**，FP8 KV，占 `28.52 / 31.36 GiB` 显存）**1.0× 真实倍速仅用 `4.92 秒`** 流式生成并实时渲染 **`4,096` 个 SVG token**（**`833.2 tok/s`**，`4096/4096` 零差异比特一致）：
 
 ![qwen4_fast Pelican Riding a Bicycle 1.0x Real-Time SVG Demo](assets/pelican_bike_demo.gif)
 
