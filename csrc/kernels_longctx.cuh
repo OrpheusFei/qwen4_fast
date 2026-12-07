@@ -28,10 +28,10 @@ namespace q4 {
 //                        + 8 FP16 scales per [pos, kvh])
 // ============================================================================
 
-constexpr int QSA_SPLIT_KV    = 84;  // 2 kvh x 84 splits = 168 CTAs (EXACT 1.00 WAVE on 170 SMs!)
-constexpr int PF_MAX_C        = 512; // Max tokens per prefill chunk
-constexpr int PF_MOE_TILE     = 16;  // Up to 16 tokens per expert tile in prefill MoE
-constexpr int PF_MAX_TILES    = (PF_MAX_C * TOP_K) / 1 + NUM_EXPERTS; // worst-case tile count
+constexpr int QSA_SPLIT_KV    = 170; // Wave 21: 2 kvh x 170 splits = 340 CTAs (EXACT 2.00 WAVES on 170 SMs!)
+constexpr int PF_MAX_C        = 2688;// Max tokens per prefill chunk (Wave 21D: 2688 = 42*64 = 21*128 = 168*16 -> 336 QSA CTAs = 1.98 exact waves on 170 SMs!)
+constexpr int PF_MOE_TILE     = 32;  // Up to 32 tokens per expert tile in prefill MoE
+constexpr int PF_MAX_TILES    = (PF_MAX_C * TOP_K) / PF_MOE_TILE + NUM_EXPERTS; // exact worst-case tile count (928)
 
 struct PrefillMoeWorklist {
     int num_tiles;
@@ -43,17 +43,18 @@ struct PrefillMoeWorklist {
     float sorted_w[PF_MAX_C * TOP_K];
 };
 
-// Device helper: load & dequantize ONE [pos, kvh, 0..255] vector for 32-lane warp
+// Device helper: load & dequantize ONE [kvh, pos, 0..255] vector (Wave 21 Head-Major Contiguous Layout!)
 // (each lane loads 8 contiguous floats: d = lane*8 .. lane*8+7!)
 template<int KV_MODE>
 __device__ __forceinline__ void load_kv_vec8(
     const void* __restrict__ cache_data,
     const void* __restrict__ cache_sc,
-    int t, int kvh, int lane, float out[8]
+    int t, int kvh, int lane, float out[8], int kv_stride
 ) {
+    const size_t tok = (size_t)kvh * kv_stride + t;
     if constexpr (KV_MODE == 0) {
         const __nv_bfloat16* base = reinterpret_cast<const __nv_bfloat16*>(cache_data);
-        size_t off = ((size_t)t * 2 + kvh) * 256;
+        size_t off = tok * 256;
         uint4 v4 = reinterpret_cast<const uint4*>(base + off)[lane];
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v4);
         #pragma unroll
@@ -65,8 +66,8 @@ __device__ __forceinline__ void load_kv_vec8(
     } else if constexpr (KV_MODE == 1) {
         const uint8_t* base = reinterpret_cast<const uint8_t*>(cache_data);
         const float*   sc_p = reinterpret_cast<const float*>(cache_sc);
-        float sc = sc_p[(size_t)t * 2 + kvh];
-        size_t off = ((size_t)t * 2 + kvh) * 256;
+        float sc = sc_p[tok];
+        size_t off = tok * 256;
         uint2 v2 = reinterpret_cast<const uint2*>(base + off)[lane];
         const uint16_t* p16 = reinterpret_cast<const uint16_t*>(&v2);
         #pragma unroll
@@ -76,23 +77,24 @@ __device__ __forceinline__ void load_kv_vec8(
             out[j * 2 + 1] = f.y * sc;
         }
     } else {
-        // KV_MODE == 2: Group-32 symmetric INT4 (stored unsigned +8) + FP16 scale per 32 dims
+        // KV_MODE == 2: Group-32 sign-magnitude INT4 (bit3=sign, bits0..2=|q| in 0..7) + FP16 scale
         const uint8_t* base = reinterpret_cast<const uint8_t*>(cache_data);
         const __half*  sc_p = reinterpret_cast<const __half*>(cache_sc);
-        float sc = __half2float(sc_p[((size_t)t * 2 + kvh) * 8 + (lane >> 2)]);
-        size_t off = ((size_t)t * 2 + kvh) * 128;
+        float sc = __half2float(sc_p[tok * 8 + (lane >> 2)]);
+        size_t off = tok * 128;
         uint32_t pk = reinterpret_cast<const uint32_t*>(base + off)[lane];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            int q = (int)((pk >> (j * 4)) & 0xFu) - 8;
-            out[j] = (float)q * sc;
+            int nib = (int)((pk >> (j * 4)) & 0xFu);
+            int q   = (nib & 8) ? -(nib & 7) : (nib & 7);
+            out[j]  = (float)q * sc;
         }
     }
 }
 
 // ============================================================================
 // 1. Unified Multi-Precision QSA Q/K Norm + IEEE-754 Exact Double RoPE + KV Append
-//    Works for BOTH decode (B=1..8) AND chunked prefill (B=1..512)!
+//    Wave 21: Head-Major Contiguous Layout [2][kv_stride][dim] for 100% coalesced 32-tok bursts!
 //    Grid: dim3(B, 18), Block: (256)
 // ============================================================================
 template<int KV_MODE>
@@ -107,7 +109,8 @@ __global__ void k_qsa_qknorm_rope_kvappend_v2(
     void* __restrict__ v_data,
     void* __restrict__ v_sc,
     const int* __restrict__ d_start_pos,
-    int start_pos_imm = -1 // if >= 0, uses immediate start_pos instead of d_start_pos
+    int start_pos_imm, // if >= 0, uses immediate start_pos instead of d_start_pos
+    int kv_stride
 ) {
     const int b = blockIdx.x;
     const int h = blockIdx.y; // 0..15 = Q, 16..17 = KV
@@ -178,8 +181,9 @@ __global__ void k_qsa_qknorm_rope_kvappend_v2(
                              : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
 
+        const size_t tok = (size_t)kvh * kv_stride + pos;
         if constexpr (KV_MODE == 0) {
-            size_t off = ((size_t)pos * 2 + kvh) * 256 + d;
+            size_t off = tok * 256 + d;
             reinterpret_cast<__nv_bfloat16*>(k_data)[off] = __float2bfloat16(k_rot);
             reinterpret_cast<__nv_bfloat16*>(v_data)[off] = v_bf16;
         } else if constexpr (KV_MODE == 1) {
@@ -199,11 +203,11 @@ __global__ void k_qsa_qknorm_rope_kvappend_v2(
                 float ksc = fmaxf(gkm * (1.0f / 448.0f), 1e-12f);
                 float vsc = fmaxf(gvm * (1.0f / 448.0f), 1e-12f);
                 s_red[0] = ksc; s_vred[0] = vsc;
-                reinterpret_cast<float*>(k_sc)[(size_t)pos * 2 + kvh] = ksc;
-                reinterpret_cast<float*>(v_sc)[(size_t)pos * 2 + kvh] = vsc;
+                reinterpret_cast<float*>(k_sc)[tok] = ksc;
+                reinterpret_cast<float*>(v_sc)[tok] = vsc;
             }
             __syncthreads();
-            size_t off = ((size_t)pos * 2 + kvh) * 256 + d;
+            size_t off = tok * 256 + d;
             reinterpret_cast<uint8_t*>(k_data)[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(k_rot / s_red[0], __NV_SATFINITE, __NV_E4M3));
             reinterpret_cast<uint8_t*>(v_data)[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(vv    / s_vred[0], __NV_SATFINITE, __NV_E4M3));
         } else {
@@ -219,15 +223,17 @@ __global__ void k_qsa_qknorm_rope_kvappend_v2(
             float ksc = fmaxf(__half2float(kh_sc), 1e-6f);
             float vsc = fmaxf(__half2float(vh_sc), 1e-6f);
             if (lane == 0) {
-                reinterpret_cast<__half*>(k_sc)[((size_t)pos * 2 + kvh) * 8 + wid] = kh_sc;
-                reinterpret_cast<__half*>(v_sc)[((size_t)pos * 2 + kvh) * 8 + wid] = vh_sc;
+                reinterpret_cast<__half*>(k_sc)[tok * 8 + wid] = kh_sc;
+                reinterpret_cast<__half*>(v_sc)[tok * 8 + wid] = vh_sc;
             }
-            int kq = max(-7, min(7, __float2int_rn(k_rot / ksc))) + 8;
-            int vq = max(-7, min(7, __float2int_rn(vv    / vsc))) + 8;
+            int kq_s = max(-7, min(7, __float2int_rn(k_rot / ksc)));
+            int vq_s = max(-7, min(7, __float2int_rn(vv    / vsc)));
+            int kq = (kq_s < 0) ? (8 | (-kq_s)) : kq_s;
+            int vq = (vq_s < 0) ? (8 | (-vq_s)) : vq_s;
             int kq_hi = __shfl_down_sync(0xFFFFFFFFu, kq, 1);
             int vq_hi = __shfl_down_sync(0xFFFFFFFFu, vq, 1);
             if ((d & 1) == 0) {
-                size_t off = ((size_t)pos * 2 + kvh) * 128 + (d >> 1);
+                size_t off = tok * 128 + (d >> 1);
                 reinterpret_cast<uint8_t*>(k_data)[off] = (uint8_t)((kq_hi << 4) | (kq & 0xF));
                 reinterpret_cast<uint8_t*>(v_data)[off] = (uint8_t)((vq_hi << 4) | (vq & 0xF));
             }
@@ -254,7 +260,7 @@ __global__ void k_qsa_splitkv_stage1(
     float* __restrict__ split_o,              // [B, 16, QSA_SPLIT_KV, 256]
     float2* __restrict__ split_ml,            // [B, 16, QSA_SPLIT_KV] -> (m, l)
     const int* __restrict__ d_start_pos,
-    int B
+    int B, int kv_stride
 ) {
     constexpr int N_QPAIR = (B_T > 1) ? 4 : 1;
     constexpr int N_WARPS = N_QPAIR * 4;
@@ -336,8 +342,8 @@ __global__ void k_qsa_splitkv_stage1(
         for (int t_loc = warp_id; t_loc < 16; t_loc += N_WARPS) {
             if (t_loc < n_t) {
                 float kv8[8], vv8[8];
-                load_kv_vec8<KV_MODE>(k_data, k_sc, tb + t_loc, kvh, lane, kv8);
-                load_kv_vec8<KV_MODE>(v_data, v_sc, tb + t_loc, kvh, lane, vv8);
+                load_kv_vec8<KV_MODE>(k_data, k_sc, tb + t_loc, kvh, lane, kv8, kv_stride);
+                load_kv_vec8<KV_MODE>(v_data, v_sc, tb + t_loc, kvh, lane, vv8, kv_stride);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     *reinterpret_cast<__nv_bfloat162*>(&sm.kv.s_k[t_loc][lane * 8 + j * 2]) =
@@ -578,7 +584,7 @@ __global__ void k_pf_qsa_attn(
     const void* __restrict__ v_data,
     const void* __restrict__ v_sc,
     __nv_bfloat16* __restrict__ attn_out,       // [C, 4096]
-    int start_pos, int C,
+    int start_pos, int C, int kv_stride,
     uint8_t* __restrict__ mxfp8_w = nullptr,
     uint8_t* __restrict__ mxfp8_s = nullptr
 ) {
@@ -648,8 +654,8 @@ __global__ void k_pf_qsa_attn(
         // ALL 16 warps load 16 KV tokens in ONE SINGLE PARALLEL STEP!
         if (warp_id < n_t) {
             float kv8[8], vv8[8];
-            load_kv_vec8<KV_MODE>(k_data, k_sc, tb + warp_id, kvh, lane, kv8);
-            load_kv_vec8<KV_MODE>(v_data, v_sc, tb + warp_id, kvh, lane, vv8);
+            load_kv_vec8<KV_MODE>(k_data, k_sc, tb + warp_id, kvh, lane, kv8, kv_stride);
+            load_kv_vec8<KV_MODE>(v_data, v_sc, tb + warp_id, kvh, lane, vv8, kv_stride);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 *reinterpret_cast<__nv_bfloat162*>(&sm.kv.s_k[warp_id][lane * 8 + j * 2]) =

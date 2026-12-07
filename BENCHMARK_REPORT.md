@@ -265,3 +265,61 @@ In Round 3 (`csrc/kernels_longctx.cuh`, `csrc/engine.cu`, `tools/eval_longctx.py
   - `dwetup9vc1hkbg`: **TERMINATED** (removed from active pod list).
   - Pre-existing stopped user pods `kn4ttjcxfpptl4` & `okxkq7ilc34l4x`: **untouched**.
   - **Verified Active Spend**: **`$0.00/hr`**.
+
+---
+
+## 11. Round 4 (Waves 20 + 21) — `1,679 tok/s` Peak, `19.8k` Prefill, & Verified `1,000,000`-Token (1M) Needle PASS on `1× RTX 5090`
+
+In Round 4 (`csrc/kernels_w20.cuh`, `csrc/kernels_w21.cuh`, `csrc/kernels_w21c.cuh`, `csrc/kernels_longctx.cuh`, `csrc/engine.cu`), we executed Carbon's full 4-phase Blackwell optimization roadmap across **short-context decode**, **long-context decode (`128K–1M`)**, and **chunked prefill (`2K–1M`)**, verifying **`STACK: 0`** on every hot kernel via `cuobjdump --dump-resource-usage`:
+
+### Phase Breakdown & Kernel Innovations
+1. **Wave 20 Foundation (`csrc/kernels_w20.cuh`)**:
+   - **TC Split-KV DFlash2 Context Attention**: cut `DFlash2 draft @ ctx=2048` from `2.20 ms` → **`0.365 ms`** (**`6.0×` faster!**), allowing DFlash2 to beat NoSpec even on hard technical prose (`2K–32K`).
+   - **64×128 Tiled Prefill GEMMs + Chunked WY GDN + 32-Token Prefill MoE + FP8-TC FlashAttention (`k_pf_qsa_attn_fp8tc`)**: lifted prefill from `~9k` → `~14k tok/s` (`256K` TTFT `131.6s → 70.6s`).
+2. **Wave 21 Phase A — Short-Context Decode (`csrc/kernels_w21.cuh`)**:
+   - **Pre-`PDL_WAIT()` Weight-Prefetching HC `W_up v4`** (`REG:44/56, STACK:0`): reads `2 KB` `hc_down_fp8/sc`, prefetches all `2.1 MB` `W_up_fp8` before `PDL_WAIT()`, eliminates `up_part2` and `__threadfence()`, and fuses inline NVFP4 (`halfwarp16_store_nvfp4_intl`, eliminating `80` standalone NVFP4 quant kernels!). Cut `HC (80x)` to **`0.663 ms` (`B=1`) / `0.724 ms` (`B=8`)**.
+   - **Exact 2-Wave `340`-CTA NVFP4 GDN Projection** (`k_tc_nvfp4_nosplit_340cta_b8`, `REG:88, STACK:0`): cut `GDN proj (30x)` to **`0.520 ms` (`1,099 GB/s`)** `B=1` / **`0.568 ms`** `B=8`.
+   - **Zero-Fence BF16 Router + Fused TopK-Pack**: cut `MoE route (40x)` to **`0.151 ms`** `B=1` / **`0.198 ms`** `B=8`.
+   - **End-to-end Short-Context Result** (inside the `256K`-default binary!):
+     - `--fp4`: **`T=1 = 2.629 ms` (`380.4 tok/s`)**, **`T=8 = 4.176 ms`**, **`DFlash2 = 326 µs`**, **`MEGA Full = 4.190 ms`**, **HumanEval-164 = `150/164 (91.46%)` @ `1,480.9 avg / 1,503.2 p50 / 1,614.9 p95 / 1,679.3 peak tok/s`**, **GSM8K-200 = `196/200 (98.00%)` @ `1,122.9 avg / 1,540.5 peak tok/s`**.
+     - `--fp6`: **`T=1 = 2.942 ms` (`339.9 tok/s`)**, **`T=8 = 4.330 ms`**, **`1/1 & 8/8` bit-exact BF16 `lm_head`** (`99.992%` pruned), **HumanEval-164 = `155/164 (94.51%, +1.83% over BF16 REF!)` @ `1,354.9 avg / 1,567.6 peak tok/s`**, **GSM8K-200 = `197/200 (98.50%)` @ `1,069.4 avg / 1,434.5 peak tok/s`**.
+3. **Wave 21 Phase B — Head-Major KV + Zero-Spill Native FP8/INT4 TC Split-KV `v3` (`csrc/kernels_w21.cuh`)**:
+   - Converted QSA KV cache to **Head-Major contiguous `[2][max_seq][dim]`** (`0` extra VRAM) + **sign-magnitude 4-bit INT4** with **6-instruction `__byte_perm` `int4x4_to_fp8x4`** lossless conversion.
+   - Built **`k_qsa_splitkv_stage1_fp8tc_v3<KV_MODE, B_T>`** (`QSA_SPLIT_KV = 170` → `340` CTAs = exact `2.00` waves on 170 SMs, `STACK: 0` on all 4 variants):
+     - `@ 128K FP8` (10× QSA): **`1.633 ms` (`B=1`, `1.54×` faster!) / `2.252 ms` (`B=8`)**
+     - `@ 256K FP8` (10× QSA): **`3.070 ms` (`B=1`, `1.60×` faster!) / `4.223 ms` (`B=8`)**
+     - `@ 1M INT4` (10× QSA): **`13.995 ms` (`B=1`, `1.42×` faster!) / `18.078 ms` (`B=8`)**
+4. **Wave 21 Phase C/D — Prefill Sprint (`csrc/kernels_w21c.cuh`, `csrc/kernels_w20.cuh`, `csrc/kernels_longctx.cuh`)**:
+   - **2D-Parallel 4-Tap GDN Conv1D+SiLU (`k_pf_gdn_conv1d_save_halo` + `k_pf_gdn_conv1d_silu_par`)**: replaced the 32-CTA serial token loop (`~27 ms`) with `1,344`-CTA coalesced `__nv_bfloat162` 2D parallelism (`REG:40, STACK:0`, zero extra VRAM, 100% bit-exact) → **`0.56 ms` for all 30 layers (`48×` faster!)**.
+   - **Parallel 32×32 Schur-Complement WY GDN (`14.43 ms` / 30 layers, `STACK: 0`)** + **64-row GU / 128-row Down 16-KB-SMEM Prefill MoE** (`34.45 ms` / 40 layers @ `C=2048`, `1.59×` faster, `STACK: 0`).
+   - **Zero-Spill Parallel-Softmax `k_pf_qsa_attn_fp8tc<1/2>` (`STACK: 0` on BOTH FP8 and INT4!)** + **`PF_MAX_C = 2688`** (`42×64 = 21×128 = 168×16` → `336` QSA CTAs = `1.98` exact waves on 170 SMs): pushed `PF full chunk(2688, pos=0)` to **`19,803 tok/s` (`--fp4`) / `18,415 tok/s` (`--fp6`)** and cut `PF QSA @ 128K` to **`332.06 ms` for 2,688 tokens (`1.48×` faster/token than Wave 20!)**.
+
+### Round 4 Verified RTX 5090 Long-Context Matrix (`benchmarks/r4_final_*`)
+
+| Filled Context | Mode & KV Precision | Prefill (`NoSpec` / `DF2`) | TTFT | NoSpec Decode | DFlash2 Decode | `avg_accept` | Parity (`ns==df`) | 50% Needle |
+|---:|---|---:|---:|---:|---:|---:|:---:|:---:|
+| **`2,048`** | `--fp4`, FP8 KV (`256K`, `27.77 GiB`) | **`19,241`** / `17,384` | `0.106 / 0.118 s` | `373.8 tok/s` | **`881.3 tok/s`** | `4.25` | **`256/256`** | **PASS** |
+| **`4,096`** | `--fp4`, FP8 KV (`256K`, `27.77 GiB`) | **`18,582`** / `17,647` | `0.220 / 0.232 s` | `368.1 tok/s` | **`709.8 tok/s`** | `3.61` | **`256/256`** | **PASS** |
+| **`8,192`** | `--fp4`, FP8 KV (`256K`, `27.77 GiB`) | **`17,596`** / `17,168` | `0.466 / 0.477 s` | `361.5 tok/s` | **`838.9 tok/s`** | `4.25` | **`256/256`** | **PASS** |
+| **`32,768`** | `--fp4`, FP8 KV (`256K`, `27.77 GiB`) | **`15,224`** / `15,141` | `2.152 / 2.164 s` | `324.4 tok/s` | **`763.7 tok/s`** | `4.23` | **`256/256`** | **PASS** |
+| **`131,072`** | `--fp4`, FP8 KV (`256K`, `27.77 GiB`) | **`9,015`** / `9,007` | `14.54 / 14.55 s` | `238.3 tok/s` | **`521.7 tok/s`** | `3.59` | **`256/256`** | **PASS** |
+| **`261,632`** | `--fp4`, FP8 KV (`256K`, `27.77 GiB`) | **`5,712`** / `5,709` | `45.80 / 45.83 s` | **`177.9 tok/s`** | **`401.2 tok/s`** | `3.58` | **`256/256`** | **PASS** |
+| **`2K / 8K / 32K`** | `--fp4`, FP8 KV (**Hard Prose**) | `19.2k / 17.6k / 15.2k` | `0.11–2.17 s` | `374.1 / 361.1 / 324.0` | **`437.3 / 412.7 / 334.7`** | `1.82–2.11` | **`256/256`** | **PASS (`3/3`)** |
+| **`2,048`** | `--fp6`, FP8 KV (`256K`, `28.40 GiB`) | `17,773` / `16,152` | `0.115 / 0.127 s` | `335.3 tok/s` | `594.1 tok/s` | `3.08` | **`256/256`** | **PASS** |
+| **`8,192`** | `--fp6`, FP8 KV (`256K`, `28.40 GiB`) | `16,435` / `16,055` | `0.498 / 0.510 s` | `324.7 tok/s` | `667.4 tok/s` | `3.62` | **`256/256`** | **PASS** |
+| **`32,768`** | `--fp6`, FP8 KV (`256K`, `28.40 GiB`) | `14,356` / `14,283` | `2.283 / 2.294 s` | `295.0 tok/s` | `664.6 tok/s` | `3.92` | **`256/256`** | **PASS** |
+| **`131,072`** | `--fp6`, FP8 KV (`256K`, `28.40 GiB`) | `8,730` / `8,722` | `15.01 / 15.03 s` | `221.8 tok/s` | `429.2 tok/s` | `3.11` | **`256/256`** | **PASS** |
+| **`261,632`** | `--fp6`, FP8 KV (`256K`, `28.40 GiB`) | `5,595` / `5,593` | `46.77 / 46.78 s` | `168.8 tok/s` | `333.3 tok/s` | `3.08` | **`256/256`** | **PASS** |
+| **`8,192`** | `--fp4`, **INT4 KV** (`1M`, `30.85 GiB`) | `17,366` / `16,937` | `0.472 / 0.484 s` | `356.9 tok/s` | **`838.0 tok/s`** | `4.39` | **`256/256`** | **PASS** |
+| **`32,768`** | `--fp4`, **INT4 KV** (`1M`, `30.85 GiB`) | `14,692` / `14,615` | `2.230 / 2.242 s` | `315.0 tok/s` | **`799.4 tok/s`** | `4.49` | **`256/256`** | **PASS** |
+| **`131,072`** | `--fp4`, **INT4 KV** (`1M`, `30.85 GiB`) | `8,484` / `8,474` | `15.45 / 15.47 s` | `222.0 tok/s` | **`511.5 tok/s`** | `3.74` | **`256/256`** | **PASS** |
+| **`261,632`** | `--fp4`, **INT4 KV** (`1M`, `30.85 GiB`) | `5,253` / `5,248` | `49.81 / 49.85 s` | `160.1 tok/s` | **`351.7 tok/s`** | `3.40` | **`256/256`** | **PASS** |
+| **`524,288`** | `--fp4`, **INT4 KV** (`1M`, `30.85 GiB`) | **`2,955`** / `2,950` | **`177.4 s`** | **`103.3 tok/s`** | **`283.2 tok/s`** | `3.95` | **`256/256`** | **PASS** |
+| **`1,000,000`** | `--fp4`, **INT4 KV** (`1M`, `30.85 GiB`) | **`1,656`** | **`604.0 s`** | *(`14.0 ms` QSA)* | **`181.9 tok/s`** | `4.06` | — | **PASS** |
+
+### Round 4 Pod Billing & Teardown Proof
+- **Pod Provisioned**: `usuvxh51dczwyk` (`qwen4-w20-basalt-killer`, Secure Cloud `1× NVIDIA GeForce RTX 5090`, `$1.39/hr`).
+- **Teardown Verification (`podTerminate` + GraphQL `myself.pods` query at `04:05Z`)**:
+  - `usuvxh51dczwyk`: **TERMINATED** (removed from active pod list).
+  - Pre-existing stopped user pods `kn4ttjcxfpptl4` (`EXITED`, `runtime=None`) & `okxkq7ilc34l4x` (`EXITED`, `runtime=None`): **untouched**.
+  - **Verified Active Spend**: **`$0.00/hr`**.
