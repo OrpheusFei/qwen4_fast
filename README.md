@@ -178,7 +178,46 @@ For 12 GB GPUs (e.g., **RTX 4070 / 4070 Ti `sm_89`**), `qwen4_fast_iq` automatic
 *\*Note: RTX 4070 / 4070 Ti (`12 GB`, `sm_89`, `504 GB/s`) runs the exact same `sm_89` binary and exact `11.63 GiB` VRAM footprint verified above; real 12 GB `sm_89` throughput scales between RTX 2000 Ada (`224 GB/s`) and the `936 GB/s` 12 GB-capped RTX 3090 row. Full raw logs in [`benchmarks/rtx3090/`](benchmarks/rtx3090/) and [`benchmarks/sm89/`](benchmarks/sm89/).*  
 *\*说明：RTX 4070 / 4070 Ti（`12 GB`，`sm_89`，`504 GB/s`）直接运行上述完全相同的 `sm_89` 二进制与 `11.63 GiB` 显存布局，实测速度介于 `224 GB/s` RTX 2000 Ada 与 `936 GB/s` 12 GB 限额 RTX 3090 之间；全部原始日志见 [`benchmarks/rtx3090/`](benchmarks/rtx3090/) 与 [`benchmarks/sm89/`](benchmarks/sm89/)。*
 
-### 4.4 Quickstart (`qwen4_fast_iq` — RTX 3090 / 4070 / 4090 / 2000 Ada / 5090) / 多架构引擎三步上手
+### 4.4 RTX 4070 / 4070 Ti (`12 GB`) & 4070 Ti Super (`16 GB`) Guide / RTX 4070 专属运行指南
+
+`qwen4_fast_iq` runs Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS`) + `DFlash2` directly on a **12 GB RTX 4070 / 4070 Super / 4070 Ti (`sm_89`, `504 GB/s`)** inside **`11.63 GiB` VRAM** with **zero SSD streaming** and **zero CUDA Graph breaks**:  
+`qwen4_fast_iq` 可在 **12 GB RTX 4070 / 4070 Super / 4070 Ti（`sm_89`，`504 GB/s`）** 上直接以 **`11.63 GiB` 显存**运行 Qwen4-35B-A3B（`GSQ-RCO-IQ3_XXS`）+ `DFlash2`，全程**零 SSD 流式加载、不断 CUDA Graph**：
+
+- **System requirements / 硬件要求**：12 GB `sm_89` GPU + **32 GB system RAM recommended** (`~15 GiB` pinned UVA host RAM for the `10.73 GiB` PLE table, `0.95 GiB` `token_embd`, and `~2.8 GiB` cold expert tail) + Linux / WSL2 with CUDA 12.x (`nvcc` + `cublas`).  
+  12 GB `sm_89` 显卡 + **推荐 32 GB 系统内存**（约 `15 GiB` 零拷贝锁页 UVA 内存用于存放 `10.73 GiB` PLE 词表、`0.95 GiB` 词嵌入与 `~2.8 GiB` 冷尾专家）+ Linux / WSL2 与 CUDA 12.x。
+- **Always pass `--expert-profile profiles/expert_profile_q4ep.bin` on 12 GB / 12 GB 显卡务必启用路由频率表**：Packs the hottest `70–77%` of experts into VRAM (covering **`98.76%`** of routing hits from our 19.1M-hit multi-domain profile) so PCIe misses stay below ~1.2% per step. Without it, round-robin placement hits PCIe constantly.  
+  将最热门 `70–77%` 专家常驻显存（覆盖 **98.76%** 路由命中），大幅减少 PCIe 访问；若不传该参数则会退化为轮询分配、速度显著下降。
+- **Recommended presets / 推荐配置档位**：
+  - **Daily driver (`64K` INT8 KV, `11.63 GiB`, `77%` VRAM experts)**: best speed (`~110–125 tok/s` raw, `~170–200` DF2 Code, `~290–340` DF2 Edit — bracketed between measured `224 GB/s` `sm_89` RTX 2000 Ada and `936 GB/s` 12 GB-capped RTX 3090 above).  
+    **日常主力（`64K` INT8 KV，`11.63 GiB`，`77%` 显存专家）**：速度最优（基于同二进制 `224 GB/s` RTX 2000 Ada 与 `936 GB/s` 12 GB 限额 3090 实测区间推算：原始解码约 `110–125 tok/s`，代码约 `170–200 tok/s`，代码编辑约 `290–340 tok/s`）。
+  - **Long context (`128K` INT8 / `256K` INT4 KV, `11.63 GiB`, `70–71%` VRAM experts)**: fits full 128K–256K contexts inside 12 GB VRAM.  
+    **长上下文（`128K` INT8 / `256K` INT4 KV，`11.63 GiB`，`70–71%` 显存专家）**：12 GB 单卡完整容纳 128K–256K 上下文。
+  - **RTX 4070 Ti Super (`16 GB`, `672 GB/s`)**: fits **`100%` (`10,240/10,240`) experts in VRAM** at `64K` INT8 (`14.25 GiB`) with zero PCIe expert misses.  
+    **RTX 4070 Ti Super（`16 GB`，`672 GB/s`）**：`64K` INT8 下仅占 `14.25 GiB`，**100% 全部 10,240 个专家常驻显存**、零 PCIe 专家回退。
+
+```bash
+# Compile specifically for RTX 4070 / 4070 Super / 4070 Ti (sm_89)
+nvcc -O3 -std=c++17 --use_fast_math \
+  -gencode arch=compute_89,code=sm_89 \
+  csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+
+# After downloading & packing weights (Section 4.5 step 1):
+# 64K INT8 daily driver (11.63 GiB VRAM, 77% hot experts in VRAM)
+python3 tools/bench_iq_3090_4070.py \
+  --bin ./qwen4_fast_iq \
+  --tokenizer /root/models/q4tok/tokenizer-compat \
+  --expert-profile profiles/expert_profile_q4ep.bin \
+  --mode both --max-seq 65536 --kv int8
+
+# 256K INT4 long context on 12 GB (11.63 GiB VRAM, 70% hot experts in VRAM)
+python3 tools/bench_iq_3090_4070.py \
+  --bin ./qwen4_fast_iq \
+  --tokenizer /root/models/q4tok/tokenizer-compat \
+  --expert-profile profiles/expert_profile_q4ep.bin \
+  --mode both --max-seq 262144 --kv int4
+```
+
+### 4.5 Quickstart (`qwen4_fast_iq` — RTX 3090 / 4070 / 4090 / 2000 Ada / 5090) / 多架构引擎三步上手
 
 ```bash
 # 1. Download GSQ-RCO-IQ3_XXS + PLE IQ4_NL + DFlash2 + optional cvec (~27 GB)
