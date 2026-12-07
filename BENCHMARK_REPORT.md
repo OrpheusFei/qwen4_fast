@@ -254,6 +254,14 @@ In Round 3 (`csrc/kernels_longctx.cuh`, `csrc/engine.cu`, `tools/eval_longctx.py
 | **`32,768`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `6,561–6,578` | `4.98–5.00 s` | `287.6 tok/s` | **`721.7 tok/s`** | `4.90` | **`256/256`** | **PASS** |
 | **`131,072`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `3,284–3,295` | `39.8–39.9 s` | `187.8 tok/s` | **`549.7 tok/s`** | `4.76` | **`256/256`** | **PASS** |
 | **`261,632`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `1,980` | `132.2 s` | — | **`340.2 tok/s`** | `3.79` | — | **PASS** |
+| **`524,288`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `1,098` | `477.5 s` | — | **`212.6 tok/s`** | `3.40` | — | **PASS** |
 
 - **Short-Context Sanity (`256K` FP8 KV default)**: `10/10` (`256/256` 0-diff parity `nospec == dflash2 == hybrid`) on BOTH `--fp6` (`T=1 = 3.030 ms`, `T=8 = 4.670 ms`, `edit = 1,250.7 tok/s`, `1/1 & 8/8` exact BF16 `lm_head`) and `--fp4` (`T=1 = 2.736 ms`, `T=8 = 4.138 ms`, `MEGA = 4.256 / 4.299 ms`, `edit = 1,293.6 tok/s`).
 - **Prose (`--fp4`, FP8 KV, `benchmarks/r3_fp4_longctx_prose.txt`)**: `2K / 8K / 32K` -> NoSpec `350.6 / 336.5 / 291.4 tok/s`, DFlash2 `315.5 / 275.8 / 296.1 tok/s` (`avg_accept = 1.75–2.02`, `256/256` bit-exact, `3/3` Needle PASS).
+
+### Round 3 Pod Billing & Teardown Proof
+- **Pod Provisioned**: `dwetup9vc1hkbg` (`qwen4-w19-longctx`, Secure Cloud `1× NVIDIA GeForce RTX 5090`, `$1.39/hr`).
+- **Teardown Verification (`podTerminate` + GraphQL `myself.pods` query at `01:43Z`)**:
+  - `dwetup9vc1hkbg`: **TERMINATED** (removed from active pod list).
+  - Pre-existing stopped user pods `kn4ttjcxfpptl4` & `okxkq7ilc34l4x`: **untouched**.
+  - **Verified Active Spend**: **`$0.00/hr`**.

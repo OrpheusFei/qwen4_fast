@@ -55,6 +55,7 @@ Measured end-to-end with `tools/eval_longctx.py` (50%-depth 7-digit passkey Need
 | **`131,072` (`128K`)** | FP8 KV (`256K` default) | `3,307–3,313` / `3,211–3,223 tok/s` | `39.6 s` | `190.4` / `180.0 tok/s` | **`563.0`** / `355.1 tok/s` | **`256/256`** | **PASS** |
 | **`261,632` (`256K`)** | FP8 KV (`256K` default) | `1,988` / `1,955 tok/s` | `131.6 s` | `130.0` / `125.5 tok/s` | **`329.0`** / `286.4 tok/s` | **`256/256`** | **PASS** |
 | **`8K / 32K / 128K / 256K`** | **INT4 KV** (`1M` engine, `30.36 GiB`) | `8,647 / 6,561 / 3,284 / 1,980 tok/s` | `0.95–132.2 s` | `334.6 / 287.6 / 187.8` *(8K–128K)* | **`604.7 / 721.7 / 549.7 / 340.2 tok/s`** | **`256/256`** | **PASS** |
+| **`524,288` (`512K`)** | **INT4 KV** (`1M` engine, `30.36 GiB`) | `1,098 tok/s` (`--fp4`) | `477.5 s` | — | **`212.6 tok/s`** (`acc=3.40`) | — | **PASS** |
 | **`1,048,576` (`1M`)** | **INT4 KV** (`5.62 GiB`, fits `--fp4` & `--fp6`!) | Split-KV decode kernel verified | — | `19.87 ms` QSA (`~44 tok/s` NoSpec) | `19.52 ms` QSA (`~150–250 tok/s` DF2) | Allocated & profiled | — |
 
 ---
