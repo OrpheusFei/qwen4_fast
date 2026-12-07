@@ -366,9 +366,9 @@ __global__ void k_dflash_ctx_kv_store(
     __syncthreads();
 
     int pair_i = d & 63;
-    float inv_freq = 1.0f / powf(ROPE_THETA, (2.0f * pair_i) / 128.0f);
-    float ang = (float)pos * inv_freq;
-    float cs = cosf(ang), sn = sinf(ang);
+    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair_i) / 128.0);
+    double ang = (double)pos * inv_freq;
+    float cs = (float)cos(ang), sn = (float)sin(ang);
     float out_v = (d < 64) ? (s_buf[d] * cs - s_buf[d + 64] * sn)
                            : (s_buf[d] * cs + s_buf[d - 64] * sn);
     k_cache[((size_t)slot * 2 + h) * 128 + d] = __float2bfloat16(out_v);
@@ -428,9 +428,9 @@ __global__ void k_dflash_block_qknorm_rope(
     __syncthreads();
 
     int pair_i = d & 63;
-    float inv_freq = 1.0f / powf(ROPE_THETA, (2.0f * pair_i) / 128.0f);
-    float ang = (float)pos * inv_freq;
-    float cs = cosf(ang), sn = sinf(ang);
+    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair_i) / 128.0);
+    double ang = (double)pos * inv_freq;
+    float cs = (float)cos(ang), sn = (float)sin(ang);
     float out_v = (d < 64) ? (s_buf[d] * cs - s_buf[d + 64] * sn)
                            : (s_buf[d] * cs + s_buf[d - 64] * sn);
     if (is_q) {

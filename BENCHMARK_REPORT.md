@@ -215,3 +215,45 @@ In Round 2 (`csrc/kernels_w18.cuh` + full PDL chaining across target & DFlash2),
   - `d0fu359feoapmw`: **TERMINATED** (removed from active pod list).
   - Pre-existing stopped user pods `kn4ttjcxfpptl4` & `okxkq7ilc34l4x`: **untouched**.
   - **Verified Active Spend**: **`$0.00/hr`**.
+
+---
+
+## 10. Round 3 (Wave 19) — `256K → 1M` Long-Context (`FP8` / `INT4` KV) + Zero-Spill Tensor-Core Split-KV FlashDecoding & `C=512` Chunked Prefill
+
+In Round 3 (`csrc/kernels_longctx.cuh`, `csrc/engine.cu`, `tools/eval_longctx.py`), we scaled `qwen4_fast` from `4K` to **`256K` default (`FP8 KV`)** and **`1M` (`1,048,576`, Group-32 `INT4 KV`)** on a single RTX 5090 with **zero short-context regression** and **100% 50%-depth Needle-in-a-Haystack retrieval**:
+
+1. **Multi-Precision QSA KV Cache + IEEE-754 Exact `double` RoPE**:
+   - `kv_mode=1` (**FP8 E4M3 + per-head FP32 scale**, new default at `--max-seq 262144`): **`2.54 GiB`** for `256K` (`27.27 / 31.36 GiB` `--fp4`, `27.91 / 31.36 GiB` `--fp6`).
+   - `kv_mode=2` (**Group-32 symmetric INT4 + FP16 scales**, `--max-seq 1048576 --kv int4`): **`5.62 GiB`** for **`1,048,576` tokens (1M)** — fits on `1× RTX 5090` in **BOTH** `--fp4` (`30.36 / 31.36 GiB`, `1.00 GiB` free!) AND `--fp6` (`30.99 / 31.36 GiB`, `0.36 GiB` free!).
+   - Hardware 1-cycle `__nv_cvt_fp8x2_to_halfraw2` dequant + exact `double` RoPE up to 1M tokens.
+2. **Zero-Spill 16-Warp Tensor-Core Split-KV FlashDecoding (`84` Splits = Exact 1-Wave Fit on 170 SMs)**:
+   - `k_qsa_splitkv_stage1<KV_MODE, B_T>`: `2` KV heads × `84` splits = `168` CTAs (`<= 170` SMs), `512` threads (`16` warps = `4` Q-pairs [all 8 speculative tokens] × `4` D-warps [64 dims/warp]), `0` bytes spill, `s_sp[...][17]` bank-conflict-free reduction, single-warp (`d_grp == 0`) online softmax broadcast (`4×` less SFU traffic).
+   - **All 8 speculative tokens × 8 GQA heads = 64 queries read the KV cache ONCE**, making `B=8` verify latency **virtually identical to `B=1` all the way to 1M**:
+     - `@ 128K` (10× QSA): **`2.51 ms` (`B=1`) vs `2.55 ms` (`B=8`)** (FP8 KV) · `2.56 ms` / `2.59 ms` (INT4 KV)
+     - `@ 256K` (10× QSA): **`4.90 ms` (`B=1`) vs `4.89 ms` (`B=8`)** (FP8 KV) · `5.04 ms` / `5.01 ms` (INT4 KV)
+     - `@ 1M` (`1,048,000` tok, 10× QSA): **`19.87 ms` (`B=1`) vs `19.52 ms` (`B=8`)** (INT4 KV)
+3. **Fast `C=512` Batched Chunked Prefill (`~9,972 tok/s` short-chunk peak)**:
+   - `64`-token tiled Tensor Core GEMMs (`k_pf_fp8_gemm`, `k_pf_mxfp8_gemm`, `k_pf_mxfp6_gemm`, `k_pf_nvfp4_gemm`), 16-token SMEM-preloaded `k_pf_gdn_recurrent` (`11.05 ms` / 30 layers), bucketed `PF_MOE_TILE=16` MoE (`14.05 ms` / 40 layers, `~1,280 GB/s`), and zero-spill 16-warp Tensor Core `k_pf_qsa_attn` (`12.3 ms` @ 8K, `202.4 ms` @ 128K).
+
+### Round 3 Verified RTX 5090 Long-Context Matrix (`benchmarks/r3_*`)
+
+| Context | Mode & KV Precision | Prefill (`tok/s`) | TTFT | NoSpec Decode | DFlash2 Decode | `avg_accept` | Parity (`ns==df`) | 50% Needle |
+|---:|---|---:|---:|---:|---:|---:|:---:|:---:|
+| **`2,048`** | `--fp4`, FP8 KV (`256K`) | `8,860–9,475` | `0.22–0.23 s` | `352.5 tok/s` | `572.9 tok/s` | `3.61` | **`256/256`** | **PASS** |
+| **`4,096`** | `--fp4`, FP8 KV (`256K`) | `9,012–9,240` | `0.44–0.46 s` | `345.9 tok/s` | **`663.5 tok/s`** | `4.13` | **`256/256`** | **PASS** |
+| **`8,192`** | `--fp4`, FP8 KV (`256K`) | `8,666–8,730` | `0.94–0.95 s` | `336.9 tok/s` | **`629.8 tok/s`** | `3.95` | **`256/256`** | **PASS** |
+| **`32,768`** | `--fp4`, FP8 KV (`256K`) | `6,604–6,622` | `4.95–4.96 s` | `291.5 tok/s` | **`626.8 tok/s`** | `4.25` | **`256/256`** | **PASS** |
+| **`131,072`** | `--fp4`, FP8 KV (`256K`) | `3,307–3,313` | `39.6 s` | `190.4 tok/s` | **`563.0 tok/s`** | `4.85` | **`256/256`** | **PASS** |
+| **`261,632`** | `--fp4`, FP8 KV (`256K`) | `1,988` | `131.6 s` | `130.0 tok/s` | **`329.0 tok/s`** | `3.62` | **`256/256`** | **PASS** |
+| **`4,096`** | `--fp6`, FP8 KV (`256K`, Exact BF16 LM) | `8,365–8,554` | `0.48–0.49 s` | `308.8 tok/s` | **`619.7 tok/s`** | `4.09` | **`256/256`** | **PASS** |
+| **`8,192`** | `--fp6`, FP8 KV (`256K`, Exact BF16 LM) | `8,075–8,168` | `1.00–1.01 s` | `302.9 tok/s` | **`550.8 tok/s`** | `3.69` | **`256/256`** | **PASS** |
+| **`32,768`** | `--fp6`, FP8 KV (`256K`, Exact BF16 LM) | `6,239–6,273` | `5.22–5.25 s` | `264.5 tok/s` | `458.7 tok/s` | `3.32` | **`256/256`** | **PASS** |
+| **`131,072`** | `--fp6`, FP8 KV (`256K`, Exact BF16 LM) | `3,211–3,223` | `40.7–40.8 s` | `180.0 tok/s` | `355.1 tok/s` | `3.21` | **`256/256`** | **PASS** |
+| **`261,632`** | `--fp6`, FP8 KV (`256K`, Exact BF16 LM) | `1,955` | `133.8 s` | `125.5 tok/s` | `286.4 tok/s` | `3.27` | **`256/256`** | **PASS** |
+| **`8,192`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `8,647–8,755` | `0.94–0.95 s` | `334.6 tok/s` | `604.7 tok/s` | `3.91` | **`256/256`** | **PASS** |
+| **`32,768`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `6,561–6,578` | `4.98–5.00 s` | `287.6 tok/s` | **`721.7 tok/s`** | `4.90` | **`256/256`** | **PASS** |
+| **`131,072`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `3,284–3,295` | `39.8–39.9 s` | `187.8 tok/s` | **`549.7 tok/s`** | `4.76` | **`256/256`** | **PASS** |
+| **`261,632`** | `--fp4`, **INT4 KV** (`1M` engine, `30.36 GiB`) | `1,980` | `132.2 s` | — | **`340.2 tok/s`** | `3.79` | — | **PASS** |
+
+- **Short-Context Sanity (`256K` FP8 KV default)**: `10/10` (`256/256` 0-diff parity `nospec == dflash2 == hybrid`) on BOTH `--fp6` (`T=1 = 3.030 ms`, `T=8 = 4.670 ms`, `edit = 1,250.7 tok/s`, `1/1 & 8/8` exact BF16 `lm_head`) and `--fp4` (`T=1 = 2.736 ms`, `T=8 = 4.138 ms`, `MEGA = 4.256 / 4.299 ms`, `edit = 1,293.6 tok/s`).
+- **Prose (`--fp4`, FP8 KV, `benchmarks/r3_fp4_longctx_prose.txt`)**: `2K / 8K / 32K` -> NoSpec `350.6 / 336.5 / 291.4 tok/s`, DFlash2 `315.5 / 275.8 / 296.1 tok/s` (`avg_accept = 1.75–2.02`, `256/256` bit-exact, `3/3` Needle PASS).

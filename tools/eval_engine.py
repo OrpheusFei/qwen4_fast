@@ -47,9 +47,9 @@ def main():
                  "--shared-bf16", "--shared-fp8", "--shared-mxfp8",
                  "--attn-mxfp8", "--attn-mxfp6", "--attn-nvfp4",
                  "--moe-w4a4", "--no-moe-w4a4", "--no-hc-16split", "--no-hc-up-nosplit",
-                 "--no-pdl", "--no-l2pin", "--l2pin", "--quiet"):
+                 "--no-pdl", "--no-l2pin", "--l2pin", "--quiet", "--no-chunked-prefill"):
             cmd.append(f)
-        elif f in ("--df-vocab", "--stop-ids") and i + 1 < len(extra):
+        elif f in ("--df-vocab", "--stop-ids", "--max-seq", "--kv") and i + 1 < len(extra):
             cmd.extend([f, extra[i + 1]])
             i += 1
         i += 1
