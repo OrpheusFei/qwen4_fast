@@ -56,7 +56,8 @@ fi
 echo "Selected weight track: ${TRACK} (from https://huggingface.co/${HF_REPO})"
 
 echo "[1/4] Installing lightweight Python dependencies (no PyTorch required)..."
-python3 -m pip install -q --upgrade huggingface_hub transformers tokenizers jinja2
+python3 -m pip install -q --upgrade --break-system-packages huggingface_hub transformers tokenizers jinja2 2>/dev/null || \
+  python3 -m pip install -q --upgrade huggingface_hub transformers tokenizers jinja2
 
 echo "[2/4] Downloading pre-packed ${TRACK} weights + tokenizer from ${HF_REPO}..."
 mkdir -p "${MODELS_DIR}"
