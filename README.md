@@ -1,7 +1,7 @@
 # `qwen4_fast`
 
-**The fastest local AI for home hardware, streamlined.**  
-Zero-Python C++17 + CUDA engine for `Qwen4-35B-A3B` + `DFlash2` — **4.0×–6.5× faster** than stock `llama.cpp` (`-ngl 99`) on 16–48 GB GPUs and **7×–30×+ faster** on 12 GB home cards, with **100% `0`-diff speculative parity**, up to **1M context**, a built-in browser chat UI (`http://127.0.0.1:8080`), and an OpenAI-compatible API (`/v1`) for OpenCode on Linux and Windows.
+**Fast local `Qwen4-35B-A3B` on the hardware you already own.**  
+Native C++17 + CUDA / Metal 3.1 engine for `Qwen4-35B-A3B` + `DFlash2` — **4.0×–6.5× faster** than stock `llama.cpp` (`-ngl 99`) on 16–48 GB GPUs, **7×–30×+ faster** on 12 GB cards, and **4.3×–6.8× faster** on a 16 GB Apple M2 Pro Mac, with **100% `0`-diff speculative parity**, **NVFP4/MXFP6 (exact BF16 `lm_head`)** & GGUF quants up to **`Q8_0`**, up to **1M context**, a built-in browser chat UI (`http://127.0.0.1:8080`), and an OpenAI-compatible API (`/v1`) for OpenCode on Linux, Windows, and macOS.
 
 **Interactive Benchmarks & GPU Picker:** [qwen4-fast.vercel.app](https://qwen4-fast.vercel.app) · **Single-Repo Weights (Apache-2.0):** [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast) · **Apple Silicon Metal Spec:** [`MAC_METAL_SPEC.md`](MAC_METAL_SPEC.md)
 

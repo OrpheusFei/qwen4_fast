@@ -213,11 +213,13 @@ export default function App() {
 
       <main className="container">
         <section className="hero">
-          <h1>The fastest local AI for home hardware, streamlined.</h1>
+          <h1>Fast local Qwen4-35B-A3B on the hardware you already own.</h1>
           <p className="hero-lead">
-            Qwen4-35B-A3B running <span style={{ whiteSpace: 'nowrap' }}>4×–30×</span> faster than
-            llama.cpp on the GPU you already own — tested across {uniqueGpuCount} real devices from
-            a 16 GB M2 Pro Mac and 12 GB RTX 3060 to an RTX 3090 or 5090.
+            <span style={{ whiteSpace: 'nowrap' }}>4×–30×</span> faster than llama.cpp with 0-diff
+            speculative decoding across {uniqueGpuCount} real devices (16 GB M2 Pro Mac and 12 GB
+            RTX 3060 to 32 GB RTX 5090). Runs NVFP4/MXFP6 (exact BF16{' '}
+            <span className="mono">lm_head</span>) and GGUF quants up to{' '}
+            <span className="mono">Q8_0</span>.
           </p>
 
           <div className="os-switch" role="tablist" aria-label="Operating system">
