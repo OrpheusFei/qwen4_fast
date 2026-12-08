@@ -12,6 +12,8 @@ SERVE=0
 SERVE_HOST="127.0.0.1"
 SERVE_PORT="8080"
 PREC_FLAG="--fp6"
+HARNESS="auto"
+PROJECT_NAME=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -22,10 +24,12 @@ while [[ $# -gt 0 ]]; do
     --fp6)        PREC_FLAG="--fp6"; shift ;;
     --skip-run)   SKIP_RUN=1; shift ;;
     --serve)      SERVE=1; shift ;;
+    --harness)    HARNESS="$2"; SERVE=1; shift 2 ;;
+    --project)    PROJECT_NAME="$2"; SERVE=1; shift 2 ;;
     --host)       SERVE_HOST="$2"; shift 2 ;;
     --port)       SERVE_PORT="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: bash deploy.sh [--models-dir ./models] [--track auto|nvfp4|iq3_xxs] [--fp6|--fp4] [--skip-run] [--serve] [--host 127.0.0.1] [--port 8080]"
+      echo "Usage: bash deploy.sh [--models-dir ./models] [--track auto|nvfp4|iq3_xxs] [--fp6|--fp4] [--skip-run] [--serve] [--harness auto|browser|opencode|pi|openclaude|api] [--project my-app] [--host 127.0.0.1] [--port 8080]"
       exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
@@ -92,16 +96,12 @@ PY
 
   echo "=== Apple Silicon Metal deploy complete! ==="
   if (( SERVE == 1 )); then
-    echo "Launching local Chat UI (http://${SERVE_HOST}:${SERVE_PORT}) & OpenAI API (http://${SERVE_HOST}:${SERVE_PORT}/v1) ..."
-    exec "${PY_BIN}" tools/serve.py \
-      --models-dir "${MODELS_DIR}" \
-      --track metal \
-      --host "${SERVE_HOST}" \
-      --port "${SERVE_PORT}" \
-      --open
+    SCAFF_ARGS=(--models-dir "${MODELS_DIR}" --track metal --host "${SERVE_HOST}" --port "${SERVE_PORT}" --harness "${HARNESS}")
+    [[ -n "${PROJECT_NAME}" ]] && SCAFF_ARGS+=(--project "${PROJECT_NAME}")
+    exec "${PY_BIN}" tools/scaffold.py "${SCAFF_ARGS[@]}"
   else
-    echo "Start the local Chat UI + OpenAI API (OpenCode / browser) anytime with:"
-    echo "  ${PY_BIN} tools/serve.py --models-dir \"${MODELS_DIR}\" --track metal --port ${SERVE_PORT} --open"
+    echo "Start coding (Browser Chat UI / OpenCode / Pi / OpenClaude + project scaffold) anytime with:"
+    echo "  ${PY_BIN} tools/scaffold.py --models-dir \"${MODELS_DIR}\" --track metal --port ${SERVE_PORT}"
   fi
   exit 0
 fi
@@ -226,15 +226,10 @@ fi
 
 echo "=== Deploy complete! ==="
 if (( SERVE == 1 )); then
-  echo "Launching local Chat UI (http://${SERVE_HOST}:${SERVE_PORT}) & OpenAI API (http://${SERVE_HOST}:${SERVE_PORT}/v1) ..."
-  exec python3 tools/serve.py \
-    --models-dir "${MODELS_DIR}" \
-    --track "${TRACK}" \
-    "${PREC_FLAG}" \
-    --host "${SERVE_HOST}" \
-    --port "${SERVE_PORT}" \
-    --open
+  SCAFF_ARGS=(--models-dir "${MODELS_DIR}" --track "${TRACK}" "${PREC_FLAG}" --host "${SERVE_HOST}" --port "${SERVE_PORT}" --harness "${HARNESS}")
+  [[ -n "${PROJECT_NAME}" ]] && SCAFF_ARGS+=(--project "${PROJECT_NAME}")
+  exec python3 tools/scaffold.py "${SCAFF_ARGS[@]}"
 else
-  echo "Start the local Chat UI + OpenAI API (OpenCode / browser) anytime with:"
-  echo "  python3 tools/serve.py --models-dir \"${MODELS_DIR}\" --track \"${TRACK}\" ${PREC_FLAG} --port ${SERVE_PORT} --open"
+  echo "Start coding (Browser Chat UI / OpenCode / Pi / OpenClaude + project scaffold) anytime with:"
+  echo "  python3 tools/scaffold.py --models-dir \"${MODELS_DIR}\" --track \"${TRACK}\" ${PREC_FLAG} --port ${SERVE_PORT}"
 fi

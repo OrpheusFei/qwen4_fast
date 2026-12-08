@@ -129,7 +129,7 @@ export default function App() {
   }, []);
 
   const [category, setCategory] = useState<CategoryKey>(availableCategories[0] ?? 'consumer');
-  const [demoTab, setDemoTab] = useState<'fp6' | 'iq3' | 'ui'>('fp6');
+  const [demoTab, setDemoTab] = useState<'twoline' | 'fp6' | 'iq3' | 'ui'>('twoline');
   const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
     typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
   );
@@ -249,8 +249,8 @@ export default function App() {
           </div>
           <p className="cmd-caption">
             {osTab === 'windows'
-              ? 'Detects your NVIDIA GPU, pulls Apache-2.0 weights, adds a Desktop shortcut, and opens local chat at http://127.0.0.1:8080 (OpenCode API at /v1).'
-              : 'Auto-detects VRAM, pulls pre-packed Apache-2.0 weights, opens local chat at http://127.0.0.1:8080, and serves OpenCode at /v1.'}
+              ? 'Detects your NVIDIA GPU, pulls Apache-2.0 weights, adds a Desktop shortcut, and scaffolds Browser Chat, OpenCode, Pi, or OpenClaude on http://127.0.0.1:8080/v1.'
+              : 'Auto-detects GPU/Mac memory, pulls Apache-2.0 weights, and launches an interactive harness scaffolder (Browser Chat UI, OpenCode, Pi, or OpenClaude) on http://127.0.0.1:8080/v1.'}
           </p>
         </section>
 
@@ -492,6 +492,15 @@ export default function App() {
               <button
                 type="button"
                 role="tab"
+                aria-selected={demoTab === 'twoline'}
+                className={`cat-tab ${demoTab === 'twoline' ? 'active' : ''}`}
+                onClick={() => setDemoTab('twoline')}
+              >
+                2-Line Deploy (RTX 3090)
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={demoTab === 'fp6'}
                 className={`cat-tab ${demoTab === 'fp6' ? 'active' : ''}`}
                 onClick={() => setDemoTab('fp6')}
@@ -520,6 +529,16 @@ export default function App() {
           </div>
 
           <div className="demo-frame">
+            {demoTab === 'twoline' && (
+              <video
+                src="/demos/qwen4_fast_3090_twoline_demo.mp4"
+                autoPlay
+                muted
+                loop
+                playsInline
+                controls
+              />
+            )}
             {demoTab === 'fp6' && (
               <img
                 src="/demos/pelican_bike_fp6_think_demo.gif"
@@ -544,6 +563,8 @@ export default function App() {
           </div>
 
           <p className="cmd-caption">
+            {demoTab === 'twoline' &&
+              'Real end-to-end capture on 1× RTX 3090 running those exact two lines (download & compile sped up with live badges), cutting straight into 1.0× real-time browser chat streaming 2,743 tokens at 279 tok/s (Thinking ON).'}
             {demoTab === 'fp6' &&
               'Unedited 1.0× real-time capture on 1× RTX 5090 (--fp6, exact BF16 lm_head, lossless BF16 KV): 9,379 tokens in 12.2 s at 768 tok/s.'}
             {demoTab === 'iq3' &&

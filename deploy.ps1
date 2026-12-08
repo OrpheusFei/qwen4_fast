@@ -170,8 +170,8 @@ if ($Desktop -and (Test-Path $Desktop)) {
 }
 
 Write-Host ""
-Write-Host "=== Ready! Opening local chat at http://127.0.0.1:$Port ===" -ForegroundColor Green
-Write-Host "    (OpenCode / OpenAI API also live at http://127.0.0.1:$Port/v1)"
+Write-Host "=== Ready! Launching interactive harness & project scaffolder ===" -ForegroundColor Green
+Write-Host "    (Browser Chat UI / OpenCode / Pi / OpenClaude -> http://127.0.0.1:$Port/v1)"
 Write-Host ""
 
-& $Py (Join-Path $InstallDir "tools\serve.py") --models-dir $ModelsDir --track $Track --port $Port --open
+& $Py (Join-Path $InstallDir "tools\scaffold.py") --models-dir $ModelsDir --track $Track --port $Port
