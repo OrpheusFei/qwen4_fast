@@ -816,7 +816,7 @@ export default function App() {
                 className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
                 onClick={() => setDemoTab('ui')}
               >
-                Local Chat UI
+                Local Chat UI (1.0×)
               </button>
             </div>
           </div>
@@ -847,10 +847,14 @@ export default function App() {
               />
             )}
             {demoTab === 'ui' && (
-              <img
-                src="/demos/local_chat_ui.png"
-                alt="Built-in offline browser chat UI served at http://127.0.0.1:8080"
-                loading="lazy"
+              <video
+                src="/demos/qwen4_fast_chat_ui_demo.mp4"
+                poster="/demos/local_chat_ui.png"
+                autoPlay={!prefersReducedMotion}
+                muted
+                loop={!prefersReducedMotion}
+                playsInline
+                controls
               />
             )}
           </div>
@@ -863,7 +867,7 @@ export default function App() {
             {demoTab === 'iq3' &&
               'Unedited 1.0× real-time capture on 1× RTX 3090 (GSQ-RCO-IQ3_XXS, 15.95 GiB VRAM, Thinking ON): 7,214 tokens outputting an 11 KB animated SVG with 14 animations at 244 tok/s.'}
             {demoTab === 'ui' &&
-              'Zero-dependency browser chat UI + mobile PWA included out of the box at http://127.0.0.1:8080 when running deploy.sh --serve or deploy.ps1 (alongside 1-click OpenCode scaffolding and OpenAI/Anthropic APIs).'}
+              'Unedited 1.0× real-time capture of the built-in browser chat UI (http://127.0.0.1:8080) on 1× RTX 3090 (IQ3_XXS, Qwen4 GEN_S sampling temp=1.0 / top_p=0.95 / top_k=20): 3,232 tokens at 275.3 tok/s (3.77× accept, 225 ms TTFT) with Effort controls, live /v1/telemetry pill, and mobile PWA.'}
           </p>
         </section>
 

@@ -289,7 +289,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
     """Write/merge ONLY the harness config file(s) safely (non-clobbering, with .bak backups)."""
     created: List[str] = []
     root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
-    max_out = min(16384, max(4096, ctx_window // 2))
+    max_out = min(32768, max(4096, ctx_window // 2))
     project_dir.mkdir(parents=True, exist_ok=True)
 
     if harness == "opencode":
@@ -1057,7 +1057,7 @@ def _connect_preview_spec(
 ) -> Tuple[List[str], str, str, str]:
     """Return (target_paths, config_preview, launch_cmd, protocol_desc) for `qwen4 connect <tool>`."""
     root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
-    max_out = min(16384, max(4096, ctx_window // 2))
+    max_out = min(32768, max(4096, ctx_window // 2))
 
     if tool == "opencode":
         cfg = {
