@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 One-time fast weight packer: converts HuggingFace safetensors
-(local-inference-lab/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2)
+(RadixArk/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2)
 into 64-byte-aligned flat binary files (.q4b) for zero-overhead C++/CUDA loading.
 
 Also pre-fuses QKVZ/BA/QKV projections, concatenates 256 NVFP4 experts per layer
 into contiguous device banks, and builds an FP8 copy of lm_head for lossless
 ultra-fast DFlash2 candidate generation.
 """
+import argparse
 import json
 import os
 import struct
@@ -90,6 +91,20 @@ def quantize_rowwise_fp8(w_bf16: torch.Tensor):
     return w_q, scale.to(torch.float32)
 
 
+def quantize_mxfp8(w_bf16: torch.Tensor):
+    """Block-32 OCP MXFP8 (E4M3 weights + UE8M0 uint8 scales), matching csrc/kernels_gemm.cuh."""
+    M, K = w_bf16.shape
+    assert K % 32 == 0, f"MXFP8 requires K % 32 == 0, got {K}"
+    w_blk = w_bf16.float().reshape(M, K // 32, 32)
+    amax = w_blk.abs().amax(dim=-1)
+    ratio = (amax / 448.0).clamp_min(1e-30)
+    bits = ratio.view(torch.int32)
+    e_i = ((bits + 0x007FFFFF) >> 23).clamp(1, 253)
+    inv_sc = ((254 - e_i).to(torch.int32) << 23).view(torch.float32).unsqueeze(-1)
+    w_q = (w_blk * inv_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(M, K)
+    return w_q, e_i.to(torch.uint8)
+
+
 def pack_target(model_dir: str, out_gpu_path: str):
     t0 = time.perf_counter()
     idx = json.load(open(f"{model_dir}/model.safetensors.index.json"))
@@ -99,6 +114,13 @@ def pack_target(model_dir: str, out_gpu_path: str):
 
     def get(name: str) -> torch.Tensor:
         return handles[wm[name]].get_tensor(name)
+
+    def get_mxfp8(base: str):
+        w = get(f"{base}.weight")
+        sk = f"{base}.weight_scale"
+        if sk in wm:
+            return w, get(sk)
+        return quantize_mxfp8(w)
 
     w = Q4BWriter(out_gpu_path)
 
@@ -142,10 +164,8 @@ def pack_target(model_dir: str, out_gpu_path: str):
         if l % 4 != 3:
             # Gated DeltaNet (linear_attention)
             # Fuse in_proj_qkv [8192,2048] + in_proj_z [4096,2048] -> [12288,2048] MXFP8
-            qkv_w = get(f"{lp}.linear_attn.in_proj_qkv.weight")
-            z_w   = get(f"{lp}.linear_attn.in_proj_z.weight")
-            qkv_s = get(f"{lp}.linear_attn.in_proj_qkv.weight_scale")
-            z_s   = get(f"{lp}.linear_attn.in_proj_z.weight_scale")
+            qkv_w, qkv_s = get_mxfp8(f"{lp}.linear_attn.in_proj_qkv")
+            z_w,   z_s   = get_mxfp8(f"{lp}.linear_attn.in_proj_z")
             w.add_tensor(f"L{l}.gdn.qkvz.w", torch.cat([qkv_w, z_w], dim=0))
             w.add_tensor(f"L{l}.gdn.qkvz.s", torch.cat([qkv_s, z_s], dim=0))
             # Fuse in_proj_b [32,2048] + in_proj_a [32,2048] -> [64,2048] BF16
@@ -158,22 +178,21 @@ def pack_target(model_dir: str, out_gpu_path: str):
             w.add_tensor(f"L{l}.gdn.neg_A", neg_A)
             w.add_tensor(f"L{l}.gdn.dt_bias", get(f"{lp}.linear_attn.dt_bias").float())
             w.add_tensor(f"L{l}.gdn.norm", get(f"{lp}.linear_attn.norm.weight"))
-            w.add_tensor(f"L{l}.gdn.out.w", get(f"{lp}.linear_attn.out_proj.weight"))
-            w.add_tensor(f"L{l}.gdn.out.s", get(f"{lp}.linear_attn.out_proj.weight_scale"))
+            out_w, out_s = get_mxfp8(f"{lp}.linear_attn.out_proj")
+            w.add_tensor(f"L{l}.gdn.out.w", out_w)
+            w.add_tensor(f"L{l}.gdn.out.s", out_s)
         else:
             # QSA Full Attention
-            q_w = get(f"{lp}.self_attn.q_proj.weight")
-            k_w = get(f"{lp}.self_attn.k_proj.weight")
-            v_w = get(f"{lp}.self_attn.v_proj.weight")
-            q_s = get(f"{lp}.self_attn.q_proj.weight_scale")
-            k_s = get(f"{lp}.self_attn.k_proj.weight_scale")
-            v_s = get(f"{lp}.self_attn.v_proj.weight_scale")
+            q_w, q_s = get_mxfp8(f"{lp}.self_attn.q_proj")
+            k_w, k_s = get_mxfp8(f"{lp}.self_attn.k_proj")
+            v_w, v_s = get_mxfp8(f"{lp}.self_attn.v_proj")
             w.add_tensor(f"L{l}.attn.qkv.w", torch.cat([q_w, k_w, v_w], dim=0))
             w.add_tensor(f"L{l}.attn.qkv.s", torch.cat([q_s, k_s, v_s], dim=0))
             w.add_tensor(f"L{l}.attn.q_norm", get(f"{lp}.self_attn.q_norm.weight"))
             w.add_tensor(f"L{l}.attn.k_norm", get(f"{lp}.self_attn.k_norm.weight"))
-            w.add_tensor(f"L{l}.attn.o.w", get(f"{lp}.self_attn.o_proj.weight"))
-            w.add_tensor(f"L{l}.attn.o.s", get(f"{lp}.self_attn.o_proj.weight_scale"))
+            o_w, o_s = get_mxfp8(f"{lp}.self_attn.o_proj")
+            w.add_tensor(f"L{l}.attn.o.w", o_w)
+            w.add_tensor(f"L{l}.attn.o.s", o_s)
             w.add_tensor(f"L{l}.attn.idx_qk", get(f"{lp}.self_attn.indexer.index_qk_proj.weight"))
             w.add_tensor(f"L{l}.attn.idx_qn", get(f"{lp}.self_attn.indexer.q_layernorm.weight"))
             w.add_tensor(f"L{l}.attn.idx_kn", get(f"{lp}.self_attn.indexer.k_layernorm.weight"))
@@ -273,6 +292,13 @@ def pack_dflash2(dflash_dir: str, out_path: str):
 
 
 if __name__ == "__main__":
-    torch.set_num_threads(4)
-    pack_dflash2("/root/models/dflash2", "/root/models/dflash2.q4b")
-    pack_target("/root/models/qwen4_nvfp4", "/root/models/qwen4_gpu.q4b")
+    ap = argparse.ArgumentParser(description="Pack Qwen4-35B-A3B NVFP4 + DFlash2 into flat .q4b files.")
+    ap.add_argument("--model-dir",  default="/root/models/qwen4_nvfp4")
+    ap.add_argument("--dflash-dir", default="/root/models/dflash2")
+    ap.add_argument("--out-gpu",    default="/root/models/qwen4_gpu.q4b")
+    ap.add_argument("--out-dflash", default="/root/models/dflash2.q4b")
+    ap.add_argument("--threads",    type=int, default=8)
+    args = ap.parse_args()
+    torch.set_num_threads(args.threads)
+    pack_dflash2(args.dflash_dir, args.out_dflash)
+    pack_target(args.model_dir, args.out_gpu)

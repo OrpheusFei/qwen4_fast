@@ -14,3 +14,4 @@ __pycache__/
 *api_key*
 *secret*
 reference/
+models/

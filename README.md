@@ -8,21 +8,20 @@
 
 All numbers below are directly measured on real hardware (`temp=0`, deterministic greedy, single-stream, **100% `0`-token diff** between Raw `T=1` and Speculative decode). Raw logs are in [`benchmarks/`](benchmarks/).
 
-| GPU *(VRAM · Arch)* | Highest Verified Quant | VRAM *(Experts in VRAM)* | Avg Output *(DFlash2 / Raw `T=1`)* | Avg Prefill | Peak Output | Max Context & Accuracy |
-|---|---|---|---:|---:|---:|---|
-| **RTX 5090 — Zero-Loss (`--fp6`)**<br>*32 GB · Blackwell `sm_120a`* | **`NVFP4` MoE + `MXFP6` Attn**<br>**+ Exact `BF16` `lm_head`** | `28.5 GiB` @ 256K FP8 KV<br>**`100%`** *(10,240/10,240)* | **`1,355 tok/s`** *(HE-164)*<br>`913` *(5-task)* · `342` raw | **`14,692 tok/s`**<br>*(`2K–260K` avg; `17.6k` @ `2K`)* | **`1,568 tok/s`**<br>*(HE-164 peak)* | `256K` FP8 · `64K` BF16<br>**`94.51%`** HE-164 · **`98.50%`** GSM8K |
-| **RTX 5090 — Max Speed (`--fp4`)**<br>*32 GB · Blackwell `sm_120a`* | **`NVFP4`**<br>*(MoE + Attn + `lm_head`)* | `27.9 GiB` @ 256K · `31.1 GiB` @ 1M<br>**`100%`** *(10,240/10,240)* | **`1,481 tok/s`** *(HE-164)*<br>`956` *(5-task)* · `382` raw | **`15,903 tok/s`**<br>*(`2K–260K` avg; `19.1k` @ `2K`)* | **`1,679 tok/s`**<br>*(HE-164 peak)* | **`1M`** INT4 · `512K` FP8<br>`91.46%` HE-164 · **`98.00%`** GSM8K |
-| **RTX 3090**<br>*24 GB · Ampere `sm_86`* | **`GSQ-RCO-IQ3_XXS`**<br>*(~3.2 bpw GGUF · `Q6_K` `lm_head`)* | `17.5 GiB` @ 64K · `21.4 GiB` @ 1M<br>**`100%`** *(10,240/10,240)* | **`564 tok/s`** *(HE-164)*<br>`382` *(4-task)* · `162` raw | **`4,941 tok/s`**<br>*(`2K–240K` avg; `5,337` @ `2K`)* | **`1,042 tok/s`** *(Hybrid edit)*<br>`640` *(DF2 HE-164)* | **`1M`** INT4 · `64K` BF16 · `512K` INT8<br>`90.85%` HE-164 · **`98.00%`** GSM8K |
-| **RTX 2000 Ada**<br>*16 GB · Ada `sm_89` · 70 W (`224 GB/s`)* | **`GSQ-RCO-IQ3_XXS`**<br>*(~3.2 bpw GGUF)* | `14.3 GiB` @ 64K INT8 KV<br>**`100%`** *(10,240/10,240)* | **`137 tok/s`** *(4-task)*<br>`70` raw | **`422 tok/s`**<br>*(short avg; `602` @ `284` tok)* | **`221 tok/s`**<br>*(Hybrid edit)* | `64K` INT8 KV<br>`4/4` `0`-diff PASS |
-| **RTX 2000 Ada (12 GB Cap)**<br>*`11.63 GiB` · Ada `sm_89` (`224 GB/s`)* | **`GSQ-RCO-IQ3_XXS`**<br>*(hot-VRAM + cold-UVA)* | **`11.63 GiB`** @ 64K INT8 KV<br>**`77.0%`** hot *(98.76% hits)* | **`111 tok/s`** *(4-task)*<br>`59` raw | **`579 tok/s`**<br>*(`64K` needle; `418` short avg)* | **`189 tok/s`**<br>*(DF2 edit)* | `256K` INT4 · `64K` Needle PASS<br>`12/12` `0`-diff PASS |
-| **RTX 3090 (12 GB Cap)**<br>*`11.63 GiB` · Ampere `sm_86` (`936 GB/s`)* | **`GSQ-RCO-IQ3_XXS`**<br>*(hot-VRAM + cold-UVA)* | **`11.63 GiB`** @ 64K INT8 KV<br>**`75.6%`** hot | **`244 tok/s`** *(4-task)*<br>`151` raw | **`767 tok/s`**<br>*(short avg; `1,182` @ `284` tok)* | **`388 tok/s`**<br>*(DF2 edit)* | `256K` INT4 KV<br>`4/4` `0`-diff PASS |
+| GPU | Highest Quant | VRAM *(Experts)* | Raw `T=1` | Avg Output | Avg Prefill | Peak Output | Max Ctx |
+|---|---|---|---:|---:|---:|---:|---:|
+| **RTX 5090** *(32 GB, `--fp6`)* | `NVFP4`+`MXFP6`+`BF16` head | `28.5 GiB` *(100%)* | `342 tok/s` | **`1,355 tok/s`** | **`14,692 tok/s`** | **`1,568 tok/s`** | `256K` FP8 |
+| **RTX 5090** *(32 GB, `--fp4`)* | `NVFP4` | `27.9 GiB` *(100%)* | `382 tok/s` | **`1,481 tok/s`** | **`15,903 tok/s`** | **`1,679 tok/s`** | `1M` INT4 |
+| **RTX 3090** *(24 GB)* | `IQ3_XXS` *(`Q6_K` head)* | `17.5 GiB` *(100%)* | `162 tok/s` | **`564 tok/s`** | **`4,941 tok/s`** | **`1,042 tok/s`** | `1M` INT4 |
+| **RTX 2000 Ada** *(16 GB, 70 W)* | `IQ3_XXS` | `14.3 GiB` *(100%)* | `70 tok/s` | **`137 tok/s`** | **`422 tok/s`** | **`221 tok/s`** | `64K` INT8 |
+| **RTX 2000 Ada** *(12 GB cap)* | `IQ3_XXS` | `11.6 GiB` *(77%)* | `59 tok/s` | **`111 tok/s`** | **`579 tok/s`** | **`189 tok/s`** | `256K` INT4 |
+| **RTX 3090** *(12 GB cap)* | `IQ3_XXS` | `11.6 GiB` *(76%)* | `151 tok/s` | **`244 tok/s`** | **`767 tok/s`** | **`388 tok/s`** | `256K` INT4 |
 
-> **Read This First — Quant, VRAM & Speed Clarifications:**
-> - **Quant per GPU:** `--fp6` (`NVFP4` MoE + `MXFP6` Attn + exact `BF16` `lm_head`, `28.5 GiB`) is **RTX 5090 (32 GB) only**. **RTX 3090 (24 GB)** and **12–16 GB Ada** run **`GSQ-RCO-IQ3_XXS`** (~3.2 bpw mixed I-quant GGUF + `Q6_K` `lm_head`, `14.01 GiB` GPU trunk). `qwen4_fast_iq` supports all 13 GGML quant formats up to `Q8_0`/`BF16`, and `GSQ-RCO-IQ3_XXS` is the verified quant that keeps **100% of MoE experts in 24 GB VRAM all the way to 1M context**.
-> - **VRAM vs. System RAM (PLE table):** On 16–32 GB GPUs, **100% of compute weights and all `10,240/10,240` MoE experts** stay in VRAM. On *every* GPU (including RTX 5090), Qwen4's **PLE (Per-Layer N-gram Embedding) lookup table** (`20.48 GB` FP8 on 5090, `10.73 GiB` `IQ4_NL` on 3090/Ada) lives in pinned host RAM accessed via zero-copy UVA PCIe — it is a pure token-ID lookup (a few KB/token, negligible PCIe overhead). On 12 GB GPUs, `token_embd` (`0.95 GiB`) and the cold `~23%` expert tail also sit in UVA RAM (zero SSD streaming, zero CUDA Graph breaks).
-> - **Raw vs. Speculative Decode:** **Raw `T=1`** is standard single-token autoregressive decoding (`342–382 tok/s` on 5090, `162 tok/s` on 3090). **DFlash2** (`0.33 ms` on 5090 / `1.32 ms` on 3090) drafts 8 tokens and verifies them in one pass; **Hybrid** adds 4-gram suffix matching (`T≤128` on 3090, reaching `1,042 tok/s` on a 220-line repetitive code edit). All speculative modes are **100% `0`-token diff bit-exact** to Raw `T=1`.
-> - **RTX 4070 / 4070 Super / 4070 Ti (`12 GB`, `sm_89`, `504 GB/s`):** Runs the exact same `sm_89` binary and `11.63 GiB` layout measured on the two 12 GB-capped rows above, bracketing throughput between `224 GB/s` RTX 2000 Ada and `936 GB/s` 12 GB-capped RTX 3090 (`~110–125` raw / `~170–200` Code / `~290–340` Edit). **RTX 4070 Ti Super (`16 GB`, `672 GB/s`)** fits **`100%` of experts in `14.25 GiB`** at `64K` INT8 KV.
-> - **Scope:** Built for **single-stream lowest latency** (`0 → 1M` tokens on one GPU). For high-concurrency multi-user serving, use **vLLM** or **SGLang**.
+> **Notes:**
+> - **Quant & VRAM:** `--fp6` (`94.51%` HE-164, `98.5%` GSM8K) is **RTX 5090 (32 GB) only**. **RTX 3090 (24 GB)** and **12–16 GB Ada** run `GSQ-RCO-IQ3_XXS` (`90.85%` HE-164, `98.0%` GSM8K). On 16–32 GB GPUs, **100% (`10,240/10,240`) of MoE experts** stay in VRAM (`17.5 GiB` @ 64K BF16 → `21.4 GiB` @ 1M INT4 on 3090). On *all* GPUs, Qwen4's **PLE n-gram lookup table** (`20.5 GB` FP8 on 5090, `10.7 GiB` `IQ4_NL` on 3090/Ada) sits in pinned host RAM via zero-copy UVA PCIe.
+> - **Speed metrics (100% `0`-diff bit-exact to Raw `T=1`):** `Avg Output` = DFlash2 HumanEval-164 avg on 5090/3090 (`913`/`956` 5-task on 5090; `382` 4-task on 3090) and 4-task avg on Ada/12 GB cap. `Avg Prefill` = `2K–260K` avg on 5090, `2K–240K` avg on 3090 (`5,337` @ `2K`), `64K` needle (`579`) / short-prompt avg (`422`–`767`) on Ada & 12 GB cap. `Peak Output` = HE-164 peak on 5090, Hybrid `T≤128` 220-line edit on 3090 (`640` DF2 HE-164), and Hybrid/DF2 edit on Ada.
+> - **RTX 4070 / 4070 Super / 4070 Ti (`12 GB`, `sm_89`, `504 GB/s`):** Runs the exact same `sm_89` binary and `11.63 GiB` layout as the two 12 GB-capped rows (`~110–125` raw / `~170–200` Code / `~290–340` Edit). **RTX 4070 Ti Super (`16 GB`)** fits `100%` of experts in `14.25 GiB`.
+> - **Scope:** Built for **single-stream lowest latency** (`0 → 1M` context on one GPU). For high-concurrency serving, use **vLLM** or **SGLang**.
 
 ---
 
@@ -62,81 +61,60 @@ Reasons through `<think>` and streams an 11 KB self-contained animated SVG with 
 
 ---
 
-## Quickstart
+## Quickstart (One Command · Single Hugging Face Repo)
 
-### Hugging Face Weights
-
-Two upstream weight tracks (both share the same official `DFlash2` speculative drafter):
-
-| GPU Tier | Engine Binary | Base Model + PLE Table | Speculative Drafter | Tokenizer |
-|---|---|---|---|---|
-| **RTX 5090 (`32 GB`, `sm_120a`)** | `qwen4_fast` | [`local-inference-lab/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/local-inference-lab/Qwen4-35B-A3B-NVFP4) | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | *(included in base repo)* |
-| **RTX 3090 / 4070 / Ada (`12–24 GB`)** | `qwen4_fast_iq` | [`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF) | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`tokenizer-compat/*`) |
-
-### Option A — RTX 5090 (`32 GB`, Blackwell `sm_120a`, CUDA 12.8+)
+All pre-packed weights (`nvfp4/` for RTX 5090, `iq3_xxs/` for RTX 3090 / 4070 / Ada, plus `tokenizer-compat/`) are hosted in a **single Hugging Face repo**: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)** — no manual packing and no PyTorch install required.
 
 ```bash
-# 1. Download & pack weights (~1 min)
-pip install huggingface_hub safetensors transformers datasets tiktoken xgrammar
-python3 -c '
-from huggingface_hub import snapshot_download
-snapshot_download("local-inference-lab/Qwen4-35B-A3B-NVFP4", local_dir="/root/models/qwen4_nvfp4")
-snapshot_download("RadixArk/Qwen4-35B-A3B-Dflash2", local_dir="/root/models/dflash2")
-'
-python3 tools/pack_weights.py
-
-# 2. Compile for Blackwell sm_120a
-nvcc -O3 -std=c++17 -arch=sm_120a --use_fast_math \
-  -Xcompiler -fopenmp -lineinfo \
-  csrc/engine.cu -o qwen4_fast -lcudart
-
-# 3. Run
-./qwen4_fast --fp6 --profile                                       # Zero-Loss Flagship (94.51% HE-164, 256K FP8 KV)
-./qwen4_fast --fp4 --profile                                       # Max Speed (1,679 peak, 256K FP8 KV)
-python3 tools/eval_engine.py 256 --all --fp6                       # 5-prompt parity & speed check
-python3 tools/eval_longctx.py --lengths 524288 --max-new 128 --max-seq 524544 --kv fp8 --mode both --fp4
-python3 tools/eval_longctx.py --lengths 1000000 --max-new 128 --max-seq 1048576 --kv int4 --mode both --fp4
-python3 tools/eval_accuracy.py --suite all --configs FP4_TURBO,FP6_EXACT
+git clone https://github.com/chenwainuo/qwen4_fast && cd qwen4_fast
+bash deploy.sh
 ```
 
-### Option B — RTX 3090 (`24 GB`) & RTX 4070 / 4070 Ti / 2000 Ada (`12–16 GB`, CUDA 12.x)
+`deploy.sh` auto-detects your GPU VRAM & CUDA architecture via `nvidia-smi`, downloads only the matching folder (`nvfp4/` or `iq3_xxs/`) + `tokenizer-compat/` into `./models`, compiles the native C++17/CUDA engine, enables `--expert-profile` automatically on 12 GB GPUs, and runs a `0`-diff speed + parity check.
 
+| Single HF Repo Folder | Target GPUs | Download Size | Engine Binary |
+|---|---|---:|---|
+| [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast) → `nvfp4/` | **RTX 5090** *(32 GB, `sm_120a`, CUDA 12.8+)* | ~45 GB | `qwen4_fast` |
+| [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast) → `iq3_xxs/` | **RTX 3090** *(24 GB)* & **12–16 GB Ada** *(CUDA 12.x)* | ~25 GB | `qwen4_fast_iq` |
+
+<details>
+<summary><b>Manual Commands: 1M Context · Accuracy Suites · Building from Upstream HF Sources</b></summary>
+
+#### RTX 5090 (`32 GB`, `sm_120a`) — Extra Presets & Long Context
 ```bash
-# 1. Download & pack GSQ-RCO-IQ3_XXS + IQ4_NL PLE + DFlash2 + optional cvec (~27 GB)
-pip install huggingface_hub transformers safetensors jinja2
-python3 -c '
-from huggingface_hub import hf_hub_download, snapshot_download
-repo = "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF"
-for fn in [
-    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-    "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
-    "qwen4-35b-a3b-cvec-nht.gguf",
-]:
-    hf_hub_download(repo, filename=fn, local_dir="/root/models")
-snapshot_download("RadixArk/Qwen4-35B-A3B-Dflash2", allow_patterns=["model.safetensors","config.json"], local_dir="/root/models/dflash2")
-snapshot_download("Qwen/Qwen4-35B-A3B", allow_patterns=["tokenizer-compat/*"], local_dir="/root/models/q4tok")
-'
-python3 tools/pack_gguf_iq.py \
-  --gguf /root/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --out /root/models/qwen4_iq.q4iq \
-  --dflash-dir /root/models/dflash2 --dflash-out /root/models/dflash2_q4.q4iq \
-  --cvec-gguf /root/models/qwen4-35b-a3b-cvec-nht.gguf --cvec-out /root/models/cvec.q4iq
+# Deploy with --fp4 (Max Speed) instead of default --fp6 (Zero-Loss):
+bash deploy.sh --fp4
 
-# 2. Compile multi-arch fatbin (sm_86 + sm_89 + sm_120 — 0 register spills on sm_86!)
-nvcc -O3 -std=c++17 --use_fast_math \
-  -gencode arch=compute_86,code=sm_86 \
-  -gencode arch=compute_89,code=sm_89 \
-  -gencode arch=compute_120,code=sm_120 \
-  csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+# Full 5-prompt parity check, 512K FP8, 1M INT4, and HumanEval/GSM8K:
+python3 tools/eval_engine.py 256 --all --fp6 \
+  --bin ./qwen4_fast --tokenizer ./models/tokenizer-compat \
+  --model ./models/nvfp4/qwen4_gpu.q4b --dflash ./models/nvfp4/dflash2.q4b --ple-dir ./models/nvfp4/ple_fp8
 
-# 3a. RTX 3090 (24 GB): 64K lossless BF16 KV or 1M INT4 KV (100% experts in VRAM)
-python3 tools/bench_iq_3090_4070.py --bin ./qwen4_fast_iq --tokenizer /root/models/q4tok/tokenizer-compat --mode both --max-seq 65536 --kv bf16 --profile-step
-python3 tools/bench_iq_3090_4070.py --bin ./qwen4_fast_iq --tokenizer /root/models/q4tok/tokenizer-compat --mode dflash2 --max-seq 1048576 --kv int4 --needle-len 1000000
-
-# 3b. 12 GB GPUs (RTX 4070 / 4070 Super / 4070 Ti): ALWAYS pass --expert-profile!
-#     Packs top 77% hot experts (98.76% of routing hits) into 11.63 GiB VRAM (32 GB system RAM recommended)
-python3 tools/bench_iq_3090_4070.py --bin ./qwen4_fast_iq --tokenizer /root/models/q4tok/tokenizer-compat --expert-profile profiles/expert_profile_q4ep.bin --mode both --max-seq 65536 --kv int8
-python3 tools/bench_iq_3090_4070.py --bin ./qwen4_fast_iq --tokenizer /root/models/q4tok/tokenizer-compat --expert-profile profiles/expert_profile_q4ep.bin --mode both --max-seq 262144 --kv int4
+./qwen4_fast --model ./models/nvfp4/qwen4_gpu.q4b --dflash ./models/nvfp4/dflash2.q4b \
+  --ple-dir ./models/nvfp4/ple_fp8 --fp4 --max-seq 524544 --kv fp8 --profile
 ```
+
+#### RTX 3090 (`24 GB`) & RTX 4070 / 4070 Ti / 2000 Ada (`12–16 GB`) — Extra Presets
+```bash
+# RTX 3090: 1,000,000-token (1M) INT4 KV Needle test (100% experts in VRAM)
+python3 tools/bench_iq_3090_4070.py --bin ./qwen4_fast_iq \
+  --model ./models/iq3_xxs/qwen4_iq.q4iq --ple-gguf ./models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
+  --dflash ./models/iq3_xxs/dflash2_q4.q4iq --tokenizer ./models/tokenizer-compat \
+  --mode dflash2 --max-seq 1048576 --kv int4 --needle-len 1000000
+
+# 12 GB GPUs (RTX 4070 / 4070 Super / 4070 Ti): 256K INT4 long context (11.63 GiB VRAM, 32 GB RAM recommended)
+python3 tools/bench_iq_3090_4070.py --bin ./qwen4_fast_iq \
+  --model ./models/iq3_xxs/qwen4_iq.q4iq --ple-gguf ./models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
+  --dflash ./models/iq3_xxs/dflash2_q4.q4iq --tokenizer ./models/tokenizer-compat \
+  --expert-profile profiles/expert_profile_q4ep.bin --mode both --max-seq 262144 --kv int4
+```
+
+#### Re-Packing Directly from Upstream Repos (Optional)
+All pre-packed files in `chenwainuo/Qwen4-35B-A3B-qwen4_fast` are built directly from Apache-2.0 upstream weights:
+- **RTX 5090:** [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) → `python3 tools/pack_weights.py`
+- **RTX 3090 / Ada:** [`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) + [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`tokenizer-compat/*`) → `python3 tools/pack_gguf_iq.py`
+
+</details>
 
 ---
 
@@ -243,6 +221,7 @@ On 12 GB GPUs, `qwen4_fast_iq` places `token_embd` (`0.95 GiB`) in UVA RAM and p
 <details>
 <summary><b>Repository Structure & Full Engineering Report</b></summary>
 
+- [`deploy.sh`](deploy.sh) — One-command GPU-detecting installer (downloads pre-packed weights from `chenwainuo/Qwen4-35B-A3B-qwen4_fast`, compiles & verifies)
 - [`csrc/engine.cu`](csrc/engine.cu) — Blackwell `sm_120a` RTX 5090 engine, short & sparse CUDA Mega-Graphs, UVA PLE loader, profiler & CLI
 - [`csrc/engine_iq.cu`](csrc/engine_iq.cu), [`csrc/kernels_iq_w4.cuh`](csrc/kernels_iq_w4.cuh), [`csrc/kernels_iq_sm86.cuh`](csrc/kernels_iq_sm86.cuh), [`csrc/ggml_iq_common.cuh`](csrc/ggml_iq_common.cuh), [`csrc/ggml_iq_tables.cuh`](csrc/ggml_iq_tables.cuh), [`csrc/model_format_iq.hpp`](csrc/model_format_iq.hpp) — Multi-arch `sm_86 + sm_89 + sm_120` GGUF/IQ engine (all 13 GGML quant formats, FP16/INT8-TC prefill, Chunk-64 WY GDN, packed INT8-TC `T=8..128` verify, 4-gram AIMD hybrid, hot-VRAM/cold-UVA expert placement, `--cvec`)
 - [`csrc/kernels_w22_qsa.cuh`](csrc/kernels_w22_qsa.cuh), [`csrc/kernels_w21.cuh`](csrc/kernels_w21.cuh), [`csrc/kernels_w21c.cuh`](csrc/kernels_w21c.cuh), [`csrc/kernels_w20.cuh`](csrc/kernels_w20.cuh), [`csrc/kernels_longctx.cuh`](csrc/kernels_longctx.cuh) — Native QSA Top-2048 sparse attention, Head-Major BF16/FP8/INT4 KV, Schur WY GDN & prefill kernels
@@ -258,13 +237,13 @@ On 12 GB GPUs, `qwen4_fast_iq` places `token_embd` (`0.95 GiB`) in UVA RAM and p
 
 `qwen4_fast` 是纯 C++17 + CUDA（零 Python）的 `Qwen4-35B-A3B` + `DFlash2` 单卡低延迟推理引擎，一套仓库覆盖 **RTX 5090（32 GB）**、**RTX 3090（24 GB）** 及 **12–16 GB Ada（RTX 4070 / 4070 Ti / 2000 Ada）**，所有投机解码模式均保证 **100% `0`-diff 比特一致**：
 
-| 显卡 | 最高实测量化精度 | 显存占用（专家常驻） | 平均输出（DF2 / 原始 `T=1`） | 平均预填充 | 峰值输出 | 最大上下文与精度 |
-|---|---|---|---:|---:|---:|---|
-| **RTX 5090 (`--fp6`)** | `NVFP4` MoE + `MXFP6` Attn + 精确 `BF16` `lm_head` | `28.5 GiB`（`100%` 专家） | **`1,355`** *(HE-164)* / `342` 原始 | **`14,692 tok/s`** | **`1,568 tok/s`** | `256K` FP8 · **`94.51%`** HE-164 · **`98.5%`** GSM8K |
-| **RTX 5090 (`--fp4`)** | `NVFP4` 全链路 | `27.9–31.1 GiB`（`100%` 专家） | **`1,481`** *(HE-164)* / `382` 原始 | **`15,903 tok/s`** | **`1,679 tok/s`** | **`1M`** INT4 · `512K` FP8 · **`98.0%`** GSM8K |
-| **RTX 3090 (24 GB)** | **`GSQ-RCO-IQ3_XXS`**（~3.2 bpw GGUF） | `17.5–21.4 GiB`（`100%` 专家） | **`564`** *(HE-164)* · `382` / `162` 原始 | **`4,941 tok/s`** | **`1,042 tok/s`** *(Hybrid)* | **`1M`** INT4 · `64K` BF16 · `90.85%` HE-164 · **`98.0%`** GSM8K |
-| **RTX 2000 Ada (16 GB)** | `GSQ-RCO-IQ3_XXS` | `14.3 GiB`（`100%` 专家） | **`137`** / `70` 原始 | `422 tok/s` | **`221 tok/s`** | `64K` INT8 · `4/4` `0`-diff |
-| **12 GB 显存上限 (`sm_89`)** | `GSQ-RCO-IQ3_XXS`（热专家显存 + 冷尾 UVA） | **`11.63 GiB`**（`77%` 热专家） | **`111`** (`2000 Ada`) – **`244`** (`3090`) | `579`–`767 tok/s` | `189`–`388 tok/s` | `256K` INT4 · `64K` 大海捞针 PASS |
+| 显卡 | 最高量化精度 | 显存 *(专家)* | 原始 `T=1` | 平均输出 | 平均预填充 | 峰值输出 | 最大上下文 |
+|---|---|---|---:|---:|---:|---:|---:|
+| **RTX 5090** *(`--fp6`)* | `NVFP4`+`MXFP6`+`BF16` | `28.5 GiB` *(100%)* | `342 tok/s` | **`1,355 tok/s`** | **`14,692 tok/s`** | **`1,568 tok/s`** | `256K` FP8 |
+| **RTX 5090** *(`--fp4`)* | `NVFP4` | `27.9 GiB` *(100%)* | `382 tok/s` | **`1,481 tok/s`** | **`15,903 tok/s`** | **`1,679 tok/s`** | `1M` INT4 |
+| **RTX 3090** *(24 GB)* | `IQ3_XXS` | `17.5 GiB` *(100%)* | `162 tok/s` | **`564 tok/s`** | **`4,941 tok/s`** | **`1,042 tok/s`** | `1M` INT4 |
+| **RTX 2000 Ada** *(16 GB)* | `IQ3_XXS` | `14.3 GiB` *(100%)* | `70 tok/s` | **`137 tok/s`** | **`422 tok/s`** | **`221 tok/s`** | `64K` INT8 |
+| **12 GB 显存上限** | `IQ3_XXS` | `11.6 GiB` *(77%)* | `59–151` | **`111–244`** | **`579–767`** | **`189–388`** | `256K` INT4 |
 
 - **精度与显存说明**：`--fp6` 仅适用于 32 GB RTX 5090；24 GB RTX 3090 与 12–16 GB 显卡运行 `GSQ-RCO-IQ3_XXS`。所有显卡（含 5090）均将 PLE 词表放在零拷贝锁页内存（UVA），16–32 GB 显卡上 100% 全部 10,240 个 MoE 专家常驻显存。
 - **快速开始与下载命令**：见上方 [Quickstart](#quickstart)。

@@ -4,6 +4,7 @@ End-to-end exactness & speed verification harness for qwen4_fast (zero-Python C+
 Encodes canonical prompts with Qwen4's official tokenizer, runs qwen4_fast in both
 nospec and dflash2 modes, checks 100% token-for-token lossless parity, and decodes output.
 """
+import os
 import subprocess
 import sys
 
@@ -28,16 +29,29 @@ PROMPTS = [
 ]
 
 def main():
-    tok = load_tokenizer("/root/models/qwen4_nvfp4")
-    max_new = int(sys.argv[1]) if len(sys.argv) > 1 else 256
-    extra = sys.argv[2:]
+    max_new = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 256
+    extra = sys.argv[2:] if (len(sys.argv) > 1 and sys.argv[1].isdigit()) else sys.argv[1:]
 
+    tok_path = "/root/models/qwen4_nvfp4"
+    bin_path = "./qwen4_fast" if os.path.exists("./qwen4_fast") else "/root/qwen4_engine/qwen4_fast"
+    passthrough_kv = []
+    i = 0
+    while i < len(extra):
+        if extra[i] == "--tokenizer" and i + 1 < len(extra):
+            tok_path = extra[i + 1]; i += 2; continue
+        if extra[i] == "--bin" and i + 1 < len(extra):
+            bin_path = extra[i + 1]; i += 2; continue
+        if extra[i] in ("--model", "--dflash", "--ple-dir") and i + 1 < len(extra):
+            passthrough_kv.extend([extra[i], extra[i + 1]]); i += 2; continue
+        i += 1
+
+    tok = load_tokenizer(tok_path)
     sel = PROMPTS[:1] if "--quick" in extra else PROMPTS
     encoded = [(name, tok.encode(prompt)) for name, prompt in sel]
     ids_list_arg = ";".join(",".join(str(x) for x in ids) for _, ids in encoded)
 
     mode = "all" if "--all" in extra else "both"
-    cmd = ["/root/qwen4_engine/qwen4_fast", "--mode", mode, "--ids-list", ids_list_arg, "--max-new", str(max_new)]
+    cmd = [bin_path, "--mode", mode, "--ids-list", ids_list_arg, "--max-new", str(max_new)] + passthrough_kv
     i = 0
     while i < len(extra):
         f = extra[i]

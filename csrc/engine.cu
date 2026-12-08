@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <omp.h>
 
 #include "model_format.hpp"
@@ -189,11 +190,21 @@ struct PleHostTable {
         };
         std::vector<ShardLoc> locs;
 
-        // Parse JSON headers of model-00001..00007-of-00007.safetensors
-        for (int f_i = 1; f_i <= 7; ++f_i) {
-            char fname[512];
-            snprintf(fname, sizeof(fname), "%s/model-%05d-of-00007.safetensors", dir.c_str(), f_i);
-            int fd = open(fname, O_RDONLY);
+        // Scan all *.safetensors files in dir (works with 5-shard, 7-shard, 11-shard, or custom layouts)
+        std::vector<std::string> sf_files;
+        if (DIR* dp = opendir(dir.c_str())) {
+            while (struct dirent* de = readdir(dp)) {
+                std::string name = de->d_name;
+                if (name.size() > 12 && name.compare(name.size() - 12, 12, ".safetensors") == 0) {
+                    sf_files.push_back(dir + "/" + name);
+                }
+            }
+            closedir(dp);
+        }
+        std::sort(sf_files.begin(), sf_files.end());
+
+        for (const std::string& fpath : sf_files) {
+            int fd = open(fpath.c_str(), O_RDONLY);
             if (fd < 0) continue;
             uint64_t hlen = 0;
             if (pread(fd, &hlen, 8, 0) != 8) { close(fd); continue; }
@@ -213,7 +224,7 @@ struct PleHostTable {
                 uint64_t start_b = strtoull(hdr.c_str() + doff, nullptr, 10);
                 size_t comma = hdr.find(',', doff);
                 uint64_t end_b = strtoull(hdr.c_str() + comma + 1, nullptr, 10);
-                locs.push_back({sidx, std::string(fname), 8 + hlen + start_b, end_b - start_b});
+                locs.push_back({sidx, fpath, 8 + hlen + start_b, end_b - start_b});
             }
         }
         if (locs.size() != NUM_SHARDS) {
@@ -4121,7 +4132,10 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+        if (a == "--model" && i + 1 < argc) target_q4b = argv[++i];
+        else if (a == "--dflash" && i + 1 < argc) dflash_q4b = argv[++i];
+        else if (a == "--ple-dir" && i + 1 < argc) raw_dir = argv[++i];
+        else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--ids" && i + 1 < argc) ids_str = argv[++i];
         else if (a == "--ids-list" && i + 1 < argc) ids_list = argv[++i];
         else if (a == "--prompts-file" && i + 1 < argc) prompts_file = argv[++i];
