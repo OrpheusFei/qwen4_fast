@@ -55,7 +55,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 </p>
 
 <p align="center">
-  <img src="assets/qwen4_fast_opencode_demo.gif" alt="1-Line Install to Live OpenCode on 1x RTX 3090 (5,155 tok @ 274.4 tok/s, 4.04x accept)" width="100%" />
+  <img src="assets/qwen4_fast_chat_ui_demo.gif" alt="qwen4_fast Built-in Local Browser Chat UI — 1.0x real-time on 1x RTX 3090 (275.3 tok/s)" width="100%" />
 </p>
 
 <details>

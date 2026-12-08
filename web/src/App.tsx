@@ -280,7 +280,7 @@ export default function App() {
     typeof window !== 'undefined' && window.location.hash === '#benchmarks' ? 'benchmarks' : 'overview',
   );
   const [category, setCategory] = useState<CategoryKey>(availableCategories[0] ?? 'consumer');
-  const [demoTab, setDemoTab] = useState<'opencode' | 'ui' | 'fp6' | 'iq3'>('opencode');
+  const [demoTab, setDemoTab] = useState<'twoline' | 'ui' | 'fp6' | 'iq3'>('twoline');
   const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
     typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
   );
@@ -788,19 +788,11 @@ export default function App() {
             <div className="cat-switch" role="group" aria-label="Live demos">
               <button
                 type="button"
-                aria-pressed={demoTab === 'opencode'}
-                className={`cat-tab ${demoTab === 'opencode' ? 'active' : ''}`}
-                onClick={() => setDemoTab('opencode')}
+                aria-pressed={demoTab === 'twoline'}
+                className={`cat-tab ${demoTab === 'twoline' ? 'active' : ''}`}
+                onClick={() => setDemoTab('twoline')}
               >
-                1-Line → OpenCode (RTX 3090)
-              </button>
-              <button
-                type="button"
-                aria-pressed={demoTab === 'ui'}
-                className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
-                onClick={() => setDemoTab('ui')}
-              >
-                Local Chat UI (1.0×)
+                2-Line Deploy (RTX 3090)
               </button>
               <button
                 type="button"
@@ -816,17 +808,24 @@ export default function App() {
                 className={`cat-tab ${demoTab === 'iq3' ? 'active' : ''}`}
                 onClick={() => setDemoTab('iq3')}
               >
-                RTX 3090 SVG (1.0×)
+                RTX 3090 (1.0×)
+              </button>
+              <button
+                type="button"
+                aria-pressed={demoTab === 'ui'}
+                className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
+                onClick={() => setDemoTab('ui')}
+              >
+                Local Chat UI (1.0×)
               </button>
             </div>
           </div>
 
           <div className="demo-frame">
-            {demoTab === 'opencode' && (
+            {demoTab === 'twoline' && (
               <video
-                key="opencode"
-                src="/demos/qwen4_fast_opencode_demo.mp4"
-                poster="/demos/opencode_pelican_poster.png"
+                key="twoline"
+                src="/demos/qwen4_fast_3090_twoline_demo.mp4"
                 autoPlay={!prefersReducedMotion}
                 muted
                 loop={!prefersReducedMotion}
@@ -863,8 +862,8 @@ export default function App() {
           </div>
 
           <p className="cmd-caption">
-            {demoTab === 'opencode' &&
-              'Real end-to-end capture on 1× RTX 3090 running that exact 1-line install (prebuilt v0.3.0 SHA-256 verified binary + hf_xet weight download sped up with badges), launching OpenCode, and writing a 328-line animated pelican boardwalk app in one tool call (5,155 tok @ 274.4 tok/s, 4.04× accept).'}
+            {demoTab === 'twoline' &&
+              'Real end-to-end capture on 1× RTX 3090 running those exact two lines (download & compile sped up with live badges), cutting straight into 1.0× real-time browser chat streaming 2,743 tokens at 279 tok/s (Thinking ON).'}
             {demoTab === 'fp6' &&
               'Unedited 1.0× real-time capture on 1× RTX 5090 (--fp6, exact BF16 lm_head, lossless BF16 KV): 9,379 tokens in 12.2 s at 768 tok/s.'}
             {demoTab === 'iq3' &&
