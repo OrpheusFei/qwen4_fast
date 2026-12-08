@@ -1,0 +1,7 @@
+Tokenizer loaded. Stop IDs: [248044, 248046]
+
+[HumanEval-164] Running FP6_EXACT (--fp6 --model /root/models_hf/nvfp4/qwen4_gpu.q4b --dflash /root/models_hf/nvfp4/dflash2.q4b --ple-dir /root/models_hf/nvfp4/ple_fp8) ...
+  => FP6_EXACT: pass@1 = 149/164 (90.85%) | exact_vs_ref = 164/164 | avg_tps = 838.1 tok/s (avg_accept=6.971, wall=60.8s)
+
+[HumanEval-164] Running FP4_TURBO (--fp4 --model /root/models_hf/nvfp4/qwen4_gpu.q4b --dflash /root/models_hf/nvfp4/dflash2.q4b --ple-dir /root/models_hf/nvfp4/ple_fp8) ...
+  => FP4_TURBO: pass@1 = 148/164 (90.24%) | exact_vs_ref = 46/164 | avg_tps = 905.5 tok/s (avg_accept=6.979, wall=65.7s)

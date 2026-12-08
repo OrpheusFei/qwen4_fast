@@ -1,0 +1,7 @@
+GPU: NVIDIA GeForce RTX 3080 Ti (sm_86, 80 SMs, 11.76 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (1.78 GiB raw + 0.00 GiB s8tc_packed) in 1.76s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+
+STDERR:
+CUDA ERROR csrc/engine_iq.cu:898: invalid argument

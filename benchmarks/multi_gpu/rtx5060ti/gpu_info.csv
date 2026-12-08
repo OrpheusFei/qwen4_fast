@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA GeForce RTX 5060 Ti, 16311 MiB, 12.0, 595.112.07, 150.00 W

@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA GeForce RTX 4080, 16376 MiB, 8.9, 595.99.02, 320.00 W

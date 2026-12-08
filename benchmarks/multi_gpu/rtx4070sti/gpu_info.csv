@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA GeForce RTX 4070 Ti SUPER, 16376 MiB, 8.9, 595.91.07, 265.00 W

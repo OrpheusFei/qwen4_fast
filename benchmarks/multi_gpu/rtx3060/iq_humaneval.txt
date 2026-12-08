@@ -1,0 +1,4 @@
+Tokenizer loaded. Stop IDs: [248044, 248046]
+
+[HumanEval-164] Running IQ3_3090_W4 (--model /root/models/qwen4_iq3xxs.q4iq --ple-gguf /root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf --dflash /root/models/dflash2_q4.q4iq --max-seq 8192 --kv bf16 --kv int8 --expert-profile /root/qwen4_fast/profiles/expert_profile_q4ep.bin) ...
+  => IQ3_3090_W4: pass@1 = 150/164 (91.46%) | exact_vs_ref = 164/164 | avg_tps = 177.9 tok/s (avg_accept=7.214, wall=233.2s)

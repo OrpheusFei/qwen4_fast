@@ -1,0 +1,11 @@
+GPU: NVIDIA GeForce RTX 4080 (sm_89, 76 SMs, 15.56 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.86 GiB s8tc_packed) in 14.99s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 49.43s
+Experts resident: 10240/10240 (100.0% VRAM = 11.28 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 58.78s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 14.92 / 15.56 GiB (0.64 GiB free)
+CUDA Graphs captured (T=1..16 dense+sparse, pf_chunk=512, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (57719 tokens) ===
+[DFLASH2] 48 tokens | 169.4 tok/s | avg_accept=2.238 | prefill=6387.6 tok/s (ttft=9.036s) | first 16 ids: 40 2688 524 2858 310 1438 440 421 13 561 11173 1414 321 22151 328 48929
+ALL_DFLASH2_IDS:40,2688,524,2858,310,1438,440,421,13,561,11173,1414,321,22151,328,48929,1433,1,4833,5995,310,1236,728,12771,264,3050,1324,430,413,424,998,264,22038,38875,466,1970,13,353,599,874,1560,310,9845,421,3591,11,321,7984

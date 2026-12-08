@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA RTX A6000, 49140 MiB, 8.6, 595.112.07, 300.00 W

@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA GeForce RTX 3090, 24576 MiB, 8.6, 580.65.06, 330.00 W

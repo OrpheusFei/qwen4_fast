@@ -1,0 +1,19 @@
+GPU: NVIDIA GeForce RTX 4090 (sm_89, 128 SMs, 23.52 GiB VRAM)
+Loaded dense weights (1.15 GiB raw + 1.86 GiB s8tc_packed + 0.27 GiB DF2-Q4 LM) in 2.59s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 16.93s
+Experts resident: 10240/10240 (100.0% VRAM = 11.28 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 9.63s
+Ready! max_seq=16384 (BF16 KV, QSA-Top2048 INT8-TC) | VRAM used: 16.63 / 23.52 GiB (6.89 GiB free)
+CUDA Graphs captured (T=1..128 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+  [PROFILE] T=1 dense (graph)     : 5.101 ms
+  [PROFILE] T=8 verify (graph)    : 7.268 ms
+  [PROFILE] T=16 verify (graph)   : 10.500 ms
+  [PROFILE] T=32 verify (graph)   : 13.550 ms
+  [PROFILE] T=64 verify (graph)   : 20.305 ms
+  [PROFILE] T=128 verify (graph)  : 33.850 ms
+  [PROFILE] DFlash2 draft (graph) : 1.017 ms
+  [PROFILE] DF+Verify mega (graph): 8.707 ms
+  [PROFILE] commit(acc=5, graph)  : 0.347 ms
+=== PROMPT_IDX 0 (2048 tokens) ===
+[NOSPEC]  16 tokens | 174.9 tok/s | prefill=12068.8 tok/s (ttft=0.170s) | first 16 ids: 6602 13 733 4098 5638 20459 11 3165 95085 8132 24546 9626 27224 539 21640 286
+ALL_NOSPEC_IDS:6602,13,733,4098,5638,20459,11,3165,95085,8132,24546,9626,27224,539,21640,286

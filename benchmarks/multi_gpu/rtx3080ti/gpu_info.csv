@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA GeForce RTX 3080 Ti, 12288 MiB, 8.6, 550.144.03, 275.00 W

@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA GeForce RTX 3060, 12288 MiB, 8.6, 595.104.02, 120.00 W

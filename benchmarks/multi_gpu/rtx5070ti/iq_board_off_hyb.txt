@@ -1,0 +1,12 @@
+GPU: NVIDIA GeForce RTX 5070 Ti (sm_120, 70 SMs, 15.47 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.86 GiB s8tc_packed) in 0.72s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 2.90s
+Experts resident: 10240/10240 (100.0% VRAM = 11.28 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 2.81s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 14.80 / 15.47 GiB (0.67 GiB free)
+CUDA Graphs captured (T=1..16 dense+sparse, pf_chunk=512, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (36 tokens) ===
+
+STDERR:
+CUDA ERROR csrc/engine_iq.cu:1806: an illegal memory access was encountered

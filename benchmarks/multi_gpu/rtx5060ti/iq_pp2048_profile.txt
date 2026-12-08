@@ -1,0 +1,17 @@
+GPU: NVIDIA GeForce RTX 5060 Ti (sm_120, 36 SMs, 15.48 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.86 GiB s8tc_packed) in 1.46s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 10.08s
+Experts resident: 10240/10240 (100.0% VRAM = 11.28 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 10.07s
+Ready! max_seq=16384 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 14.19 / 15.48 GiB (1.28 GiB free)
+CUDA Graphs captured (T=1..16 dense+sparse, pf_chunk=512, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+  [PROFILE] T=1 dense (graph)     : 8.828 ms
+  [PROFILE] T=8 verify (graph)    : 12.551 ms
+  [PROFILE] T=16 verify (graph)   : 17.691 ms
+  [PROFILE] DFlash2 draft (graph) : 2.250 ms
+  [PROFILE] DF+Verify mega (graph): 17.033 ms
+  [PROFILE] commit(acc=5, graph)  : 0.646 ms
+=== PROMPT_IDX 0 (2048 tokens) ===
+[NOSPEC]  16 tokens | 106.4 tok/s | prefill=3543.2 tok/s (ttft=0.578s) | first 16 ids: 6602 13 733 4098 5638 20459 11 3165 95085 8132 24546 9626 27224 539 21640 286
+ALL_NOSPEC_IDS:6602,13,733,4098,5638,20459,11,3165,95085,8132,24546,9626,27224,539,21640,286

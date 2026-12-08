@@ -6,6 +6,7 @@
 !profiles/expert_profile_q4ep.bin
 qwen4_fast
 qwen4_fast_iq
+qwen4_fast_metal
 *.o
 *.so
 __pycache__/
@@ -15,3 +16,6 @@ __pycache__/
 *secret*
 reference/
 models/
+web/node_modules/
+web/dist/
+web/.vercel/

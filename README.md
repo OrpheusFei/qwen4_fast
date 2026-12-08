@@ -1,27 +1,71 @@
 # `qwen4_fast`
 
-**Zero-Python C++17 + CUDA inference engine for `Qwen4-35B-A3B` + `DFlash2`** across **RTX 5090 (32 GB)**, **RTX 3090 (24 GB)**, and **12–16 GB Ada (`sm_89`)** — with **100% `0`-token diff speculative parity** and up to **1,000,000-token (1M) context** on a single GPU.
+**Zero-Python C++17 + CUDA inference engine for `Qwen4-35B-A3B` + `DFlash2`** — **4.0×–6.5× faster** than stock `llama.cpp` (`-ngl 99`) on 16–48 GB GPUs and **7×–30×+ faster** on 12 GB home cards, with **100% `0`-diff speculative parity** and up to **1M context** on a single GPU.
+
+**Interactive Benchmarks & GPU Picker:** [qwen4-fast.vercel.app](https://qwen4-fast.vercel.app) · **Single-Repo Weights (Apache-2.0):** [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast) · **Apple Silicon Metal Spec:** [`MAC_METAL_SPEC.md`](MAC_METAL_SPEC.md)
 
 ---
 
-## GPU Performance at a Glance
+## Home Consumer GPUs (12 Real Cards · `tok/s`)
 
-All numbers below are directly measured on real hardware (`temp=0`, deterministic greedy, single-stream, **100% `0`-token diff** between Raw `T=1` and Speculative decode). Raw logs are in [`benchmarks/`](benchmarks/).
+Directly measured on real hardware (`temp=0`, deterministic greedy, single-stream, **100% `0`-diff** speculative parity). Stock `llama.cpp` (`aa16847`) compiled & run on the **exact same GPU** (`GSQ-RCO-IQ3_XXS`, `-fa 1`, `-ngl 99` on ≥16 GB, max fitting `-ngl 30` on 12 GB). Raw logs in [`benchmarks/multi_gpu/`](benchmarks/multi_gpu/).
 
-| GPU | Highest Quant | VRAM *(Experts)* | Raw `T=1` | Avg Output | Avg Prefill | Peak Output | Max Ctx |
-|---|---|---|---:|---:|---:|---:|---:|
-| **RTX 5090** *(32 GB, `--fp6`)* | `NVFP4`+`MXFP6`+`BF16` head | `28.5 GiB` *(100%)* | `342 tok/s` | **`1,355 tok/s`** | **`14,692 tok/s`** | **`1,568 tok/s`** | `256K` FP8 |
-| **RTX 5090** *(32 GB, `--fp4`)* | `NVFP4` | `27.9 GiB` *(100%)* | `382 tok/s` | **`1,481 tok/s`** | **`15,903 tok/s`** | **`1,679 tok/s`** | `1M` INT4 |
-| **RTX 3090** *(24 GB)* | `IQ3_XXS` *(`Q6_K` head)* | `17.5 GiB` *(100%)* | `162 tok/s` | **`564 tok/s`** | **`4,941 tok/s`** | **`1,042 tok/s`** | `1M` INT4 |
-| **RTX 2000 Ada** *(16 GB, 70 W)* | `IQ3_XXS` | `14.3 GiB` *(100%)* | `70 tok/s` | **`137 tok/s`** | **`422 tok/s`** | **`221 tok/s`** | `64K` INT8 |
-| **RTX 2000 Ada** *(12 GB cap)* | `IQ3_XXS` | `11.6 GiB` *(77%)* | `59 tok/s` | **`111 tok/s`** | **`579 tok/s`** | **`189 tok/s`** | `256K` INT4 |
-| **RTX 3090** *(12 GB cap)* | `IQ3_XXS` | `11.6 GiB` *(76%)* | `151 tok/s` | **`244 tok/s`** | **`767 tok/s`** | **`388 tok/s`** | `256K` INT4 |
+| GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | Bench ~ |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | 18,321 | **6.5×** | ~Cerebras API | ~Gemini Flash (`90%` HE) |
+| **RTX 5090** (`--fp6`) | 32 GB | `MXFP6` | 346 | **1,371** | 1,633 | 16,901 | **6.0×** | ~Cerebras API | ~Gemini Flash (`91%` HE) |
+| **RTX 4090** | 24 GB | `IQ3_XXS` | 178 | **780** | 1,230 | 12,069 | **5.2×** | ~Groq LPU | ~Flash-Lite / Haiku (`90.2%`) |
+| **RTX 5080** | 16 GB | `IQ3_XXS` | 156 | **653** | 826 | 7,403 | **4.0×** | ~2–3× Gemini Flash | ~Flash-Lite / Haiku (`90.9%`) |
+| **RTX 5070 Ti** | 16 GB | `IQ3_XXS` | 152 | **617** | 770 | 6,725 | **4.1×** | ~2–3× Gemini Flash | ~Flash-Lite / Haiku (`92.1%`) |
+| **RTX 4080** | 16 GB | `IQ3_XXS` | 151 | **615** | 780 | 6,974 | **5.5×\*** | ~2–3× Gemini Flash | ~Flash-Lite / Haiku (`89.6%`) |
+| **RTX 4070 Ti SUPER** | 16 GB | `IQ3_XXS` | 147 | **587** | 742 | 6,119 | **4.3×** | ~2–3× Gemini Flash | ~Flash-Lite / Haiku (`89.6%`) |
+| **RTX 3090** | 24 GB | `IQ3_XXS` | 162 | **564** | 1,042 | 5,444 | **4.3×** | ~2–3× Gemini Flash | ~Flash-Lite / Haiku (`90.9%`) |
+| **RTX 5060 Ti** | 16 GB | `IQ3_XXS` | 106 | **402** | 490 | 3,543 | **4.2×** | ~Gemini Flash | ~Flash-Lite / Haiku (`89.0%`) |
+| **RTX 3080 Ti** | 12 GB | `IQ3_XXS` | 114 | **307** | 364 | 1,421 | **30.7×** | ~Gemini Flash | ~Flash-Lite / Haiku (`91.5%`) |
+| **RTX 4070 Ti** | 12 GB | `IQ3_XXS` | 64 | **285** | 352 | 1,072 | **3.5× PF\*** | ~Gemini Flash | ~Flash-Lite / Haiku (`90.9%`) |
+| **RTX 5070** | 12 GB | `IQ3_XXS` | 65 | **221** | 274 | 1,219 | **7.0×** | ~Haiku 4.5 / 5.5 | ~Flash-Lite / Haiku (`92.7%`) |
+| **RTX 3060** | 12 GB | `IQ3_XXS` | 55 | **178** | 203 | 811 | **155×\*** | ~Haiku 4.5 / 5.5 | ~Flash-Lite / Haiku (`91.5%`) |
 
-> **Notes:**
-> - **Quant & VRAM:** `--fp6` (`94.51%` HE-164, `98.5%` GSM8K) is **RTX 5090 (32 GB) only**. **RTX 3090 (24 GB)** and **12–16 GB Ada** run `GSQ-RCO-IQ3_XXS` (`90.85%` HE-164, `98.0%` GSM8K). On 16–32 GB GPUs, **100% (`10,240/10,240`) of MoE experts** stay in VRAM (`17.5 GiB` @ 64K BF16 → `21.4 GiB` @ 1M INT4 on 3090). On *all* GPUs, Qwen4's **PLE n-gram lookup table** (`20.5 GB` FP8 on 5090, `10.7 GiB` `IQ4_NL` on 3090/Ada) sits in pinned host RAM via zero-copy UVA PCIe.
-> - **Speed metrics (100% `0`-diff bit-exact to Raw `T=1`):** `Avg Output` = DFlash2 HumanEval-164 avg on 5090/3090 (`913`/`956` 5-task on 5090; `382` 4-task on 3090) and 4-task avg on Ada/12 GB cap. `Avg Prefill` = `2K–260K` avg on 5090, `2K–240K` avg on 3090 (`5,337` @ `2K`), `64K` needle (`579`) / short-prompt avg (`422`–`767`) on Ada & 12 GB cap. `Peak Output` = HE-164 peak on 5090, Hybrid `T≤128` 220-line edit on 3090 (`640` DF2 HE-164), and Hybrid/DF2 edit on Ada.
-> - **RTX 4070 / 4070 Super / 4070 Ti (`12 GB`, `sm_89`, `504 GB/s`):** Runs the exact same `sm_89` binary and `11.63 GiB` layout as the two 12 GB-capped rows (`~110–125` raw / `~170–200` Code / `~290–340` Edit). **RTX 4070 Ti Super (`16 GB`)** fits `100%` of experts in `14.25 GiB`.
-> - **Scope:** Built for **single-stream lowest latency** (`0 → 1M` context on one GPU). For high-concurrency serving, use **vLLM** or **SGLang**.
+## Workstation & Datacenter GPUs (4 Real Cards · `tok/s`)
+
+| GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | Bench ~ |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| **RTX PRO 4500 Blackwell** (`--fp4`) | 32 GB | `NVFP4` | 247 | **906** | 1,051 | 9,022 | **5.8×** | ~Groq LPU | ~Gemini Flash (`90%` HE) |
+| **RTX PRO 4500 Blackwell** (`--fp6`) | 32 GB | `MXFP6` | 217 | **838** | 1,000 | 8,239 | **5.4×** | ~Groq LPU | ~Gemini Flash (`91%` HE) |
+| **NVIDIA L40S** | 48 GB | `IQ3_XXS` | 150 | **655** | 1,085 | 11,646 | **4.5×** | ~2–3× Gemini Flash | ~Flash-Lite / Haiku (`90.9%`) |
+| **RTX A6000** | 48 GB | `IQ3_XXS` | 134 | **528** | 629 | 5,360 | **4.4×** | ~2–3× Gemini Flash | ~Flash-Lite / Haiku (`91.5%`) |
+| **RTX 2000 Ada** (70W) | 16 GB | `IQ3_XXS` | 70 | **137** | 221 | 579 | — | ~Sonnet 4.5 / GPT-5 | ~Flash-Lite / Haiku (IQ3) |
+
+**Methodology & Transparency Notes:**
+- **Hardware disclosure:** On all GPUs ≥16 GB, **100% (`10,240/10,240`) of MoE experts** stay in VRAM (`14.2–17.6 GiB` for `IQ3_XXS`, `27.9–28.5 GiB` for `NVFP4`/`MXFP6`). On 12 GB cards, the top **77–78% hottest experts** stay in `11.2 GiB` VRAM via `profiles/expert_profile_q4ep.bin` with the cold tail in zero-copy UVA host RAM. On *every* GPU, Qwen4's **PLE n-gram table** (`20.5 GB` FP8 on 32 GB Blackwell, `10.7 GiB` `IQ4_NL` on `IQ3_XXS`) sits in pinned host RAM over zero-copy UVA PCIe.
+- **Host caveats (`*`):** On 12 GB cards, stock `llama.cpp` OOMs at `-ngl 99` and `-ngl 34`, forcing `-ngl 30` (10 CPU layers), which depends heavily on host CPU speed (`31.4 tok/s` on RTX 5070's i5-14500HX vs `10.0` on 3080 Ti, `1.15` on 3060's Xeon E5-2696 v3, and `<0.6` timeout on 4070 Ti's Xeon E5-2673 v4 — `3.5×` shown for 4070 Ti is `pp2048` prefill). The Vast.ai RTX 4080 host had a bandwidth-limited PCIe slot (`~190 MB/s` DMA) that slowed `llama.cpp` (`112.1 tg` / `549 pp`), while `qwen4_fast` stayed at `615` avg / `6,974` PF with 100% experts in VRAM.
+- **Cloud API comparisons (`Speed ~` / `Bench ~`):** `Speed ~` maps our measured `Avg Out` (`HumanEval-164` DFlash2 avg) to typical single-stream cloud API ranges (Sonnet 4.5 / GPT-5 ~80–140, Haiku 4.5/5.5 ~150–200, Gemini Flash ~250–350, Groq LPU ~700–900, Cerebras ~1,000–2,000+ tok/s). `Bench ~` reflects `Qwen4-35B-A3B`'s published capability tier (Artificial Analysis Intelligence Index v5 = 25, leading its 3B-active open-weight class; strong coding/math at `89%–93%` HE-164 and `98%` GSM8K, below flagship Sonnet 5.5 / Fable 5.2 / Opus).
+
+<details>
+<summary><b>Full Head-to-Head Stock <code>llama.cpp</code> Baseline Receipts &amp; Raw Log Links (All 16 GPUs)</b></summary>
+
+| GPU | `llama.cpp` `-ngl` | `llama.cpp` `tg256` | `llama.cpp` `pp2048` | `qwen4_fast` Avg | `qwen4_fast` PF | HE-164 `pass@1` | Parity | Raw Logs |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| RTX 5090 (`--fp4`) | 99 | 228.9 | 9,313 | **1,480.4** | 18,321 | 148/164 (90.2%) | 10/10 0-Diff | [`rtx5090`](benchmarks/multi_gpu/rtx5090) |
+| RTX 5090 (`--fp6`) | 99 | 228.9 | 9,313 | **1,370.9** | 16,901 | 149/164 (90.9%) | 164/164 0-Diff | [`rtx5090`](benchmarks/multi_gpu/rtx5090) |
+| RTX PRO 4500 (`--fp4`) | 99 | 156.4 | 4,751 | **905.5** | 9,022 | 148/164 (90.2%) | 10/10 0-Diff | [`pro4500`](benchmarks/multi_gpu/pro4500) |
+| RTX PRO 4500 (`--fp6`) | 99 | 156.4 | 4,751 | **838.1** | 8,239 | 149/164 (90.9%) | 164/164 0-Diff | [`pro4500`](benchmarks/multi_gpu/pro4500) |
+| RTX 4090 | 99 | 151.3 | 4,695 | **779.9** | 12,069 | 148/164 (90.2%) | 164/164 0-Diff | [`rtx4090`](benchmarks/multi_gpu/rtx4090) |
+| RTX 5080 | 99 | 161.1 | 5,702 | **652.6** | 7,403 | 149/164 (90.9%) | 164/164 0-Diff | [`rtx5080`](benchmarks/multi_gpu/rtx5080) |
+| RTX 5070 Ti | 99 | 149.9 | 5,412 | **616.8** | 6,725 | 151/164 (92.1%) | 164/164 0-Diff | [`rtx5070ti`](benchmarks/multi_gpu/rtx5070ti) |
+| RTX 4080\* | 99 | 112.1 | 549 | **614.8** | 6,974 | 147/164 (89.6%) | 164/164 0-Diff | [`rtx4080`](benchmarks/multi_gpu/rtx4080) |
+| RTX 4070 Ti SUPER | 99 | 135.2 | 5,407 | **587.4** | 6,119 | 147/164 (89.6%) | 164/164 0-Diff | [`rtx4070sti`](benchmarks/multi_gpu/rtx4070sti) |
+| RTX 3090 | 99 | 131.5 | 3,668 | **563.7** | 5,444 | 149/164 (90.9%) | 164/164 0-Diff | [`rtx3090`](benchmarks/multi_gpu/rtx3090) |
+| RTX 5060 Ti | 99 | 95.5 | 2,854 | **401.5** | 3,543 | 146/164 (89.0%) | 164/164 0-Diff | [`rtx5060ti`](benchmarks/multi_gpu/rtx5060ti) |
+| RTX 3080 Ti | 30 | 10.0 | 925 | **306.9** | 1,421 | 150/164 (91.5%) | 164/164 0-Diff | [`rtx3080ti`](benchmarks/multi_gpu/rtx3080ti) |
+| RTX 4070 Ti\* | 30 | <0.6 (timeout) | 304 | **284.7** | 1,072 | 149/164 (90.9%) | 164/164 0-Diff | [`rtx4070ti`](benchmarks/multi_gpu/rtx4070ti) |
+| RTX 5070 | 30 | 31.4 | 1,157 | **220.8** | 1,219 | 152/164 (92.7%) | 164/164 0-Diff | [`rtx5070`](benchmarks/multi_gpu/rtx5070) |
+| RTX 3060\* | 30 | 1.15 | 341 | **177.9** | 811 | 150/164 (91.5%) | 164/164 0-Diff | [`rtx3060`](benchmarks/multi_gpu/rtx3060) |
+| NVIDIA L40S | 99 | 144.0 | 4,034 | **654.9** | 11,646 | 149/164 (90.9%) | 164/164 0-Diff | [`l40s`](benchmarks/multi_gpu/l40s) |
+| RTX A6000 | 99 | 120.1 | 3,196 | **528.0** | 5,360 | 150/164 (91.5%) | 164/164 0-Diff | [`a6000`](benchmarks/multi_gpu/a6000) |
+| RTX 2000 Ada (70W) | — | — | — | **137.0** | 579 | — | 4/4 0-Diff | [`sm89`](benchmarks/sm89) |
+
+</details>
 
 ---
 
@@ -61,21 +105,24 @@ Reasons through `<think>` and streams an 11 KB self-contained animated SVG with 
 
 ---
 
-## Quickstart (One Command · Single Hugging Face Repo)
+## Quickstart (2 Lines · Single Hugging Face Repo)
 
-All pre-packed weights (`nvfp4/` for RTX 5090, `iq3_xxs/` for RTX 3090 / 4070 / Ada, plus `tokenizer-compat/`) are hosted in a **single Hugging Face repo**: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)** — no manual packing and no PyTorch install required.
+All pre-packed weights (`nvfp4/` for 32 GB+ Blackwell, `iq3_xxs/` for 12–48 GB GPUs, plus `tokenizer-compat/`) live in one Apache-2.0 Hugging Face repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)** — no PyTorch and no manual weight packing.
 
 ```bash
 git clone https://github.com/chenwainuo/qwen4_fast && cd qwen4_fast
 bash deploy.sh
 ```
 
-`deploy.sh` auto-detects your GPU VRAM & CUDA architecture via `nvidia-smi`, downloads only the matching folder (`nvfp4/` or `iq3_xxs/`) + `tokenizer-compat/` into `./models`, compiles the native C++17/CUDA engine, enables `--expert-profile` automatically on 12 GB GPUs, and runs a `0`-diff speed + parity check.
+### Auto-Selected Settings by VRAM Tier
 
-| Single HF Repo Folder | Target GPUs | Download Size | Engine Binary |
-|---|---|---:|---|
-| [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast) → `nvfp4/` | **RTX 5090** *(32 GB, `sm_120a`, CUDA 12.8+)* | ~45 GB | `qwen4_fast` |
-| [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast) → `iq3_xxs/` | **RTX 3090** *(24 GB)* & **12–16 GB Ada** *(CUDA 12.x)* | ~25 GB | `qwen4_fast_iq` |
+| VRAM Tier | Example GPUs | Weight Folder | Disk Needed | Recommended Flags |
+|---|---|---|---:|---|
+| **32 GB+ Blackwell** | RTX 5090, RTX PRO 4500 | `nvfp4/` (`qwen4_fast`) | ~45 GB | `--fp6` *(exact)* or `--fp4` *(max speed)* · `--kv fp8` |
+| **24–48 GB** | RTX 3090, 4090, A6000, L40S | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `--kv bf16` (`≤64K`) or `--kv int4` (`1M`) · 100% VRAM |
+| **16 GB** | RTX 4070 Ti SUPER, 4080, 5060 Ti, 5070 Ti, 5080, 2000 Ada | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `--kv int8` · 100% experts in VRAM (`14.3 GiB`) |
+| **12 GB** | RTX 3060, 3080 Ti, 4070 Ti, 5070 | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `--kv int8 --expert-profile profiles/expert_profile_q4ep.bin` |
+| **Apple Silicon (WIP)** | M2 Pro 16 GB → M4 Ultra | `iq3_xxs/` (`qwen4_fast_metal`) | ~27 GB | See [`MAC_METAL_SPEC.md`](MAC_METAL_SPEC.md) (NVMe PLE + wired Metal) |
 
 <details>
 <summary><b>Manual Commands: 1M Context · Accuracy Suites · Building from Upstream HF Sources</b></summary>

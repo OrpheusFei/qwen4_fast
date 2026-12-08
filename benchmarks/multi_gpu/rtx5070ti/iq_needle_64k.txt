@@ -1,0 +1,11 @@
+GPU: NVIDIA GeForce RTX 5070 Ti (sm_120, 70 SMs, 15.47 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.86 GiB s8tc_packed) in 0.72s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 2.91s
+Experts resident: 10240/10240 (100.0% VRAM = 11.28 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 2.81s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 14.80 / 15.47 GiB (0.67 GiB free)
+CUDA Graphs captured (T=1..16 dense+sparse, pf_chunk=512, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (57719 tokens) ===
+[DFLASH2] 48 tokens | 191.2 tok/s | avg_accept=2.526 | prefill=6188.9 tok/s (ttft=9.326s) | first 16 ids: 40 2688 524 2858 310 1438 440 421 13 561 328 48929 5604 1324 1 557
+ALL_DFLASH2_IDS:40,2688,524,2858,310,1438,440,421,13,561,328,48929,5604,1324,1,557,20918,1083,264,6784,314,11173,1414,11,864,5686,1040,449,4621,310,615,728,310,12771,1142,264,3050,1324,430,413,424,998,264,22038,38875,466,1970,13

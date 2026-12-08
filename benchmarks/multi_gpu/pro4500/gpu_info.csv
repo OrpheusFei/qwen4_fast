@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA RTX PRO 4500 Blackwell, 32623 MiB, 12.0, 595.112.07, 200.00 W

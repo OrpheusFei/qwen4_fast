@@ -1,0 +1,10 @@
+GPU: NVIDIA RTX A6000 (sm_86, 84 SMs, 47.40 GiB VRAM)
+Loaded dense weights (1.15 GiB raw + 1.86 GiB s8tc_packed + 0.27 GiB DF2-Q4 LM) in 1.04s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 7.96s
+Experts resident: 10240/10240 (100.0% VRAM = 11.28 GiB, UVA RAM = 0.00 GiB, profile=round-robin) loaded in 2.64s
+Ready! max_seq=65536 (BF16 KV, QSA-Top2048 INT8-TC) | VRAM used: 17.47 / 47.40 GiB (29.94 GiB free)
+CUDA Graphs captured (T=1..128 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (57719 tokens) ===
+[DFLASH2] 48 tokens | 131.0 tok/s | avg_accept=2.174 | prefill=4926.0 tok/s (ttft=11.717s) | first 16 ids: 40 2688 524 2858 310 1438 440 421 13 561 11173 1414 321 22151 328 48929
+ALL_DFLASH2_IDS:40,2688,524,2858,310,1438,440,421,13,561,11173,1414,321,22151,328,48929,1433,1,4833,5995,310,35422,728,1083,91559,1928,353,12752,914,7440,466,1121,383,13,353,1459,914,599,866,21333,6337,314,264,328,7601,40937,1,22188

@@ -1,0 +1,2 @@
+name, memory.total [MiB], compute_cap, driver_version, power.limit [W]
+NVIDIA GeForce RTX 5070 Ti, 16303 MiB, 12.0, 595.104.02, 250.00 W

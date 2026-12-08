@@ -1,0 +1,16 @@
+GPU: NVIDIA GeForce RTX 4070 Ti (sm_89, 60 SMs, 11.60 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (1.78 GiB raw + 0.00 GiB s8tc_packed) in 4.08s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 26.01s
+Experts resident: 7880/10240 (77.0% VRAM = 8.65 GiB, UVA RAM = 2.63 GiB, profile=yes) loaded in 13.75s
+Ready! max_seq=16384 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 11.23 / 11.60 GiB (0.37 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=256, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+  [PROFILE] T=1 dense (graph)     : 9.232 ms
+  [PROFILE] T=8 verify (graph)    : 15.877 ms
+  [PROFILE] DFlash2 draft (graph) : 2.006 ms
+  [PROFILE] DF+Verify mega (graph): 58.737 ms
+  [PROFILE] commit(acc=5, graph)  : 0.572 ms
+=== PROMPT_IDX 0 (2048 tokens) ===
+[NOSPEC]  16 tokens | 61.6 tok/s | prefill=1072.5 tok/s (ttft=1.910s) | first 16 ids: 6602 13 733 4098 5638 20459 11 3165 95085 8132 24546 9626 27224 539 21640 286
+ALL_NOSPEC_IDS:6602,13,733,4098,5638,20459,11,3165,95085,8132,24546,9626,27224,539,21640,286

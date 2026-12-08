@@ -1,0 +1,6 @@
+>>> llama.cpp MTP [prose]
+error: invalid argument: --spec-type
+>>> llama.cpp MTP [code]
+error: invalid argument: --spec-type
+>>> llama.cpp MTP [json]
+error: invalid argument: --spec-type

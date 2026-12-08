@@ -1,0 +1,11 @@
+GPU: NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 11.63 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA pinned RAM (saves VRAM!)
+Loaded dense weights (1.78 GiB raw + 0.00 GiB s8tc_packed) in 1.91s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+Loaded PLE IQ4_NL table (10.73 GiB) into zero-copy UVA RAM in 9.22s
+Experts resident: 7528/10240 (73.5% VRAM = 8.25 GiB, UVA RAM = 3.02 GiB, profile=yes) loaded in 8.15s
+Ready! max_seq=65536 (INT8 KV, QSA-Top2048 INT8-TC) | VRAM used: 11.26 / 11.63 GiB (0.37 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=256, commit[1..8], DFlash2+Verify mega, df_vocab=248320)!
+=== PROMPT_IDX 0 (57719 tokens) ===
+[DFLASH2] 48 tokens | 27.2 tok/s | avg_accept=2.474 | prefill=583.4 tok/s (ttft=98.934s) | first 16 ids: 40 2688 524 2858 310 7440 421 13 2532 579 874 328 7601 40937 1 22188
+ALL_DFLASH2_IDS:40,2688,524,2858,310,7440,421,13,2532,579,874,328,7601,40937,1,22188,5604,1324,303,1004,10125,1892,421,1500,9434,22151,303,678,1876,11,524,2414,353,3766,466,628,9845,13,271,40,1459,914,599,866,3150,314,264,220
