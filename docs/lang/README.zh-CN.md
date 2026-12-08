@@ -2,9 +2,9 @@
 
 # `qwen4_fast`
 
-### 在你现有的硬件上，本地极速运行 Qwen4-35B-A3B。
+### 为你的机器原生编译的 Qwen4-35B-A3B。
 
-一行命令完成安装。原生 NVIDIA 与 Apple Silicon 引擎，兼顾速度与模型精度，几分钟内即可配合 OpenCode 开箱编码。
+一行命令即可为你的 NVIDIA 显卡或 Mac 安装原生引擎，兼顾速度与精度，并自动配置好 OpenCode。
 
 [![Release](https://img.shields.io/github/v/release/chenwainuo/qwen4_fast?label=release&color=0ea5e9)](https://github.com/chenwainuo/qwen4_fast/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](../../LICENSE)

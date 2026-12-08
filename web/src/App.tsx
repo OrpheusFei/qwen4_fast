@@ -790,9 +790,9 @@ export default function App() {
         <>
         <section className="hero">
           <HeroHorizon />
-          <h1>Fast local Qwen4-35B-A3B on the hardware you already own.</h1>
+          <h1>Qwen4-35B-A3B, compiled for your machine.</h1>
           <p className="hero-lead">
-            One-line install. Native binaries for NVIDIA &amp; Apple Silicon, tuned for balanced speed and model fidelity — ready to code with OpenCode in minutes.
+            One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality and already set up in OpenCode.
           </p>
 
           <p className="eyebrow" aria-hidden="true">

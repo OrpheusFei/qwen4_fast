@@ -2,9 +2,9 @@
 
 # `qwen4_fast`
 
-### Fast local Qwen4-35B-A3B on the hardware you already own.
+### Qwen4-35B-A3B, compiled for your machine.
 
-One-line install. Native binaries for NVIDIA & Apple Silicon, tuned for balanced speed and model fidelity — ready to code with OpenCode in minutes.
+One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality and already set up in OpenCode.
 
 [![Release](https://img.shields.io/github/v/release/chenwainuo/qwen4_fast?label=release&color=0ea5e9)](https://github.com/chenwainuo/qwen4_fast/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](LICENSE)
