@@ -2,7 +2,9 @@
 
 # `qwen4_fast`
 
-**在现有消费级硬件上本地极速运行 `Qwen4-35B-A3B`：NVIDIA 显卡最高 1,480 tok/s，16 GB Apple Silicon Mac 达 56–70 tok/s，相比 `llama.cpp` 提速 4×–30× 且保证 100% `0`-diff 投机解码比特一致。**
+### 在你现有的硬件上，本地极速运行 Qwen4-35B-A3B。
+
+一行命令完成安装。原生 NVIDIA 与 Apple Silicon 引擎，兼顾速度与模型精度，几分钟内即可配合 OpenCode 开箱编码。
 
 [![Release](https://img.shields.io/github/v/release/chenwainuo/qwen4_fast?label=release&color=0ea5e9)](https://github.com/chenwainuo/qwen4_fast/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](../../LICENSE)

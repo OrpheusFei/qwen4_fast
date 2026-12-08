@@ -4,7 +4,7 @@
 
 ### Fast local Qwen4-35B-A3B on the hardware you already own.
 
-Up to **1,480 tok/s** on NVIDIA GPUs and **56–70 tok/s** on 16 GB Apple Silicon Macs — **4×–30× faster than `llama.cpp`** with bit-exact `0`-diff speculative decoding.
+One-line install. Native binaries for NVIDIA & Apple Silicon, tuned for balanced speed and model fidelity — ready to code with OpenCode in minutes.
 
 [![Release](https://img.shields.io/github/v/release/chenwainuo/qwen4_fast?label=release&color=0ea5e9)](https://github.com/chenwainuo/qwen4_fast/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](LICENSE)
