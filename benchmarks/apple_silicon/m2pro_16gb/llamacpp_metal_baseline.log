@@ -1,0 +1,794 @@
+=== llama.cpp Metal Baseline (Apple M2 Pro 16 GB, macOS 26.2 25C56) ===
+llama.cpp commit: 9ccc71b78a268bc8173b8d690f41b91ef5f63da5
+--- vm_stat before ---
+Pageouts:                              18469911.
+Swapouts:                             200805430.
+--- TEST 1: -ngl 99 -fa 1 -p 2048 -n 256 -r 1 ---
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 7.196 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 1.376 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 8.599 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 7.152 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 9.256 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.838 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 1.376 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 13.276 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.837 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 1.375 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 7.151 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 7.151 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 1.736 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 13.993 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 9.540 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 11.718 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 3.491 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 12.755 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 2.682 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 10.568 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 7.148 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 9.374 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 2.968 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 7.146 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 7.146 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 9.338 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 10.566 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 7.208 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 10.565 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 9.410 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 1.749 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 7.145 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 2.980 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 7.229 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 7.145 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 9.269 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 7.192 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 8.609 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 8.696 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 13.996 sec (max single = 13.993 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+ggml_metal_synchronize: error: command buffer 14 failed with status 5
+error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+ggml_metal_graph_compute: backend is in error state from a previous command buffer failure - recreate the backend to recover
+graph_compute: ggml_backend_sched_graph_compute_async failed with error -1
+process_ubatch: failed to compute graph, compute status: -1
+test_prompt: failed to decode prompt batch, res = -3
+llama_bench: error: failed to run prompt warmup
+| model                          |       size |     params | backend    | threads |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --: | --------------: | -------------------: |
+EXIT=1
+--- vm_stat after ngl 99 ---
+Pageouts:                              18470295.
+Swapouts:                             200946422.
+
+
+=== TEST: -ngl 34 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18470560.
+Swapouts:                             200946422.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.001 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.002 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.002 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.005 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.011 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.002 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.002 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.002 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.009 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.009 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.012 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.005 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.010 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.003 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.017 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.004 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.002 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.001 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.017 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.001 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.001 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.001 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.018 sec (max single = 0.017 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         23.68 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |           tg256 |          1.12 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18484736.
+Swapouts:                             205583641.
+
+=== TEST: -ngl 30 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18484736.
+Swapouts:                             205583641.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.109 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.075 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.026 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.114 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.156 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.015 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.138 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.108 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.018 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.006 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.117 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.067 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.141 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.041 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.205 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.175 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.220 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.154 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.189 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.136 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.096 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.114 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.104 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.013 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.019 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.060 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.130 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.095 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.120 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.160 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.088 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.160 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.173 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.160 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.055 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.089 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.088 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.056 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.054 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.220 sec (max single = 0.220 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         35.22 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |           tg256 |          2.58 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18494962.
+Swapouts:                             206737583.
+
+=== TEST: -ngl 26 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18494962.
+Swapouts:                             206737583.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.013 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.046 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.183 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.174 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.021 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.191 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.027 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.017 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.024 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.005 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.011 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.226 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.186 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.170 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.098 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.080 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.242 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.043 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.059 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.123 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.148 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.038 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.057 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.219 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.219 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.183 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.176 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.174 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.234 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.179 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.176 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.184 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.218 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.184 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.179 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.183 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.144 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.179 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.147 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.243 sec (max single = 0.242 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         31.45 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |           tg256 |          3.18 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18500275.
+Swapouts:                             206993479.
+
+=== TEST: -ngl 20 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18500275.
+Swapouts:                             206993479.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.029 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.010 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.028 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.025 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.011 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.089 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.032 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.013 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.109 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.006 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.069 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.069 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.088 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.056 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.048 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.086 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.096 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.076 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.040 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.023 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.108 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.108 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.079 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.006 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.006 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.024 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.021 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.071 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.030 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.022 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.021 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.020 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.016 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.013 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.013 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.012 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.015 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.109 sec (max single = 0.109 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         27.00 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |           tg256 |          4.34 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18502601.
+Swapouts:                             207033843.
+
+=== TEST: -ngl 99 -ncmoe 20 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18502601.
+Swapouts:                             207033843.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.026 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.012 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.094 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.083 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.110 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.013 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.095 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.051 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.065 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.074 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.073 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.092 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.082 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.109 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.046 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.024 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.039 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.050 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.049 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.032 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.066 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.067 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.066 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.101 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.043 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.043 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.093 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.038 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.043 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.031 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.111 sec (max single = 0.110 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    |  n_cpu_moe | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ---------: | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |         20 |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         33.42 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |         20 |       8 |   q8_0 |   q8_0 |   1 |           tg256 |          6.29 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18505021.
+Swapouts:                             207088703.
+
+=== TEST: -ngl 99 -ncmoe 30 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18505021.
+Swapouts:                             207088703.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.011 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.137 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.108 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.012 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.126 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.054 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.129 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.043 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.068 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.034 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.033 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.076 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.041 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.025 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.091 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.105 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.053 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.124 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.025 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.018 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.010 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.009 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.061 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.006 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.005 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.058 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.057 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.041 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.040 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.011 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.039 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.026 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.026 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.026 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.137 sec (max single = 0.137 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    |  n_cpu_moe | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ---------: | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |         30 |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         25.52 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |         30 |       8 |   q8_0 |   q8_0 |   1 |           tg256 |          8.21 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18506997.
+Swapouts:                             207088703.
+
+=== TEST: -ngl 99 -ncmoe 40 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18506997.
+Swapouts:                             207088703.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.009 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.023 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.073 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.085 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.032 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.011 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.119 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.006 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.031 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.116 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.055 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.100 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.092 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.045 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.030 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.081 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.052 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.022 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.068 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.068 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.038 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.009 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.076 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.085 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.108 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.073 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.110 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.059 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.065 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.065 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.065 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.044 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.059 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.045 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.119 sec (max single = 0.119 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    |  n_cpu_moe | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ---------: | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |         40 |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         20.34 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |         40 |       8 |   q8_0 |   q8_0 |   1 |           tg256 |          7.58 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18520583.
+Swapouts:                             207088703.
+
+=== TEST: -ngl 99 -fitt 1024 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18520583.
+Swapouts:                             207088703.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.020 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.027 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.143 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.030 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.012 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.185 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.018 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.032 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.168 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.073 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.098 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.182 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.082 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.140 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.051 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.203 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.127 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.121 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.027 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.197 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.195 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.190 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.192 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.189 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.195 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.188 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.189 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.187 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.188 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.193 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.040 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.188 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.086 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.039 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.037 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.212 sec (max single = 0.203 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |       fitt |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | ---------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |       1024 |          pp2048 |         58.89 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |       1024 |           tg256 |          8.08 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18524597.
+Swapouts:                             207622047.
+
+=== TEST: -ngl 0 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048 -n 256 -r 1 ===
+Pageouts:                              18524597.
+Swapouts:                             207622047.
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.089 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.032 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.226 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.171 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.124 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.058 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.052 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.088 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.120 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.152 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.034 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.048 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.117 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.027 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.187 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.168 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.209 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.081 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.034 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.217 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.010 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.022 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.005 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.045 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.156 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.110 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.109 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.153 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.066 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.109 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.039 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.066 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.037 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.065 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.036 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.226 sec (max single = 0.226 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         76.01 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |           tg256 |         12.80 ± 0.00 |
+
+build: 9ccc71b (1)
+Pageouts:                              18526088.
+Swapouts:                             207638514.
+
+=== CHAMPION 1 (Best overall stock llama.cpp on 16GB): -ngl 0 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048,8192 -n 256 -r 3 ===
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.009 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.094 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.106 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.012 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.010 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.084 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.014 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.013 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.107 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.083 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.093 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.023 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.036 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.092 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.057 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.029 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.101 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.066 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.048 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.093 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.069 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.007 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.010 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.100 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.006 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.004 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.082 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.080 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.072 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.071 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.052 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.052 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.035 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.034 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.108 sec (max single = 0.107 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |          pp2048 |         65.86 ± 6.82 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |          pp8192 |         63.76 ± 7.15 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |           tg256 |         13.03 ± 0.82 |
+
+build: 9ccc71b (1)
+
+=== CHAMPION 2 (Best Metal auto-fit llama.cpp on 16GB): -ngl 99 -fitt 1024 -fa 1 -ctk q8_0 -ctv q8_0 -p 2048,8192 -n 256 -r 1 ===
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 0.057 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.092 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 0.078 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 0.040 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.025 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.104 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.049 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 0.026 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 0.059 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.056 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.091 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 0.023 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 0.058 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 0.067 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 0.074 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 0.033 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 0.056 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 0.048 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 0.110 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 0.102 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 0.090 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.067 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 0.038 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 0.023 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 0.038 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 0.057 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.009 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.023 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 0.008 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 0.067 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 0.018 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 0.032 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 0.087 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.088 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 0.024 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 0.087 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.018 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 0.018 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 0.018 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 0.111 sec (max single = 0.110 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M2 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple8  (1008)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 12713.12 MB
+| model                          |       size |     params | backend    | threads | type_k | type_v |  fa |       fitt |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | -----: | -----: | --: | ---------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |       1024 |          pp2048 |         59.45 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |       1024 |          pp8192 |         57.65 ± 0.00 |
+| qwen4exp 35B.A3B IQ3_XXS - 3.0625 bpw |  25.19 GiB |    56.38 B | MTL,BLAS   |       8 |   q8_0 |   q8_0 |   1 |       1024 |           tg256 |          8.38 ± 0.00 |
+
+build: 9ccc71b (1)
