@@ -31,11 +31,18 @@ const DAY2: [string, string][] = [
   ['qwen4 update', 'Check for or install latest prebuilt qwen4_fast release binaries'],
 ];
 
-type DemoKey = 'chat' | 'opencode' | 'fp6' | 'chatvid';
-type ShotKey = 'artifacts' | 'workspace' | 'light';
+type DemoKey = 'chat' | 'opencode' | 'fp6' | 'iq3';
+type ChatViewKey = 'video' | 'artifacts' | 'workspace' | 'light';
 
 const DEMO_TABS: { value: DemoKey; label: ReactNode }[] = [
-  { value: 'chat', label: 'Local Chat UI' },
+  {
+    value: 'chat',
+    label: (
+      <>
+        Local Chat UI <span className="seg-meta">1.0×</span>
+      </>
+    ),
+  },
   {
     value: 'opencode',
     label: (
@@ -53,16 +60,16 @@ const DEMO_TABS: { value: DemoKey; label: ReactNode }[] = [
     ),
   },
   {
-    value: 'chatvid',
+    value: 'iq3',
     label: (
       <>
-        RTX 3090 1.0× <span className="seg-meta">Chat UI</span>
+        RTX 3090 1.0× <span className="seg-meta">IQ3_XXS</span>
       </>
     ),
   },
 ];
 
-const SHOTS: Record<ShotKey, { src: string; alt: string; title: string }> = {
+const SHOTS: Record<Exclude<ChatViewKey, 'video'>, { src: string; alt: string; title: string }> = {
   artifacts: {
     src: '/demos/chat_ui_artifact_split.png',
     alt: 'qwen4_fast local chat UI in dark mode with web search citations and a live HTML artifact split pane',
@@ -83,10 +90,12 @@ const SHOTS: Record<ShotKey, { src: string; alt: string; title: string }> = {
 const DEMO_CAPTIONS: Record<DemoKey, ReactNode> = {
   chat: (
     <>
-      The built-in workspace served by <span className="mono">tools/serve.py</span> on{' '}
-      <span className="mono">127.0.0.1:8080</span>: projects, web search with citations, live HTML/SVG/Mermaid
-      artifacts, message branching, and a mobile PWA via <span className="mono">qwen4 --phone</span>. Screenshots
-      captured on 1× RTX 3090 (<span className="mono">IQ3_XXS</span>).
+      Unedited 1.0× real-time capture of the built-in browser workspace served by{' '}
+      <span className="mono">tools/serve.py</span> on <span className="mono">127.0.0.1:8080</span> (1× RTX 3090, Qwen4
+      sampling <span className="mono">temp=1.0 / top_p=0.95 / top_k=20</span>): <span className="mono">3,232</span>{' '}
+      tokens at <span className="mono">275.3 tok/s</span> (<span className="mono">3.77×</span> accept,{' '}
+      <span className="mono">225 ms</span> TTFT) — switch views to preview the upgraded Artifacts, Workspace, and Light
+      modes.
     </>
   ),
   opencode: (
@@ -103,12 +112,11 @@ const DEMO_CAPTIONS: Record<DemoKey, ReactNode> = {
       <span className="mono">12.2 s</span> at <span className="mono">768 tok/s</span>.
     </>
   ),
-  chatvid: (
+  iq3: (
     <>
-      Unedited 1.0× real-time capture of the built-in chat UI on 1× RTX 3090 (<span className="mono">IQ3_XXS</span>,
-      Qwen4 sampling <span className="mono">temp=1.0 / top_p=0.95 / top_k=20</span>):{' '}
-      <span className="mono">3,232</span> tokens at <span className="mono">275.3 tok/s</span> (
-      <span className="mono">3.77×</span> accept, <span className="mono">225 ms</span> TTFT).
+      Unedited 1.0× real-time capture on 1× RTX 3090 (<span className="mono">GSQ-RCO-IQ3_XXS</span>, 15.95 GiB VRAM,
+      Thinking ON): <span className="mono">7,214</span> tokens outputting an 11 KB animated SVG with 14 animations at{' '}
+      <span className="mono">244 tok/s</span>.
     </>
   ),
 };
@@ -398,9 +406,9 @@ function WindowChrome({ title, light, url = true }: { title: string; light?: boo
 
 function Showcase() {
   const [demo, setDemo] = useState<DemoKey>('chat');
-  const [shot, setShot] = useState<ShotKey>('artifacts');
+  const [chatView, setChatView] = useState<ChatViewKey>('video');
   const reduce = prefersReducedMotion();
-  const s = SHOTS[shot];
+  const s = chatView === 'video' ? null : SHOTS[chatView];
 
   return (
     <section className="showcase" aria-labelledby="showcase-heading">
@@ -412,32 +420,38 @@ function Showcase() {
       <div className={`stage stage-${demo}`}>
         <div className="stage-glow" aria-hidden="true" />
         {demo === 'chat' && (
-          <div className="stage-chat">
-            <figure className="win">
-              <WindowChrome title={s.title} light={shot === 'light'} />
-              <img
-                className="win-img"
-                src={s.src}
-                alt={s.alt}
-                width={1440}
-                height={900}
-                decoding="async"
-                fetchPriority="high"
+          <figure className="win">
+            <WindowChrome
+              title={s ? s.title : 'Local Chat UI · RTX 3090 · 1.0× real-time (275.3 tok/s)'}
+              light={chatView === 'light'}
+            />
+            {chatView === 'video' ? (
+              <video
+                key="chat-video"
+                className="win-media"
+                src="/demos/qwen4_fast_chat_ui_demo.mp4"
+                poster="/demos/local_chat_ui.png"
+                autoPlay={!reduce}
+                muted
+                loop={!reduce}
+                playsInline
+                controls
+                width={1280}
+                height={720}
               />
-            </figure>
-            <figure className="phone" aria-label="Mobile PWA">
-              <div className="phone-screen">
+            ) : (
+              s && (
                 <img
-                  src="/demos/chat_ui_mobile.png"
-                  alt="qwen4_fast chat UI as a 375px mobile PWA streaming at 275.3 tok/s"
-                  width={750}
-                  height={1624}
-                  loading="lazy"
+                  className="win-img"
+                  src={s.src}
+                  alt={s.alt}
+                  width={1440}
+                  height={900}
                   decoding="async"
                 />
-              </div>
-            </figure>
-          </div>
+              )
+            )}
+          </figure>
         )}
         {demo === 'opencode' && (
           <figure className="win">
@@ -470,22 +484,17 @@ function Showcase() {
             </div>
           </figure>
         )}
-        {demo === 'chatvid' && (
+        {demo === 'iq3' && (
           <figure className="win">
-            <WindowChrome title="Local Chat UI · RTX 3090 · 1.0×" />
-            <video
-              key="chatvid"
-              className="win-media"
-              src="/demos/qwen4_fast_chat_ui_demo.mp4"
-              poster="/demos/local_chat_ui.png"
-              autoPlay={!reduce}
-              muted
-              loop={!reduce}
-              playsInline
-              controls
-              width={1280}
-              height={720}
-            />
+            <WindowChrome title="RTX 3090 · GSQ-RCO-IQ3_XXS · Thinking ON · 1.0×" url={false} />
+            <div className="win-gif">
+              <img
+                src="/demos/pelican_beach_animated_rtx3090.gif"
+                alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
+                width={1000}
+                height={530}
+              />
+            </div>
           </figure>
         )}
       </div>
@@ -493,12 +502,13 @@ function Showcase() {
       <div className="stage-caption">
         {demo === 'chat' && (
           <Segmented
-            label="Chat UI screenshot"
+            label="Local Chat UI view"
             size="sm"
             className="shot-switch"
-            value={shot}
-            onChange={setShot}
+            value={chatView}
+            onChange={setChatView}
             options={[
+              { value: 'video', label: '1.0× Video' },
               { value: 'artifacts', label: 'Artifacts' },
               { value: 'workspace', label: 'Workspace' },
               { value: 'light', label: 'Light' },
