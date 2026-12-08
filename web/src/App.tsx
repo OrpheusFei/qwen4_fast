@@ -445,7 +445,7 @@ export default function App() {
                   <span className="bench-card-tag">UD-Q4_K_M</span>
                 </div>
                 <div className="bench-card-meta">
-                  <span className="mono">158/198</span> @ 345 tok/s · <span className="mono">--fp6</span>: 75.3% (<span className="mono">142/152 = 93.4%</span> non-truncated) @ 584 tok/s · Qwen BF16 ref: 86.9% (32K–64K avg@4)
+                  <span className="mono">158/198</span> @ 345 tok/s · <span className="mono">--fp6</span>: 75.3% (<span className="mono">142/152 = 93.4%</span> non-truncated) @ 584 tok/s · Matched 64K sampled avg@4 vs 86.9% BF16 running
                 </div>
               </div>
               <div className="bench-card">
@@ -506,17 +506,6 @@ export default function App() {
                   </thead>
                   <tbody>
                     <tr>
-                      <td className="dev mono">Qwen4-35B-A3B BF16 (Official ref)</td>
-                      <td className="num mono">86.9%*</td>
-                      <td className="num mono muted"><NA /></td>
-                      <td className="num mono muted"><NA /></td>
-                      <td className="num mono" aria-describedby="fn-he">
-                        92.7%<sup className="dagger">†</sup>
-                      </td>
-                      <td className="num mono">99.0%</td>
-                      <td className="num mono">PASS</td>
-                    </tr>
-                    <tr>
                       <td className="dev mono">NVFP4+MXFP6 (--fp6 · 32 GB)</td>
                       <td className="num mono">
                         <span className="v">75.3%</span>
@@ -562,10 +551,10 @@ export default function App() {
                 </table>
               </TableWrap>
               <p className="bench-foot">
-                *Qwen official GPQA 86.9% uses 32K–64K max tokens (sampled avg@4). Under our strict 8,192-token greedy cap, 46/198 questions on <span className="mono">--fp6</span> hit the 8K thinking limit; accuracy on the 152 completed answers is 142/152 (93.4%). 1M Needle PASS spans 2K–1M context. — = not measured.
+                All rows in this table use identical harnesses (strict 8,192-token greedy cap for GPQA/LCB/BFCL; Dec 8 <span className="mono">tokenizer-compat</span> harness for HE-164). Qwen&apos;s published BF16 GPQA ref (86.9%) uses a 32K–64K sampled <span className="mono">avg@4</span> protocol and is intentionally excluded from the 8K-cap column — under our 8K cap, 46/198 questions on <span className="mono">--fp6</span> hit the limit (142/152 = 93.4% on completed answers). Our matched 64K sampled <span className="mono">avg@4</span> eval is currently running on RTX 5090. 1M Needle PASS spans 2K–1M context. — = not measured.
               </p>
               <p id="fn-he" className="bench-foot">
-                † HumanEval-164 pass@1 from the canonical Dec 8 tokenizer-compat multi-GPU run (<span className="mono">benchmarks/multi_gpu/rtx5090</span>): <span className="mono">--fp6</span> 90.9% (149/164) @ 1,371 tok/s · <span className="mono">--fp4</span> 90.2% (148/164) @ 1,480 tok/s. BF16 92.7% is from the Wave 21 harness; no BF16 run exists on the canonical harness. That Wave 21 pre-<span className="mono">09e4962</span> ablation (<span className="mono">benchmarks/r4_final_acc_humaneval164.txt</span>) measured 94.5% (155/164) <span className="mono">--fp6</span> and 91.5% (150/164) <span className="mono">--fp4</span> against 92.7% (152/164) BF16. All headline tables use the canonical run, matching README.md and docs/BENCHMARKS.md.
+                † HumanEval-164 pass@1 above is from the canonical Dec 8 multi-GPU harness (<span className="mono">benchmarks/multi_gpu/rtx5090</span>): <span className="mono">--fp6</span> 90.9% (149/164) @ 1,371 tok/s · <span className="mono">--fp4</span> 90.2% (148/164) @ 1,480 tok/s. On the matched Wave 21 BF16-head ablation harness (<span className="mono">benchmarks/r4_final_acc_humaneval164.txt</span> vs <span className="mono">benchmarks/rtx5090_ablation_humaneval164.txt</span>), <span className="mono">--fp6</span> scored 94.5% (155/164) vs 92.7% (152/164) BF16-head ref, and GSM8K 98.5% (197/200) vs 98.5%–99.0% BF16-head ref. For strict apples-to-apples fidelity vs official uncompressed <span className="mono">Qwen/Qwen4-35B-A3B</span> BF16, see Dual-Track KL Divergence below.
               </p>
             </section>
 
