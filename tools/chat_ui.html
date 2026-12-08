@@ -17,140 +17,661 @@
       --border-hi: #2f2f37;
       --text: #f4f4f5;
       --text-2: #a1a1aa;
-      --muted: #686873;
+      --muted: #82828c;
+      --faint: #4a4a53;
       --accent: #10b981;
+      --err: #f87171;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
     }
     * { box-sizing: border-box; }
     html, body {
-      margin: 0; height: 100%; background: var(--bg); color: var(--text);
-      font-family: var(--sans); -webkit-font-smoothing: antialiased;
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
     }
-    body { display: flex; flex-direction: column; }
+    body {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+    }
 
     header {
       border-bottom: 1px solid var(--border);
-      padding: 0 20px; height: 54px; flex-shrink: 0;
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      height: calc(54px + env(safe-area-inset-top));
+      padding: env(safe-area-inset-top) max(20px, env(safe-area-inset-right)) 0 max(20px, env(safe-area-inset-left));
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
     }
-    .brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-    .brand-name { font-family: var(--mono); font-weight: 600; font-size: 0.94rem; letter-spacing: -0.02em; }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .brand-name {
+      font-family: var(--mono);
+      font-weight: 600;
+      font-size: 0.94rem;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+    }
     .brand-sub {
-      font-family: var(--mono); font-size: 0.75rem; color: var(--muted);
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .controls { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 26px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      white-space: nowrap;
+      font: 500 0.72rem/1 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text-2);
+    }
+    .pill[hidden] { display: none; }
+    .pill .live-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--faint);
+      flex-shrink: 0;
+    }
+    .pill.idle .live-dot { background: var(--accent); }
+    .pill.busy .live-dot {
+      background: var(--accent);
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+    .pill .tps { min-width: 10ch; text-align: right; }
+    .pill .ctx { min-width: 7ch; }
+    .sep { color: var(--faint); }
+
     .ctl-btn {
-      background: transparent; color: var(--text-2); border: 1px solid var(--border);
-      border-radius: 6px; padding: 5px 10px; font-size: 0.78rem; font-family: var(--sans);
-      cursor: pointer; transition: border-color 0.12s, color 0.12s, background 0.12s;
+      background: transparent;
+      color: var(--text-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      height: 28px;
+      padding: 0 10px;
+      font-size: 0.78rem;
+      font-family: var(--sans);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.12s, color 0.12s, background 0.12s;
     }
-    .ctl-btn:hover { border-color: var(--border-hi); color: var(--text); background: var(--surface); }
-    .ctl-btn.on { border-color: rgba(16,185,129,0.5); color: var(--accent); }
+    .ctl-btn:hover {
+      border-color: var(--border-hi);
+      color: var(--text);
+      background: var(--surface);
+    }
 
     main {
-      flex: 1; overflow-y: auto; padding: 28px 20px 18px;
-      display: flex; flex-direction: column;
+      flex: 1;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      min-width: 0;
+      padding: 28px 20px 18px;
+      display: flex;
+      flex-direction: column;
     }
     .thread {
-      width: 100%; max-width: 760px; margin: 0 auto;
-      display: flex; flex-direction: column; gap: 22px; flex: 1;
+      width: 100%;
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+      flex: 1;
     }
     .empty {
-      margin: auto; text-align: center; max-width: 440px; padding: 36px 0;
+      margin: auto;
+      text-align: center;
+      max-width: 440px;
+      padding: 36px 0;
     }
-    .empty h1 { margin: 0 0 8px; font-size: 1.35rem; font-weight: 600; letter-spacing: -0.025em; }
-    .empty p { margin: 0 0 20px; font-size: 0.9rem; color: var(--text-2); line-height: 1.55; }
-    .starters { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+    .empty h1 {
+      margin: 0 0 8px;
+      font-size: 1.35rem;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+    }
+    .empty p {
+      margin: 0 0 20px;
+      font-size: 0.9rem;
+      color: var(--text-2);
+      line-height: 1.55;
+    }
+    .empty code {
+      font-family: var(--mono);
+      font-size: 0.84em;
+      background: var(--surface-hi);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+    .starters {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+    }
     .starter {
-      background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
-      border-radius: 8px; padding: 7px 12px; font-size: 0.82rem; cursor: pointer;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.82rem;
+      cursor: pointer;
+      transition: border-color 0.12s, color 0.12s;
     }
     .starter:hover { border-color: var(--border-hi); color: var(--text); }
 
-    .msg { display: flex; flex-direction: column; gap: 6px; }
+    .msg { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
     .msg.user { align-items: flex-end; }
     .msg.assistant { align-items: flex-start; }
     .bubble-user {
-      background: var(--surface-hi); border: 1px solid var(--border);
-      border-radius: 12px; padding: 10px 14px; max-width: 82%;
-      font-size: 0.94rem; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+      background: var(--surface-hi);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      max-width: 82%;
+      font-size: 0.94rem;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
     .assistant-body {
-      width: 100%; font-size: 0.95rem; line-height: 1.65; color: var(--text); word-break: break-word;
+      width: 100%;
+      font-size: 0.95rem;
+      line-height: 1.65;
+      color: var(--text);
+      overflow-wrap: anywhere;
     }
     .assistant-body p { margin: 0 0 10px; }
     .assistant-body p:last-child { margin-bottom: 0; }
     .assistant-body code {
-      font-family: var(--mono); font-size: 0.84em; background: var(--surface-hi);
-      border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px;
+      font-family: var(--mono);
+      font-size: 0.84em;
+      background: var(--surface-hi);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
     }
     .code-wrap {
-      margin: 10px 0; background: #070709; border: 1px solid var(--border);
-      border-radius: 8px; overflow: hidden;
+      margin: 10px 0;
+      background: #070709;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
     }
     .code-top {
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 5px 10px; border-bottom: 1px solid var(--border);
-      font-family: var(--mono); font-size: 0.72rem; color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
     }
     .code-copy {
-      background: transparent; border: none; color: var(--text-2);
-      font-size: 0.72rem; cursor: pointer; padding: 2px 6px; border-radius: 4px;
+      background: transparent;
+      border: none;
+      color: var(--text-2);
+      font-size: 0.72rem;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 4px;
     }
     .code-copy:hover { color: var(--text); background: var(--surface-hi); }
     .code-wrap pre {
-      margin: 0; padding: 12px; overflow-x: auto;
-      font-family: var(--mono); font-size: 0.82rem; line-height: 1.5; color: #e4e4e7;
+      margin: 0;
+      padding: 12px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      line-height: 1.5;
+      color: #e4e4e7;
     }
     .code-wrap pre code { background: none; border: none; padding: 0; font-size: inherit; }
 
-    details.think-box {
-      width: 100%; border-left: 2px solid var(--border-hi); padding-left: 12px; margin-bottom: 6px;
+    .thought { width: 100%; margin: 0 0 4px; }
+    .thought summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      list-style: none;
+      font: 500 0.75rem/1.4 var(--mono);
+      color: var(--muted);
+      user-select: none;
     }
-    details.think-box summary {
-      cursor: pointer; list-style: none; font-size: 0.78rem; font-family: var(--mono);
-      color: var(--muted); user-select: none;
+    .thought summary::-webkit-details-marker { display: none; }
+    .thought summary:hover { color: var(--text-2); }
+    .t-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--faint);
+      flex-shrink: 0;
     }
-    details.think-box summary::-webkit-details-marker { display: none; }
-    details.think-box summary:hover { color: var(--text-2); }
-    .think-content {
-      margin-top: 6px; font-size: 0.84rem; line-height: 1.55; color: var(--text-2);
-      white-space: pre-wrap; word-break: break-word;
+    .thought.live .t-dot {
+      background: var(--accent);
+      animation: pulse 1.6s ease-in-out infinite;
     }
-    .meta-line {
-      font-family: var(--mono); font-size: 0.72rem; color: var(--muted);
+    .t-time { font-variant-numeric: tabular-nums; }
+    .thought-body {
+      margin-top: 6px;
+      max-height: 240px;
+      overflow-y: auto;
+      padding-left: 10px;
+      border-left: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.82rem;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
 
+    .caret {
+      display: inline-block;
+      width: 7px;
+      height: 1em;
+      vertical-align: -0.15em;
+      margin-left: 2px;
+      border-radius: 1px;
+      background: var(--text-2);
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+
+    .msg-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      margin-top: 4px;
+      font: 0.7rem/1.4 var(--mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
+
+    .err-box {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      background: rgba(248, 113, 113, 0.06);
+      color: var(--err);
+      font-size: 0.84rem;
+      line-height: 1.45;
+      max-width: 100%;
+    }
+    .retry-btn {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 6px;
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      background: transparent;
+      color: var(--text);
+      font: 500 0.74rem/1 var(--sans);
+      cursor: pointer;
+    }
+    .retry-btn:hover { background: rgba(248, 113, 113, 0.14); }
+
     footer {
-      border-top: 1px solid var(--border); padding: 14px 20px 18px; flex-shrink: 0;
+      border-top: 1px solid var(--border);
+      padding: 12px max(20px, env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+      flex-shrink: 0;
       background: var(--bg);
     }
+    .composer-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 760px;
+      margin: 0 auto;
+    }
     .composer {
-      width: 100%; max-width: 760px; margin: 0 auto;
-      display: flex; align-items: flex-end; gap: 10px;
-      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-      padding: 8px 10px 8px 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 10px 8px 14px;
+      transition: border-color 0.12s;
     }
     .composer:focus-within { border-color: var(--border-hi); }
     textarea {
-      flex: 1; background: transparent; border: none; outline: none; color: var(--text);
-      font-family: var(--sans); font-size: 0.94rem; line-height: 1.45;
-      resize: none; max-height: 180px; padding: 4px 0;
+      width: 100%;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 0.94rem;
+      line-height: 1.45;
+      resize: none;
+      max-height: 40dvh;
+      padding: 2px 0;
     }
     textarea::placeholder { color: var(--muted); }
+
+    .composer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .effort {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .effort-label {
+      font: 500 0.72rem/1 var(--mono);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .seg {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      min-width: 0;
+    }
+    .seg button {
+      height: 26px;
+      min-width: 44px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font: 500 0.75rem/1 var(--mono);
+      cursor: pointer;
+      transition: color 0.12s, background 0.12s;
+    }
+    .seg button:hover { color: var(--text-2); }
+    .seg button[aria-checked="true"] {
+      background: var(--surface-hi);
+      color: var(--text);
+      box-shadow: inset 0 0 0 1px var(--border-hi);
+    }
+
+    .bar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .icon-btn {
+      position: relative;
+      width: 32px;
+      height: 32px;
+      display: grid;
+      place-items: center;
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-2);
+      cursor: pointer;
+      transition: border-color 0.12s, color 0.12s, background 0.12s;
+    }
+    .icon-btn:hover,
+    .icon-btn[aria-expanded="true"] {
+      border-color: var(--border-hi);
+      color: var(--text);
+      background: var(--surface-hi);
+    }
+    .icon-btn .dot {
+      display: none;
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 2px var(--surface);
+    }
+    .icon-btn.custom .dot { display: block; }
+
     .send-btn {
-      background: var(--accent); color: #04160f; border: none; border-radius: 7px;
-      padding: 7px 14px; font-size: 0.84rem; font-weight: 600; cursor: pointer; flex-shrink: 0;
+      min-width: 64px;
+      height: 32px;
+      background: var(--accent);
+      color: #04160f;
+      border: none;
+      border-radius: 6px;
+      padding: 0 14px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: opacity 0.12s;
     }
     .send-btn:hover { opacity: 0.92; }
-    .send-btn.stop { background: var(--surface-hi); color: var(--text); border: 1px solid var(--border-hi); }
+    .send-btn.stop {
+      background: var(--surface-hi);
+      color: var(--text);
+      border: 1px solid var(--border-hi);
+    }
     .send-btn:disabled { opacity: 0.4; cursor: default; }
+
+    .pop {
+      position: absolute;
+      right: 0;
+      bottom: calc(100% + 8px);
+      z-index: 20;
+      width: 300px;
+      max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+      max-height: min(460px, calc(100dvh - 54px - env(safe-area-inset-top) - 140px));
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border-hi);
+      border-radius: 12px;
+      padding: 14px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    .pop:focus { outline: none; }
+    .pop[hidden] { display: none; }
+    .pop-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .pop-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      align-items: center;
+      gap: 6px 10px;
+      margin-bottom: 14px;
+    }
+    .pop-row:last-child { margin-bottom: 0; }
+    .pop-row-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .pop-row label {
+      font-size: 0.78rem;
+      color: var(--text-2);
+      white-space: nowrap;
+    }
+    .pop-row input[type="range"] {
+      grid-column: 1 / -1;
+      width: 100%;
+      margin: 2px 0 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .pop-num {
+      width: 68px;
+      height: 28px;
+      text-align: right;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text);
+      font: 0.78rem var(--mono);
+      font-variant-numeric: tabular-nums;
+      padding: 0 8px;
+    }
+    .pop-num.wide { width: 120px; }
+    .pop-num::placeholder { color: var(--muted); opacity: 1; }
+    .pop-num:focus { outline: none; border-color: var(--border-hi); }
+    .pop-num:focus-visible { border-color: var(--accent); }
+    .pop-num.invalid { border-color: var(--err); }
+    .pop-num:disabled,
+    .pop-row input[type="range"]:disabled,
+    .chip-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .pop-notice {
+      margin: 0 0 12px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      font: 0.72rem/1.4 var(--mono);
+      color: var(--text-2);
+    }
+    .pop-notice[hidden] { display: none; }
+    .pop-hint.err { color: var(--err); }
+    .pop-hint {
+      grid-column: 1 / -1;
+      font: 0.7rem/1.35 var(--mono);
+      color: var(--muted);
+    }
+    .chip-btn {
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-2);
+      font: 500 0.72rem/1 var(--mono);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.12s, border-color 0.12s, background 0.12s;
+    }
+    .chip-btn:hover { color: var(--text); border-color: var(--border-hi); }
+    .chip-btn[aria-pressed="true"] {
+      color: var(--text);
+      border-color: var(--border-hi);
+      background: var(--surface-hi);
+    }
+    .link-btn {
+      background: none;
+      border: 0;
+      padding: 2px 4px;
+      color: var(--muted);
+      font: 0.74rem var(--sans);
+      cursor: pointer;
+    }
+    .link-btn:hover { color: var(--text); }
+
     .foot-hint {
-      width: 100%; max-width: 760px; margin: 7px auto 0;
-      display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted);
+      width: 100%;
+      max-width: 760px;
+      margin: 7px auto 0;
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.72rem;
+      color: var(--muted);
       font-family: var(--mono);
+    }
+
+    :where(
+      .ctl-btn,
+      .seg button,
+      .icon-btn,
+      .starter,
+      .code-copy,
+      .retry-btn,
+      .chip-btn,
+      .link-btn,
+      .send-btn,
+      .thought summary
+    ):focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    @media (max-width: 520px) {
+      header, footer {
+        padding-left: max(12px, env(safe-area-inset-left));
+        padding-right: max(12px, env(safe-area-inset-right));
+      }
+      main { padding: 20px 12px 14px; }
+      .brand-sub, .foot-hint, .effort-label { display: none; }
+      .pill .sep, .pill .ctx { display: none; }
+      .composer { padding: 8px 8px 8px 12px; }
+    }
+
+    @media (pointer: coarse) {
+      textarea, input[type="text"], input[type="number"] { font-size: 16px; }
+      .seg button { height: 34px; min-width: 50px; }
+      .icon-btn { width: 36px; height: 36px; }
+      .icon-btn::after { content: ""; position: absolute; inset: -4px; }
+      .send-btn { height: 36px; }
+      .pop-num { height: 36px; font-size: 16px; width: 78px; }
+      .pop-num.wide { width: 128px; }
+      .chip-btn { height: 32px; }
+    }
+
+    @media (max-width: 400px) {
+      .seg button { min-width: 0; padding: 0 8px; }
+    }
+
+    @media (max-width: 359px) {
+      .composer-bar { flex-wrap: wrap; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
     }
   </style>
 </head>
@@ -161,7 +682,10 @@
       <span class="brand-sub" id="backendInfo">local · connecting...</span>
     </div>
     <div class="controls">
-      <button type="button" class="ctl-btn on" id="thinkBtn" title="Toggle Qwen4 thinking mode">Think: High</button>
+      <span class="pill" id="telePill" hidden title="">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span class="tps">— tok/s</span><span class="sep">·</span><span class="ctx">— ctx</span>
+      </span>
       <button type="button" class="ctl-btn" id="clearBtn">New chat</button>
     </div>
   </header>
@@ -181,10 +705,85 @@
   </main>
 
   <footer>
-    <form class="composer" id="form">
-      <textarea id="input" rows="1" placeholder="Message Qwen4-35B-A3B..." autocomplete="off"></textarea>
-      <button type="submit" class="send-btn" id="sendBtn">Send</button>
-    </form>
+    <div class="composer-wrap">
+      <div class="pop" id="settingsPop" role="dialog" aria-label="Response settings" tabindex="-1" hidden>
+        <div class="pop-head">
+          <span>Response settings</span>
+          <button type="button" class="link-btn" id="resetBtn">Reset</button>
+        </div>
+
+        <div class="pop-notice" id="greedyNotice" hidden>
+          Engine is greedy-only — sampling settings ignored
+        </div>
+
+        <div class="pop-row">
+          <div class="pop-row-left">
+            <label for="tempNum">Temperature</label>
+            <button type="button" class="chip-btn" id="greedyBtn" aria-pressed="false">Greedy 0</button>
+          </div>
+          <input type="text" inputmode="decimal" class="pop-num" id="tempNum" placeholder="auto" aria-label="Temperature" />
+          <input type="range" id="tempRange" min="0" max="2" step="0.05" value="1" aria-label="Temperature slider" />
+          <div class="pop-hint" id="tempHint">auto · 1.0 thinking / 0.7 off</div>
+        </div>
+
+        <div class="pop-row">
+          <label for="topPNum">top_p</label>
+          <input type="text" inputmode="decimal" class="pop-num" id="topPNum" placeholder="0.95" aria-label="top_p" />
+          <input type="range" id="topPRange" min="0.05" max="1" step="0.01" value="0.95" aria-label="top_p slider" />
+        </div>
+
+        <div class="pop-row">
+          <label for="topKNum">top_k</label>
+          <input type="text" inputmode="numeric" class="pop-num" id="topKNum" placeholder="20" aria-label="top_k" />
+          <div class="pop-hint">&le; 64 (engine Top-64 candidate set)</div>
+        </div>
+
+        <div class="pop-row">
+          <label for="seedNum">Seed</label>
+          <input type="text" inputmode="numeric" class="pop-num wide" id="seedNum" placeholder="Random" aria-label="Seed" />
+          <div class="pop-hint" id="seedHint">blank = random each run</div>
+        </div>
+      </div>
+
+      <form class="composer" id="form">
+        <textarea id="input" rows="1" placeholder="Message Qwen4-35B-A3B..." autocomplete="off"></textarea>
+        <div class="composer-bar">
+          <div class="effort">
+            <span class="effort-label">Effort</span>
+            <div class="seg" role="radiogroup" aria-label="Reasoning effort" id="effortSeg">
+              <button type="button" role="radio" data-effort="off" aria-checked="false" tabindex="-1">Off</button>
+              <button type="button" role="radio" data-effort="low" aria-checked="false" tabindex="-1">Low</button>
+              <button type="button" role="radio" data-effort="high" aria-checked="true" tabindex="0">High</button>
+              <button type="button" role="radio" data-effort="xhigh" aria-checked="false" tabindex="-1">xHigh</button>
+            </div>
+          </div>
+          <div class="bar-right">
+            <button
+              type="button"
+              class="icon-btn"
+              id="settingsBtn"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="settingsPop"
+              aria-label="Response settings"
+              title="Response settings"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="2.5" y1="4" x2="13.5" y2="4" />
+                <circle cx="6" cy="4" r="1.5" fill="var(--surface)" />
+                <line x1="2.5" y1="8" x2="13.5" y2="8" />
+                <circle cx="10.5" cy="8" r="1.5" fill="var(--surface)" />
+                <line x1="2.5" y1="12" x2="13.5" y2="12" />
+                <circle cx="7" cy="12" r="1.5" fill="var(--surface)" />
+              </svg>
+              <span class="dot" aria-hidden="true"></span>
+            </button>
+            <button type="submit" class="send-btn" id="sendBtn">Send</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
     <div class="foot-hint">
       <span>Enter to send · Shift+Enter for newline</span>
       <span>OpenAI API: <span id="apiUrl">/v1</span></span>
@@ -192,36 +791,546 @@
   </footer>
 
   <script>
+    const PREFS_KEY = 'qwen4_chat_prefs_v1';
+    const TOKEN_KEY = 'qwen4_fast_token';
+    const DEFAULTS = { topP: 0.95, topK: 20 };
+    const VALID_EFFORTS = ['off', 'low', 'high', 'xhigh'];
+    const TELEMETRY_URL = '/v1/telemetry';
+
     const thread = document.getElementById('thread');
     const scrollArea = document.getElementById('scrollArea');
     const emptyState = document.getElementById('emptyState');
     const form = document.getElementById('form');
     const input = document.getElementById('input');
     const sendBtn = document.getElementById('sendBtn');
-    const thinkBtn = document.getElementById('thinkBtn');
     const clearBtn = document.getElementById('clearBtn');
     const backendInfo = document.getElementById('backendInfo');
+    const telePill = document.getElementById('telePill');
+    const teleTps = telePill.querySelector('.tps');
+    const teleCtx = telePill.querySelector('.ctx');
+    const effortSeg = document.getElementById('effortSeg');
+    const effortBtns = Array.from(effortSeg.querySelectorAll('button[role="radio"]'));
+    const settingsBtn = document.getElementById('settingsBtn');
+    const settingsPop = document.getElementById('settingsPop');
+    const resetBtn = document.getElementById('resetBtn');
+    const greedyBtn = document.getElementById('greedyBtn');
+    const tempNum = document.getElementById('tempNum');
+    const tempRange = document.getElementById('tempRange');
+    const tempHint = document.getElementById('tempHint');
+    const topPNum = document.getElementById('topPNum');
+    const topPRange = document.getElementById('topPRange');
+    const topKNum = document.getElementById('topKNum');
+    const seedNum = document.getElementById('seedNum');
+    const seedHint = document.getElementById('seedHint');
+    const greedyNotice = document.getElementById('greedyNotice');
+
     document.getElementById('apiUrl').textContent = location.origin + '/v1';
 
-    let modelId = 'qwen4-35b-a3b';
-    let reasoningEffort = 'high';
-    let history = [];
-    let abortCtrl = null;
+    let apiToken = '';
+    try {
+      apiToken = localStorage.getItem(TOKEN_KEY) || '';
+    } catch {}
 
-    fetch('/health').then(r => r.json()).then(d => {
-      if (d.model) modelId = d.model;
-      backendInfo.textContent = d.backend || 'local GPU';
-    }).catch(() => { backendInfo.textContent = 'local'; });
+    function captureToken() {
+      const m = location.hash.match(/(?:^#|&)token=([^&]+)/);
+      if (!m) return;
+      try {
+        apiToken = decodeURIComponent(m[1]);
+      } catch {
+        apiToken = m[1];
+      }
+      try { localStorage.setItem(TOKEN_KEY, apiToken); } catch {}
+      try { window.history.replaceState(null, '', location.pathname + location.search); } catch {}
+    }
+    captureToken();
+    window.addEventListener('hashchange', captureToken);
 
-    thinkBtn.addEventListener('click', () => {
-      reasoningEffort = reasoningEffort === 'high' ? 'off' : 'high';
-      thinkBtn.textContent = reasoningEffort === 'high' ? 'Think: High' : 'Think: Off';
-      thinkBtn.classList.toggle('on', reasoningEffort === 'high');
+    function authHeaders(withJson) {
+      const h = {};
+      if (withJson) h['Content-Type'] = 'application/json';
+      if (apiToken) h['Authorization'] = `Bearer ${apiToken}`;
+      return h;
+    }
+
+    const state = {
+      model: 'qwen4-35b-a3b',
+      backendText: 'local',
+      chatHistory: [],
+      effort: 'high',
+      effortFromPrefs: false,
+      temp: null,
+      topP: null,
+      topK: null,
+      seed: '',
+      server: {
+        samplingEnabled: null,
+        defaultTemp: null,
+        defaultTopP: null,
+        defaultTopK: null,
+        defaultReasoningEffort: null,
+      },
+      streaming: false,
+      ctrl: null,
+      sessionGen: 0,
+      lastPillState: 'hidden',
+      lastIdleInfo: null,
+    };
+
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const autoTemp = () => {
+      if (state.server.samplingEnabled === false) return 0;
+      if (typeof state.server.defaultTemp === 'number' && Number.isFinite(state.server.defaultTemp)) {
+        return state.server.defaultTemp;
+      }
+      return state.effort === 'off' ? 0.7 : 1.0;
+    };
+    const isValidSeed = (s) => /^\d+$/.test(s) && Number(s) <= 4294967295;
+    const isCustom = () => {
+      if (state.server.samplingEnabled === false) return false;
+      return state.temp !== null || state.topP !== null || state.topK !== null || (state.seed !== '' && isValidSeed(state.seed));
+    };
+
+    function loadPrefs() {
+      try {
+        const raw = localStorage.getItem(PREFS_KEY);
+        if (!raw) return;
+        const p = JSON.parse(raw);
+        if (!p || typeof p !== 'object') return;
+        if (VALID_EFFORTS.includes(p.effort)) {
+          state.effort = p.effort;
+          state.effortFromPrefs = true;
+        }
+        if (typeof p.temp === 'number' && Number.isFinite(p.temp)) {
+          state.temp = Math.round(clamp(p.temp, 0, 2) * 100) / 100;
+        }
+        if (typeof p.topP === 'number' && Number.isFinite(p.topP)) {
+          state.topP = Math.round(clamp(p.topP, 0.05, 1) * 100) / 100;
+        }
+        if (typeof p.topK === 'number' && Number.isFinite(p.topK)) {
+          state.topK = Math.round(clamp(p.topK, 1, 64));
+        }
+        if (typeof p.seed === 'string' && p.seed.trim() !== '') {
+          const s = p.seed.trim();
+          if (isValidSeed(s)) state.seed = s;
+        }
+      } catch {}
+    }
+
+    function savePrefs() {
+      try {
+        localStorage.setItem(PREFS_KEY, JSON.stringify({
+          effort: state.effort,
+          temp: state.temp,
+          topP: state.topP,
+          topK: state.topK,
+          seed: isValidSeed(state.seed) ? state.seed : '',
+        }));
+      } catch {}
+    }
+
+    function syncSeg() {
+      for (const btn of effortBtns) {
+        const on = btn.dataset.effort === state.effort;
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
+        btn.tabIndex = on ? 0 : -1;
+      }
+    }
+
+    function syncSettingsUI() {
+      const greedyOnly = state.server.samplingEnabled === false;
+      greedyNotice.hidden = !greedyOnly;
+
+      const srvTopP = typeof state.server.defaultTopP === 'number' && Number.isFinite(state.server.defaultTopP)
+        ? state.server.defaultTopP
+        : DEFAULTS.topP;
+      const srvTopK = typeof state.server.defaultTopK === 'number' && Number.isFinite(state.server.defaultTopK)
+        ? state.server.defaultTopK
+        : DEFAULTS.topK;
+
+      [tempNum, tempRange, greedyBtn, topPNum, topPRange, topKNum, seedNum].forEach(el => {
+        el.disabled = greedyOnly;
+      });
+      resetBtn.hidden = greedyOnly;
+
+      const effTemp = greedyOnly ? 0 : (state.temp !== null ? state.temp : autoTemp());
+      tempRange.value = String(effTemp);
+      tempNum.value = !greedyOnly && state.temp !== null ? state.temp.toFixed(2) : '';
+      tempNum.placeholder = greedyOnly
+        ? '0.00'
+        : (typeof state.server.defaultTemp === 'number' ? state.server.defaultTemp.toFixed(2) : 'auto');
+      greedyBtn.setAttribute('aria-pressed', (!greedyOnly && state.temp === 0) ? 'true' : 'false');
+      if (greedyOnly) {
+        tempHint.textContent = 'greedy-only server · temp fixed at 0';
+      } else if (state.temp === null) {
+        tempHint.textContent = typeof state.server.defaultTemp === 'number'
+          ? `server default · ${state.server.defaultTemp.toFixed(2)}`
+          : 'auto · 1.0 thinking / 0.7 off';
+      } else {
+        tempHint.textContent = 'manual · overrides server default';
+      }
+
+      const effTopP = state.topP !== null ? state.topP : srvTopP;
+      topPRange.value = String(effTopP);
+      topPNum.value = state.topP !== null ? effTopP.toFixed(2) : '';
+      topPNum.placeholder = String(srvTopP);
+
+      topKNum.value = state.topK !== null ? String(state.topK) : '';
+      topKNum.placeholder = String(srvTopK);
+
+      seedNum.value = state.seed;
+      const seedBad = state.seed !== '' && !isValidSeed(state.seed);
+      seedNum.classList.toggle('invalid', seedBad);
+      seedNum.setAttribute('aria-invalid', seedBad ? 'true' : 'false');
+      seedHint.textContent = seedBad ? 'Invalid — ignored (0..4294967295)' : 'blank = random each run';
+      seedHint.classList.toggle('err', seedBad);
+
+      const custom = isCustom();
+      settingsBtn.classList.toggle('custom', custom);
+      settingsBtn.setAttribute('aria-label', custom ? 'Response settings (customized)' : 'Response settings');
+    }
+
+    function setEffort(next) {
+      if (!VALID_EFFORTS.includes(next)) return;
+      state.effort = next;
+      state.effortFromPrefs = true;
+      syncSeg();
+      syncSettingsUI();
+      savePrefs();
+    }
+
+    loadPrefs();
+    syncSeg();
+    syncSettingsUI();
+
+    effortBtns.forEach((btn, idx) => {
+      btn.addEventListener('click', () => setEffort(btn.dataset.effort));
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const nextIdx = (idx + 1) % effortBtns.length;
+          setEffort(effortBtns[nextIdx].dataset.effort);
+          effortBtns[nextIdx].focus();
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          const prevIdx = (idx - 1 + effortBtns.length) % effortBtns.length;
+          setEffort(effortBtns[prevIdx].dataset.effort);
+          effortBtns[prevIdx].focus();
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          setEffort(effortBtns[0].dataset.effort);
+          effortBtns[0].focus();
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          const lastIdx = effortBtns.length - 1;
+          setEffort(effortBtns[lastIdx].dataset.effort);
+          effortBtns[lastIdx].focus();
+        }
+      });
     });
 
+    function openPopover() {
+      syncSettingsUI();
+      settingsPop.hidden = false;
+      settingsBtn.setAttribute('aria-expanded', 'true');
+      const isCoarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+      if (isCoarse || state.server.samplingEnabled === false) {
+        settingsPop.focus();
+      } else {
+        tempNum.focus();
+      }
+    }
+
+    function closePopover(returnFocus) {
+      if (settingsPop.hidden) return;
+      settingsPop.hidden = true;
+      settingsBtn.setAttribute('aria-expanded', 'false');
+      if (returnFocus) settingsBtn.focus();
+    }
+
+    settingsBtn.addEventListener('click', () => {
+      if (settingsPop.hidden) openPopover();
+      else closePopover(false);
+    });
+
+    document.addEventListener('pointerdown', (e) => {
+      if (settingsPop.hidden) return;
+      if (!settingsPop.contains(e.target) && !settingsBtn.contains(e.target)) {
+        closePopover(false);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !settingsPop.hidden) {
+        e.preventDefault();
+        closePopover(true);
+      }
+    });
+
+    greedyBtn.addEventListener('click', () => {
+      state.temp = 0;
+      syncSettingsUI();
+      savePrefs();
+    });
+
+    resetBtn.addEventListener('click', () => {
+      state.temp = null;
+      state.topP = null;
+      state.topK = null;
+      state.seed = '';
+      syncSettingsUI();
+      savePrefs();
+    });
+
+    tempRange.addEventListener('input', () => {
+      const v = parseFloat(tempRange.value);
+      if (Number.isFinite(v)) {
+        state.temp = Math.round(clamp(v, 0, 2) * 100) / 100;
+        syncSettingsUI();
+        savePrefs();
+      }
+    });
+
+    tempNum.addEventListener('change', () => {
+      const raw = tempNum.value.trim();
+      if (raw === '') {
+        state.temp = null;
+      } else {
+        const v = parseFloat(raw);
+        if (Number.isFinite(v)) {
+          state.temp = Math.round(clamp(v, 0, 2) * 100) / 100;
+        }
+      }
+      syncSettingsUI();
+      savePrefs();
+    });
+
+    topPRange.addEventListener('input', () => {
+      const v = parseFloat(topPRange.value);
+      if (Number.isFinite(v)) {
+        state.topP = Math.round(clamp(v, 0.05, 1) * 100) / 100;
+        syncSettingsUI();
+        savePrefs();
+      }
+    });
+
+    topPNum.addEventListener('change', () => {
+      const raw = topPNum.value.trim();
+      if (raw === '') {
+        state.topP = null;
+      } else {
+        const v = parseFloat(raw);
+        if (Number.isFinite(v)) {
+          state.topP = Math.round(clamp(v, 0.05, 1) * 100) / 100;
+        }
+      }
+      syncSettingsUI();
+      savePrefs();
+    });
+
+    topKNum.addEventListener('change', () => {
+      const raw = topKNum.value.trim();
+      if (raw === '') {
+        state.topK = null;
+      } else {
+        const v = parseInt(raw, 10);
+        if (Number.isFinite(v)) {
+          state.topK = Math.round(clamp(v, 1, 64));
+        }
+      }
+      syncSettingsUI();
+      savePrefs();
+    });
+
+    seedNum.addEventListener('input', () => {
+      state.seed = seedNum.value.trim();
+      const seedBad = state.seed !== '' && !isValidSeed(state.seed);
+      seedNum.classList.toggle('invalid', seedBad);
+      seedNum.setAttribute('aria-invalid', seedBad ? 'true' : 'false');
+      seedHint.textContent = seedBad ? 'Invalid — ignored (0..4294967295)' : 'blank = random each run';
+      seedHint.classList.toggle('err', seedBad);
+      const custom = isCustom();
+      settingsBtn.classList.toggle('custom', custom);
+      settingsBtn.setAttribute('aria-label', custom ? 'Response settings (customized)' : 'Response settings');
+      savePrefs();
+    });
+
+    [tempNum, topPNum, topKNum, seedNum].forEach(el => {
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          el.blur();
+        }
+      });
+    });
+
+    function fmtCtx(n) {
+      if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '— ctx';
+      return (n < 1000 ? String(Math.round(n)) : (n / 1000).toFixed(1) + 'k') + ' ctx';
+    }
+
+    function fmtRate(n) {
+      if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '';
+      if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+      return n >= 100 ? n.toFixed(0) : n.toFixed(1);
+    }
+
+    function nowHMS() {
+      const d = new Date();
+      return [d.getHours(), d.getMinutes(), d.getSeconds()]
+        .map(v => String(v).padStart(2, '0')).join(':');
+    }
+
+    function renderPill(info, mode) {
+      if (mode === 'hidden') {
+        telePill.hidden = true;
+        state.lastPillState = 'hidden';
+        return;
+      }
+      telePill.hidden = false;
+      telePill.classList.remove('idle', 'busy', 'offline');
+      telePill.classList.add(mode);
+
+      if (mode === 'offline') {
+        teleTps.textContent = 'offline';
+        teleCtx.textContent = '— ctx';
+      } else {
+        const tps = info && typeof info.tps === 'number' && info.tps > 0 ? info.tps : null;
+        teleTps.textContent = tps !== null ? `${tps.toFixed(1)} tok/s` : '— tok/s';
+        if (info && info.ctxLabel) {
+          teleCtx.textContent = info.ctxLabel;
+        } else {
+          teleCtx.textContent = fmtCtx(info ? info.ctxTokens : 0);
+        }
+      }
+
+      if (mode === 'idle' && info) state.lastIdleInfo = info;
+
+      const parts = [state.backendText];
+      if (info && info.vramText) parts.push(info.vramText);
+      if (info && info.accept && info.accept > 1.0) parts.push(`${info.accept.toFixed(2)}× accept`);
+      parts.push(`last update ${nowHMS()}`);
+      telePill.title = parts.join(' · ');
+
+      if (state.lastPillState !== mode) {
+        state.lastPillState = mode;
+        const labelMap = {
+          busy: 'Engine generating',
+          idle: 'Engine ready',
+          offline: 'Engine offline',
+        };
+        telePill.setAttribute('aria-label', labelMap[mode] || 'Engine status');
+      }
+    }
+
+    fetch('/health', { headers: authHeaders(false) }).then(r => r.json()).then(d => {
+      if (d.model) state.model = d.model;
+      state.backendText = d.backend || 'local GPU';
+      backendInfo.textContent = state.backendText;
+    }).catch(() => {
+      state.backendText = 'local';
+      backendInfo.textContent = 'local';
+    });
+
+    let teleOff = false;
+    let teleFails = 0;
+    let teleSeq = 0;
+
+    async function pollTelemetry() {
+      if (teleOff || document.visibilityState !== 'visible') return;
+      const mySeq = ++teleSeq;
+      try {
+        const r = await fetch(TELEMETRY_URL, { headers: authHeaders(false), cache: 'no-store' });
+        if (mySeq !== teleSeq) return;
+        if (r.status === 404) {
+          teleOff = true;
+          return;
+        }
+        if (r.status === 401 || r.status === 403) {
+          renderPill(null, 'offline');
+          teleTps.textContent = 'auth req';
+          return;
+        }
+        if (!r.ok) {
+          if (++teleFails >= 3 && !state.streaming) renderPill(null, 'offline');
+          return;
+        }
+        teleFails = 0;
+        const d = await r.json();
+        if (mySeq !== teleSeq) return;
+        if (d.backend) {
+          state.backendText = d.backend;
+          backendInfo.textContent = d.backend;
+        }
+        if (d.model) state.model = d.model;
+
+        let serverChanged = false;
+        if (typeof d.sampling_enabled === 'boolean' && state.server.samplingEnabled !== d.sampling_enabled) {
+          state.server.samplingEnabled = d.sampling_enabled;
+          serverChanged = true;
+        }
+        if (typeof d.default_temp === 'number' && Number.isFinite(d.default_temp) && state.server.defaultTemp !== d.default_temp) {
+          state.server.defaultTemp = d.default_temp;
+          serverChanged = true;
+        }
+        if (typeof d.default_top_p === 'number' && Number.isFinite(d.default_top_p) && state.server.defaultTopP !== d.default_top_p) {
+          state.server.defaultTopP = d.default_top_p;
+          serverChanged = true;
+        }
+        if (typeof d.default_top_k === 'number' && Number.isFinite(d.default_top_k) && state.server.defaultTopK !== d.default_top_k) {
+          state.server.defaultTopK = d.default_top_k;
+          serverChanged = true;
+        }
+        if (typeof d.default_reasoning_effort === 'string' && VALID_EFFORTS.includes(d.default_reasoning_effort)) {
+          state.server.defaultReasoningEffort = d.default_reasoning_effort;
+          if (!state.effortFromPrefs && state.effort !== d.default_reasoning_effort) {
+            state.effort = d.default_reasoning_effort;
+            syncSeg();
+            serverChanged = true;
+          }
+        }
+        if (serverChanged && settingsPop.hidden) syncSettingsUI();
+
+        if (state.streaming) return;
+
+        const tps = Number(d.last_decode_tps ?? d.decode_tps ?? d.decode_tokens_per_second ?? 0);
+        const promptT = Number(d.last_prompt_tokens ?? 0);
+        const compT = Number(d.last_completion_tokens ?? 0);
+        const ctxTokens = promptT + compT;
+        const accept = Number(d.last_avg_accept ?? d.avg_accept ?? 0);
+        const vUsed = d.vram_used_mb ?? d.gpu_vram_used_mb;
+        const vTot = d.vram_total_mb ?? d.gpu_vram_total_mb;
+        let vramText = '';
+        if (typeof vUsed === 'number' && vUsed > 0) {
+          vramText = typeof vTot === 'number' && vTot > 0
+            ? `${(vUsed / 1024).toFixed(1)}/${(vTot / 1024).toFixed(0)} GiB`
+            : `${(vUsed / 1024).toFixed(1)} GiB`;
+        }
+        const isBusy = Number(d.active_requests ?? 0) > 0 || d.busy === true;
+        renderPill({
+          tps: tps > 0 ? tps : null,
+          ctxTokens,
+          ctxLabel: fmtCtx(ctxTokens),
+          vramText,
+          accept,
+        }, isBusy ? 'busy' : 'idle');
+      } catch {
+        if (mySeq !== teleSeq) return;
+        if (++teleFails >= 3 && !state.streaming) {
+          renderPill(null, 'offline');
+        }
+      }
+    }
+
+    setInterval(pollTelemetry, 5000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') pollTelemetry();
+    });
+    pollTelemetry();
+
     clearBtn.addEventListener('click', () => {
-      if (abortCtrl) abortCtrl.abort();
-      history = [];
+      state.sessionGen++;
+      if (state.ctrl) state.ctrl.abort();
+      state.chatHistory = [];
       thread.innerHTML = '';
       thread.appendChild(emptyState);
       emptyState.style.display = '';
@@ -235,12 +1344,15 @@
       });
     });
 
-    input.addEventListener('input', () => {
+    function resizeInput() {
       input.style.height = 'auto';
-      input.style.height = Math.min(input.scrollHeight, 180) + 'px';
-    });
+      const maxPx = Math.max(120, Math.floor(window.innerHeight * 0.4));
+      input.style.height = Math.min(input.scrollHeight, maxPx) + 'px';
+    }
+    input.addEventListener('input', resizeInput);
 
     input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         sendMessage();
@@ -249,12 +1361,15 @@
 
     form.addEventListener('submit', (e) => {
       e.preventDefault();
-      if (abortCtrl) { abortCtrl.abort(); return; }
+      if (state.ctrl) {
+        state.ctrl.abort();
+        return;
+      }
       sendMessage();
     });
 
     function esc(s) {
-      return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+      return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     }
 
     function renderMarkdown(text) {
@@ -265,7 +1380,7 @@
         if (plain) {
           const blocks = plain.split(/\n{2,}/).filter(Boolean);
           for (const b of blocks) {
-            let line = esc(b)
+            const line = esc(b)
               .replace(/`([^`\n]+)`/g, '<code>$1</code>')
               .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
               .replace(/\n/g, '<br>');
@@ -278,131 +1393,425 @@
           html += `<div class="code-wrap"><div class="code-top"><span>${lang}</span><button type="button" class="code-copy" onclick="copyCode(this)">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
         }
       }
-      return html || '<p></p>';
+      return html;
     }
 
-    window.copyCode = function(btn) {
+    window.copyCode = async function(btn) {
       const code = btn.closest('.code-wrap').querySelector('code').textContent;
-      navigator.clipboard?.writeText(code);
-      btn.textContent = 'Copied';
-      setTimeout(() => btn.textContent = 'Copy', 1400);
+      let ok = false;
+      try {
+        if (window.isSecureContext && navigator.clipboard) {
+          await navigator.clipboard.writeText(code);
+          ok = true;
+        }
+      } catch {}
+      if (!ok) {
+        const ta = document.createElement('textarea');
+        ta.value = code;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+        document.body.appendChild(ta);
+        ta.select();
+        try { ok = document.execCommand('copy'); } catch {}
+        ta.remove();
+      }
+      btn.textContent = ok ? 'Copied' : 'Copy failed';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
     };
 
-    async function sendMessage() {
-      const text = input.value.trim();
-      if (!text || abortCtrl) return;
+    function createThinkSplitter(onThink, onText) {
+      const OPEN = '<think>';
+      const CLOSE = '</think>';
+      let inThink = false;
+      let pending = '';
+
+      function partialTagLen(str, tag) {
+        const maxLen = Math.min(str.length, tag.length - 1);
+        for (let k = maxLen; k > 0; k--) {
+          if (str.endsWith(tag.slice(0, k))) return k;
+        }
+        return 0;
+      }
+
+      return {
+        push(chunk) {
+          pending += chunk;
+          while (pending.length > 0) {
+            const target = inThink ? CLOSE : OPEN;
+            const idx = pending.indexOf(target);
+            if (idx !== -1) {
+              const before = pending.slice(0, idx);
+              if (before) (inThink ? onThink : onText)(before);
+              pending = pending.slice(idx + target.length);
+              inThink = !inThink;
+            } else {
+              const keep = partialTagLen(pending, target);
+              const safe = pending.slice(0, pending.length - keep);
+              if (safe) (inThink ? onThink : onText)(safe);
+              pending = pending.slice(pending.length - keep);
+              break;
+            }
+          }
+        },
+        flush() {
+          if (pending) {
+            (inThink ? onThink : onText)(pending);
+            pending = '';
+          }
+        },
+      };
+    }
+
+    function isNearBottom() {
+      return (scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight) < 80;
+    }
+
+    async function sendMessage(retryText) {
+      const isRetry = typeof retryText === 'string';
+      const text = isRetry ? retryText : input.value.trim();
+      if (!text || state.streaming) return;
+
+      closePopover(false);
       emptyState.style.display = 'none';
-      input.value = '';
-      input.style.height = 'auto';
+      if (!isRetry) {
+        thread.querySelectorAll('.retry-btn').forEach(b => b.remove());
+        input.value = '';
+        input.style.height = 'auto';
+        state.chatHistory.push({ role: 'user', content: text });
+        const uEl = document.createElement('div');
+        uEl.className = 'msg user';
+        const bub = document.createElement('div');
+        bub.className = 'bubble-user';
+        bub.textContent = text;
+        uEl.appendChild(bub);
+        thread.appendChild(uEl);
+      }
 
-      history.push({ role: 'user', content: text });
-
-      const uEl = document.createElement('div');
-      uEl.className = 'msg user';
-      uEl.innerHTML = `<div class="bubble-user">${esc(text)}</div>`;
-      thread.appendChild(uEl);
+      const greedyOnly = state.server.samplingEnabled === false;
+      const sentEffort = state.effort;
+      const sentTemp = !greedyOnly ? state.temp : null;
+      const sentTopP = !greedyOnly ? state.topP : null;
+      const sentTopK = !greedyOnly ? state.topK : null;
+      const sentSeed = !greedyOnly && isValidSeed(state.seed) ? Number(state.seed) : null;
 
       const aEl = document.createElement('div');
       aEl.className = 'msg assistant';
-      const thinkBox = document.createElement('details');
-      thinkBox.className = 'think-box';
-      thinkBox.style.display = 'none';
-      thinkBox.innerHTML = '<summary>Thinking...</summary><div class="think-content"></div>';
-      const thinkTextEl = thinkBox.querySelector('.think-content');
-      const thinkSumEl = thinkBox.querySelector('summary');
       const bodyEl = document.createElement('div');
       bodyEl.className = 'assistant-body';
-      const metaEl = document.createElement('div');
-      metaEl.className = 'meta-line';
-      aEl.append(thinkBox, bodyEl, metaEl);
+      const caretEl = document.createElement('span');
+      caretEl.className = 'caret';
+      caretEl.setAttribute('aria-hidden', 'true');
+      bodyEl.appendChild(caretEl);
+      aEl.appendChild(bodyEl);
       thread.appendChild(aEl);
       scrollArea.scrollTop = scrollArea.scrollHeight;
 
-      abortCtrl = new AbortController();
+      const ctrl = new AbortController();
+      const myGen = state.sessionGen;
+      state.ctrl = ctrl;
+      state.streaming = true;
       sendBtn.textContent = 'Stop';
       sendBtn.classList.add('stop');
 
+      let thinkBox = null;
+      let thinkLabel = null;
+      let thinkTime = null;
+      let thinkBody = null;
+      let thinkUserToggled = false;
+      let thinkStart = 0;
+      let thinkClosed = false;
+
       let accThink = '';
       let accContent = '';
-      let compTokens = 0;
-      const tStart = performance.now();
+      let dirtyThink = false;
+      let dirtyContent = false;
+      let rafId = 0;
+
+      const tSend = performance.now();
       let tFirst = 0;
+      let tLast = 0;
+      let streamUsage = null;
+      let streamTimings = null;
+      let finishReason = null;
+      let stoppedByUser = false;
+      let failed = false;
+
+      renderPill({
+        tps: null,
+        ctxTokens: state.lastIdleInfo?.ctxTokens || 0,
+        ctxLabel: state.lastIdleInfo?.ctxLabel || null,
+      }, 'busy');
+
+      function ensureThinkBox() {
+        if (thinkBox || sentEffort === 'off') return;
+        thinkBox = document.createElement('details');
+        thinkBox.className = 'thought live';
+        thinkBox.open = true;
+        thinkBox.innerHTML = '<summary><span class="t-dot" aria-hidden="true"></span><span class="t-label">Thinking</span><span class="t-time"></span></summary><div class="thought-body"></div>';
+        thinkLabel = thinkBox.querySelector('.t-label');
+        thinkTime = thinkBox.querySelector('.t-time');
+        thinkBody = thinkBox.querySelector('.thought-body');
+        thinkBox.querySelector('summary').addEventListener('click', () => {
+          thinkUserToggled = true;
+        });
+        aEl.insertBefore(thinkBox, bodyEl);
+        thinkStart = performance.now();
+      }
+
+      function finishThinkBox() {
+        if (!thinkBox || thinkClosed) return;
+        thinkClosed = true;
+        thinkBox.classList.remove('live');
+        const sec = Math.max(0.1, (performance.now() - thinkStart) / 1000).toFixed(1);
+        thinkLabel.textContent = 'Thought for';
+        thinkTime.textContent = `${sec} s`;
+        if (!thinkUserToggled) thinkBox.open = false;
+      }
+
+      function flushFrame() {
+        rafId = 0;
+        const stick = isNearBottom();
+        if (dirtyThink && thinkBody) {
+          thinkBody.textContent = accThink;
+          thinkBody.scrollTop = thinkBody.scrollHeight;
+          dirtyThink = false;
+        }
+        if (dirtyContent) {
+          bodyEl.innerHTML = renderMarkdown(accContent);
+          if (state.streaming) bodyEl.appendChild(caretEl);
+          dirtyContent = false;
+        }
+        if (stick) scrollArea.scrollTop = scrollArea.scrollHeight;
+      }
+
+      function scheduleFlush() {
+        if (!rafId) rafId = requestAnimationFrame(flushFrame);
+      }
+
+      function onReasoning(chunk) {
+        if (!chunk) return;
+        const now = performance.now();
+        if (!tFirst) tFirst = now;
+        tLast = now;
+        ensureThinkBox();
+        if (thinkBox) {
+          accThink += chunk;
+          dirtyThink = true;
+          scheduleFlush();
+        }
+      }
+
+      function onContent(chunk) {
+        if (!chunk) return;
+        const now = performance.now();
+        if (!tFirst) tFirst = now;
+        tLast = now;
+        if (thinkBox && !thinkClosed) finishThinkBox();
+        accContent += chunk;
+        dirtyContent = true;
+        scheduleFlush();
+      }
+
+      const splitter = createThinkSplitter(onReasoning, onContent);
+
+      function showError(msg, canRetry) {
+        failed = true;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        caretEl.remove();
+        if (thinkBox && !thinkClosed) finishThinkBox();
+        const box = document.createElement('div');
+        box.className = 'err-box';
+        const span = document.createElement('span');
+        span.textContent = msg;
+        box.appendChild(span);
+        if (canRetry) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'retry-btn';
+          btn.textContent = 'Retry';
+          btn.addEventListener('click', () => {
+            if (state.streaming || aEl !== thread.lastElementChild) return;
+            aEl.remove();
+            const last = state.chatHistory[state.chatHistory.length - 1];
+            if (!last || last.role !== 'user' || last.content !== text) {
+              state.chatHistory.push({ role: 'user', content: text });
+            }
+            sendMessage(text);
+          });
+          box.appendChild(btn);
+        }
+        if (!accContent) bodyEl.innerHTML = '';
+        aEl.appendChild(box);
+        scrollArea.scrollTop = scrollArea.scrollHeight;
+      }
 
       try {
-        const apiToken = (() => {
-          const m = location.hash.match(/token=([^&]+)/);
-          if (m) {
-            const t = decodeURIComponent(m[1]);
-            try { localStorage.setItem('qwen4_fast_token', t); } catch {}
-            history.replaceState(null, '', location.pathname + location.search);
-            return t;
-          }
-          try { return localStorage.getItem('qwen4_fast_token') || ''; } catch { return ''; }
-        })();
-        const hdrs = { 'Content-Type': 'application/json' };
-        if (apiToken) hdrs['Authorization'] = `Bearer ${apiToken}`;
+        const payload = {
+          model: state.model,
+          messages: state.chatHistory,
+          stream: true,
+          stream_options: { include_usage: true },
+          reasoning_effort: sentEffort,
+          ...(sentTemp !== null ? { temperature: sentTemp } : {}),
+          ...(sentTopP !== null ? { top_p: sentTopP } : {}),
+          ...(sentTopK !== null ? { top_k: sentTopK } : {}),
+          ...(sentSeed !== null ? { seed: sentSeed } : {}),
+        };
+
         const resp = await fetch('/v1/chat/completions', {
           method: 'POST',
-          headers: hdrs,
-          signal: abortCtrl.signal,
-          body: JSON.stringify({
-            model: modelId,
-            messages: history,
-            stream: true,
-            stream_options: { include_usage: true },
-            reasoning_effort: reasoningEffort,
-          }),
+          headers: authHeaders(true),
+          signal: ctrl.signal,
+          body: JSON.stringify(payload),
         });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+        if (resp.status === 401 || resp.status === 403) {
+          try { localStorage.removeItem(TOKEN_KEY); } catch {}
+          apiToken = '';
+          showError('Unauthorized — reopen the link printed by qwen4 --phone', false);
+          return;
+        }
+
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const rawErr = await resp.text();
+            const parsed = JSON.parse(rawErr);
+            if (parsed?.error?.message) errMsg = `HTTP ${resp.status} — ${parsed.error.message}`;
+            else if (rawErr.trim()) errMsg = `HTTP ${resp.status} — ${rawErr.trim().slice(0, 200)}`;
+          } catch {}
+          showError(errMsg, true);
+          return;
+        }
+
         const reader = resp.body.getReader();
         const dec = new TextDecoder();
         let buf = '';
+        let doneSeen = false;
 
-        while (true) {
+        while (!doneSeen) {
           const { done, value } = await reader.read();
           if (done) break;
           buf += dec.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop() || '';
-          for (const raw of lines) {
-            const line = raw.trim();
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6);
-            if (data === '[DONE]') continue;
-            const obj = JSON.parse(data);
-            if (obj.usage && obj.usage.completion_tokens) compTokens = obj.usage.completion_tokens;
-            const delta = obj.choices?.[0]?.delta || {};
-            if (delta.reasoning_content) {
-              if (!tFirst) tFirst = performance.now();
-              thinkBox.style.display = '';
-              accThink += delta.reasoning_content;
-              thinkTextEl.textContent = accThink;
+          let idx;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (data === '[DONE]') {
+              doneSeen = true;
+              try { await reader.cancel(); } catch {}
+              break;
             }
-            if (delta.content) {
-              if (!tFirst) tFirst = performance.now();
-              if (accThink) thinkSumEl.textContent = 'Thought process';
-              accContent += delta.content;
-              bodyEl.innerHTML = renderMarkdown(accContent);
+            let obj;
+            try {
+              obj = JSON.parse(data);
+            } catch {
+              continue;
             }
-            scrollArea.scrollTop = scrollArea.scrollHeight;
+            if (obj && obj.error) {
+              const em = obj.error.message || (typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error));
+              showError(em, true);
+              doneSeen = true;
+              try { await reader.cancel(); } catch {}
+              break;
+            }
+            const ch = obj.choices?.[0];
+            const d = ch?.delta || {};
+            const rChunk = d.reasoning_content ?? d.reasoning;
+            if (rChunk) onReasoning(rChunk);
+            if (d.content) {
+              if (sentEffort === 'off') onContent(d.content);
+              else splitter.push(d.content);
+            }
+            if (ch?.finish_reason) finishReason = ch.finish_reason;
+            if (obj.usage) streamUsage = obj.usage;
+            if (obj.timings) streamTimings = obj.timings;
           }
         }
-        const elapsed = Math.max(0.001, (performance.now() - (tFirst || tStart)) / 1000);
-        if (accThink) thinkSumEl.textContent = 'Thought process';
-        if (compTokens > 0) {
-          metaEl.textContent = `${compTokens} tokens · ${(compTokens / elapsed).toFixed(0)} tok/s`;
-        }
-        history.push({ role: 'assistant', content: accContent });
+        if (!failed) splitter.flush();
       } catch (err) {
-        if (err.name !== 'AbortError') {
-          bodyEl.innerHTML = `<p style="color:#f87171">Error: ${esc(String(err.message || err))}</p>`;
-        } else if (accContent) {
-          history.push({ role: 'assistant', content: accContent });
+        if (err && err.name === 'AbortError') {
+          stoppedByUser = true;
+        } else {
+          showError(String(err?.message || err || 'Network error'), true);
         }
       } finally {
-        abortCtrl = null;
+        state.streaming = false;
+        state.ctrl = null;
         sendBtn.textContent = 'Send';
         sendBtn.classList.remove('stop');
+
+        if (myGen !== state.sessionGen) {
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+          renderPill(state.lastIdleInfo, state.lastIdleInfo ? 'idle' : 'hidden');
+          pollTelemetry();
+          return;
+        }
+
+        if (!failed) {
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+          if (thinkBox && !thinkClosed) finishThinkBox();
+          if (thinkBody) thinkBody.textContent = accThink;
+          const stick = isNearBottom();
+          bodyEl.innerHTML = accContent ? renderMarkdown(accContent) : '';
+          caretEl.remove();
+
+          if (accContent) {
+            state.chatHistory.push({ role: 'assistant', content: accContent });
+          }
+
+          const compTokens = Number(streamUsage?.completion_tokens ?? streamTimings?.completion_tokens ?? 0);
+          const promptTokens = Number(streamUsage?.prompt_tokens ?? streamTimings?.prompt_tokens ?? 0);
+          const serverDecode = Number(streamTimings?.decode_tokens_per_second ?? streamTimings?.decode_tps ?? 0);
+          const serverPrefill = Number(streamTimings?.prefill_tokens_per_second ?? streamTimings?.prefill_tps ?? 0);
+          const serverAccept = Number(streamTimings?.spec_avg_accept ?? streamTimings?.avg_accept ?? 0);
+          const decodeSpanSec = tFirst && tLast > tFirst ? (tLast - tFirst) / 1000 : 0;
+          const clientTps = compTokens > 0 && decodeSpanSec > 0 ? compTokens / decodeSpanSec : 0;
+          const finalTps = serverDecode > 0 ? serverDecode : clientTps;
+          const ttftMs = tFirst ? Math.max(1, Math.round(tFirst - tSend)) : 0;
+          const totalSec = Math.max(0.01, (performance.now() - tSend) / 1000);
+
+          const statItems = [];
+          if (compTokens > 0) {
+            statItems.push(`${compTokens} tok`);
+            if (finalTps > 0) statItems.push(`${finalTps.toFixed(1)} tok/s`);
+          } else {
+            statItems.push(`${totalSec.toFixed(1)} s`);
+          }
+          if (serverPrefill > 0) statItems.push(`prefill ${fmtRate(serverPrefill)} tok/s`);
+          if (serverAccept > 1.0) statItems.push(`${serverAccept.toFixed(2)}× accept`);
+          if (ttftMs > 0) statItems.push(`TTFT ${ttftMs} ms`);
+          statItems.push(sentEffort);
+          if (sentTemp !== null) statItems.push(`temp ${sentTemp.toFixed(2)}`);
+          if (sentSeed !== null) statItems.push(`seed ${sentSeed}`);
+          if (stoppedByUser) statItems.push('stopped');
+          else if (finishReason === 'length') statItems.push('truncated (max tokens)');
+
+          const statsEl = document.createElement('div');
+          statsEl.className = 'msg-stats';
+          for (const item of statItems) {
+            const s = document.createElement('span');
+            s.textContent = item;
+            statsEl.appendChild(s);
+          }
+          aEl.appendChild(statsEl);
+
+          if (stick) scrollArea.scrollTop = scrollArea.scrollHeight;
+
+          renderPill({
+            tps: finalTps > 0 ? finalTps : null,
+            ctxTokens: promptTokens + compTokens,
+            accept: serverAccept,
+          }, 'idle');
+          teleSeq++;
+          pollTelemetry();
+        } else {
+          renderPill(state.lastIdleInfo, state.lastIdleInfo ? 'idle' : 'hidden');
+          teleSeq++;
+          pollTelemetry();
+        }
         input.focus();
       }
     }
