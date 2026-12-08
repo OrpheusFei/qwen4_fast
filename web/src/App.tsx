@@ -280,7 +280,7 @@ export default function App() {
     typeof window !== 'undefined' && window.location.hash === '#benchmarks' ? 'benchmarks' : 'overview',
   );
   const [category, setCategory] = useState<CategoryKey>(availableCategories[0] ?? 'consumer');
-  const [demoTab, setDemoTab] = useState<'twoline' | 'fp6' | 'iq3' | 'ui'>('twoline');
+  const [demoTab, setDemoTab] = useState<'ui' | 'twoline' | 'fp6' | 'iq3'>('ui');
   const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
     typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
   );
@@ -788,11 +788,11 @@ export default function App() {
             <div className="cat-switch" role="group" aria-label="Live demos">
               <button
                 type="button"
-                aria-pressed={demoTab === 'twoline'}
-                className={`cat-tab ${demoTab === 'twoline' ? 'active' : ''}`}
-                onClick={() => setDemoTab('twoline')}
+                aria-pressed={demoTab === 'ui'}
+                className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
+                onClick={() => setDemoTab('ui')}
               >
-                2-Line Deploy (RTX 3090)
+                Local Chat UI (RTX 3090 · 1.0×)
               </button>
               <button
                 type="button"
@@ -808,22 +808,35 @@ export default function App() {
                 className={`cat-tab ${demoTab === 'iq3' ? 'active' : ''}`}
                 onClick={() => setDemoTab('iq3')}
               >
-                RTX 3090 (1.0×)
+                RTX 3090 SVG (1.0×)
               </button>
               <button
                 type="button"
-                aria-pressed={demoTab === 'ui'}
-                className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
-                onClick={() => setDemoTab('ui')}
+                aria-pressed={demoTab === 'twoline'}
+                className={`cat-tab ${demoTab === 'twoline' ? 'active' : ''}`}
+                onClick={() => setDemoTab('twoline')}
               >
-                Local Chat UI (1.0×)
+                Deploy Walkthrough
               </button>
             </div>
           </div>
 
           <div className="demo-frame">
+            {demoTab === 'ui' && (
+              <video
+                key="ui"
+                src="/demos/qwen4_fast_chat_ui_demo.mp4"
+                poster="/demos/local_chat_ui.png"
+                autoPlay={!prefersReducedMotion}
+                muted
+                loop={!prefersReducedMotion}
+                playsInline
+                controls
+              />
+            )}
             {demoTab === 'twoline' && (
               <video
+                key="twoline"
                 src="/demos/qwen4_fast_3090_twoline_demo.mp4"
                 autoPlay={!prefersReducedMotion}
                 muted
@@ -844,17 +857,6 @@ export default function App() {
                 src="/demos/pelican_beach_animated_rtx3090.gif"
                 alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
                 loading="lazy"
-              />
-            )}
-            {demoTab === 'ui' && (
-              <video
-                src="/demos/qwen4_fast_chat_ui_demo.mp4"
-                poster="/demos/local_chat_ui.png"
-                autoPlay={!prefersReducedMotion}
-                muted
-                loop={!prefersReducedMotion}
-                playsInline
-                controls
               />
             )}
           </div>
