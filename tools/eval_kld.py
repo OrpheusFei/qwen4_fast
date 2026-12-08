@@ -160,9 +160,10 @@ def cmd_dump_bf16_ref(args):
     t0 = time.perf_counter()
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         device_map="auto",
         trust_remote_code=True,
+        use_kernels=False,
     )
     model.eval()
     print(f"Loaded {args.model} in {time.perf_counter() - t0:.1f}s", flush=True)

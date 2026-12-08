@@ -249,8 +249,99 @@ export default function App() {
           </div>
           <p className="cmd-caption">
             {osTab === 'windows'
-              ? 'Detects your NVIDIA GPU, pulls Apache-2.0 weights, adds a Desktop shortcut, and scaffolds Browser Chat, OpenCode, Pi, or OpenClaude on http://127.0.0.1:8080/v1.'
-              : 'Auto-detects GPU/Mac memory, pulls Apache-2.0 weights, and launches an interactive harness scaffolder (Browser Chat UI, OpenCode, Pi, or OpenClaude) on http://127.0.0.1:8080/v1.'}
+              ? 'Detects your NVIDIA GPU, pulls Apache-2.0 weights, and connects straight to Browser Chat, Claude Code, Codex, OpenCode, Pi, Hermes, or Cline on http://127.0.0.1:8080.'
+              : 'Auto-detects GPU/Mac memory, pulls Apache-2.0 weights, and scaffolds a new project for Browser Chat, Claude Code, Codex, OpenCode, Pi, Hermes, or Cline on http://127.0.0.1:8080.'}
+          </p>
+        </section>
+
+        <section className="demo-section" aria-labelledby="demo-heading">
+          <div className="section-bar">
+            <h2 id="demo-heading" className="section-title">
+              See it run
+            </h2>
+            <div className="cat-switch" role="tablist" aria-label="Live demos">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={demoTab === 'twoline'}
+                className={`cat-tab ${demoTab === 'twoline' ? 'active' : ''}`}
+                onClick={() => setDemoTab('twoline')}
+              >
+                2-Line Deploy (RTX 3090)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={demoTab === 'fp6'}
+                className={`cat-tab ${demoTab === 'fp6' ? 'active' : ''}`}
+                onClick={() => setDemoTab('fp6')}
+              >
+                RTX 5090 (1.0×)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={demoTab === 'iq3'}
+                className={`cat-tab ${demoTab === 'iq3' ? 'active' : ''}`}
+                onClick={() => setDemoTab('iq3')}
+              >
+                RTX 3090 (1.0×)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={demoTab === 'ui'}
+                className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
+                onClick={() => setDemoTab('ui')}
+              >
+                Local Chat UI
+              </button>
+            </div>
+          </div>
+
+          <div className="demo-frame">
+            {demoTab === 'twoline' && (
+              <video
+                src="/demos/qwen4_fast_3090_twoline_demo.mp4"
+                autoPlay
+                muted
+                loop
+                playsInline
+                controls
+              />
+            )}
+            {demoTab === 'fp6' && (
+              <img
+                src="/demos/pelican_bike_fp6_think_demo.gif"
+                alt="RTX 5090 --fp6 Thinking-ON 1.0x real-time SVG generation at 768 tok/s"
+                loading="lazy"
+              />
+            )}
+            {demoTab === 'iq3' && (
+              <img
+                src="/demos/pelican_beach_animated_rtx3090.gif"
+                alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
+                loading="lazy"
+              />
+            )}
+            {demoTab === 'ui' && (
+              <img
+                src="/demos/local_chat_ui.png"
+                alt="Built-in offline browser chat UI served at http://127.0.0.1:8080"
+                loading="lazy"
+              />
+            )}
+          </div>
+
+          <p className="cmd-caption">
+            {demoTab === 'twoline' &&
+              'Real end-to-end capture on 1× RTX 3090 running those exact two lines (download & compile sped up with live badges), cutting straight into 1.0× real-time browser chat streaming 2,743 tokens at 279 tok/s (Thinking ON).'}
+            {demoTab === 'fp6' &&
+              'Unedited 1.0× real-time capture on 1× RTX 5090 (--fp6, exact BF16 lm_head, lossless BF16 KV): 9,379 tokens in 12.2 s at 768 tok/s.'}
+            {demoTab === 'iq3' &&
+              'Unedited 1.0× real-time capture on 1× RTX 3090 (GSQ-RCO-IQ3_XXS, 15.95 GiB VRAM, Thinking ON): 7,214 tokens outputting an 11 KB animated SVG with 14 animations at 244 tok/s.'}
+            {demoTab === 'ui' &&
+              'Zero-dependency browser chat UI included out of the box at http://127.0.0.1:8080 when running deploy.sh --serve or deploy.ps1 (same server also speaks /v1/messages for Claude Code, /v1/responses for Codex, and /v1/chat/completions for OpenCode, Pi, Hermes & Cline).'}
           </p>
         </section>
 
@@ -481,97 +572,6 @@ export default function App() {
               })}
             </div>
           </div>
-        </section>
-
-        <section className="demo-section" aria-labelledby="demo-heading">
-          <div className="section-bar">
-            <h2 id="demo-heading" className="section-title">
-              See it run
-            </h2>
-            <div className="cat-switch" role="tablist" aria-label="Live demos">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={demoTab === 'twoline'}
-                className={`cat-tab ${demoTab === 'twoline' ? 'active' : ''}`}
-                onClick={() => setDemoTab('twoline')}
-              >
-                2-Line Deploy (RTX 3090)
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={demoTab === 'fp6'}
-                className={`cat-tab ${demoTab === 'fp6' ? 'active' : ''}`}
-                onClick={() => setDemoTab('fp6')}
-              >
-                RTX 5090 (1.0×)
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={demoTab === 'iq3'}
-                className={`cat-tab ${demoTab === 'iq3' ? 'active' : ''}`}
-                onClick={() => setDemoTab('iq3')}
-              >
-                RTX 3090 (1.0×)
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={demoTab === 'ui'}
-                className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
-                onClick={() => setDemoTab('ui')}
-              >
-                Local Chat UI
-              </button>
-            </div>
-          </div>
-
-          <div className="demo-frame">
-            {demoTab === 'twoline' && (
-              <video
-                src="/demos/qwen4_fast_3090_twoline_demo.mp4"
-                autoPlay
-                muted
-                loop
-                playsInline
-                controls
-              />
-            )}
-            {demoTab === 'fp6' && (
-              <img
-                src="/demos/pelican_bike_fp6_think_demo.gif"
-                alt="RTX 5090 --fp6 Thinking-ON 1.0x real-time SVG generation at 768 tok/s"
-                loading="lazy"
-              />
-            )}
-            {demoTab === 'iq3' && (
-              <img
-                src="/demos/pelican_beach_animated_rtx3090.gif"
-                alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
-                loading="lazy"
-              />
-            )}
-            {demoTab === 'ui' && (
-              <img
-                src="/demos/local_chat_ui.png"
-                alt="Built-in offline browser chat UI served at http://127.0.0.1:8080"
-                loading="lazy"
-              />
-            )}
-          </div>
-
-          <p className="cmd-caption">
-            {demoTab === 'twoline' &&
-              'Real end-to-end capture on 1× RTX 3090 running those exact two lines (download & compile sped up with live badges), cutting straight into 1.0× real-time browser chat streaming 2,743 tokens at 279 tok/s (Thinking ON).'}
-            {demoTab === 'fp6' &&
-              'Unedited 1.0× real-time capture on 1× RTX 5090 (--fp6, exact BF16 lm_head, lossless BF16 KV): 9,379 tokens in 12.2 s at 768 tok/s.'}
-            {demoTab === 'iq3' &&
-              'Unedited 1.0× real-time capture on 1× RTX 3090 (GSQ-RCO-IQ3_XXS, 15.95 GiB VRAM, Thinking ON): 7,214 tokens outputting an 11 KB animated SVG with 14 animations at 244 tok/s.'}
-            {demoTab === 'ui' &&
-              'Zero-dependency browser chat UI included out of the box at http://127.0.0.1:8080 when running deploy.sh --serve or deploy.ps1 (same server also exposes /v1 for OpenCode).'}
-          </p>
         </section>
       </main>
 
