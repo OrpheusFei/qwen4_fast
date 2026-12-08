@@ -1,0 +1,68 @@
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+[Metal] Device: Apple M2 Pro | hw.memsize=16.00 GiB | recommendedMaxWorkingSetSize=11.84 GiB | maxBufferLength=8.88 GiB
+[Metal] Compiled Metal 3.1 shader library in 0.02s
+[Metal] Loaded dense weights (1.78 GiB) in 0.50s | PLE=NVMe pread+LRU | embed=NVMe pread+16MiB cache
+[Metal] Loaded DFlash2 drafter (159.0 MiB wired + NVMe+8MiB cache codebooks)
+[Metal] SysVM: wired=2.21 GiB | comp=0.83 GiB | active=5.78 GiB | avail=7.82 GiB -> target_budget=10.47 GiB
+[Metal] Experts wired: 6587/10240 (64.3% = 7.22 GiB, profile=Q4EP) + cold_lru=384 slots (0.48 GiB) in 4.76s
+[Metal] Ready! max_seq=65536 (INT8 KV) | Total wired Metal=10.46 / 11.84 GiB recWS (16.00 GiB RAM)
+  [PROFILE] T=1 dense             : wall=60.60 ms | gpu=45.80 ms (16.5 tok/s eq)
+  [PROFILE] T=8 verify            : wall=73.39 ms | gpu=66.74 ms (13.6 tok/s eq)
+  [PROFILE] DFlash2 draft         : wall=8.80 ms | gpu=8.56 ms (113.7 tok/s eq)
+  [PROFILE] commit(acc=5)         : wall=2.33 ms | gpu=2.07 ms (429.7 tok/s eq)
+  [PSO]     lm_sgmma_q6_k           : maxT= 832 tgMem= 7744 B simd=32
+  [PSO]     df_lm_sgmma_q6_k        : maxT= 832 tgMem=11296 B simd=32
+  [PSO]     sgmma_q4_0_b8_bf16      : maxT=1024 tgMem= 9792 B simd=32
+  [PSO]     sgmma_q4_k_b8_bf16      : maxT=1024 tgMem= 9792 B simd=32
+  [PSO]     sgmma_sk_q6_k_bf16      : maxT=1024 tgMem= 5632 B simd=32
+  [PSO]     sgmma_sk_q8_0_f32       : maxT=1024 tgMem= 5632 B simd=32
+  [PSO]     moe_gu_sgmma_iq2_xxs    : maxT=1024 tgMem= 7520 B simd=32
+  [PSO]     moe_gu_sgmma_iq3_s      : maxT= 832 tgMem= 7520 B simd=32
+  [PSO]     moe_dn_sgmma_iq3_s      : maxT= 832 tgMem= 7488 B simd=32
+  [MICRO]   lm_head B=1 (sgMMA)     : gpu=4.603 ms (90.6 GB/s)
+  [MICRO]   lm_head B=8 (sgMMA)     : gpu=4.814 ms (86.7 GB/s)
+  [MICRO]   df_lm1 B=7 (sgMMA)      : gpu=5.258 ms (79.3 GB/s)
+  [MICRO]   df_gu B=8 (sgMMA)       : gpu=0.199 ms (71.0 GB/s)
+  [MICRO]   L0 moe_gu T=1 (sgMMA)   : gpu=0.232 ms (18.6 GB/s)
+  [MICRO]   L0 moe_dn T=1 (sgMMA)   : gpu=0.106 ms (34.0 GB/s)
+  [MICRO]   L0 gdn_qkvz B=1         : gpu=0.321 ms (44.1 GB/s)
+  [MICRO]   L0 gdn_qkvz B=8         : gpu=0.252 ms (56.1 GB/s)
+  [MICRO]   L0 gdn_out B=1          : gpu=0.106 ms (64.9 GB/s)
+  [MICRO]   L0 gdn_out B=8          : gpu=0.123 ms (56.0 GB/s)
+  [MICRO]   L0 ahc_down B=1 (Q8_0)  : gpu=0.040 ms (56.3 GB/s)
+  [MICRO]   L0 ahc_up B=1 (Q8_0)    : gpu=0.020 ms (112.3 GB/s)
+  [MICRO]   L20 moe_gu T=1 (IQ3_S)  : gpu=0.191 ms (37.6 GB/s)
+  [MICRO]   L0 gdn_rec B=8          : gpu=0.050 ms (317.0 GB/s)
+=== PROMPT_IDX 0 (36 tokens) ===
+[NOSPEC]  256 tokens | 14.8 tok/s | prefill=68.7 tok/s (ttft=0.524s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 26012 271 550 561 9237 21397
+[DFLASH2] 256 tokens | 15.1 tok/s | avg_accept=2.524 | prefill=88.2 tok/s (ttft=0.408s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 26012 271 550 561 9237 21397
+[PARITY]  256/256 exact match (0-DIFF PASS)
+=== PROMPT_IDX 1 (36 tokens) ===
+[NOSPEC]  256 tokens | 17.1 tok/s | prefill=116.8 tok/s (ttft=0.308s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[DFLASH2] 256 tokens | 33.8 tok/s | avg_accept=4.811 | prefill=71.1 tok/s (ttft=0.506s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[PARITY]  256/256 exact match (0-DIFF PASS)
+=== PROMPT_IDX 2 (70 tokens) ===
+[NOSPEC]  256 tokens | 15.2 tok/s | prefill=115.6 tok/s (ttft=0.605s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 763 328 38690 9546 67 24864 38200 12
+[DFLASH2] 256 tokens | 31.0 tok/s | avg_accept=4.906 | prefill=42.7 tok/s (ttft=1.640s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 763 328 38690 9546 67 24864 38200 12
+[PARITY]  256/256 exact match (0-DIFF PASS)
+=== PROMPT_IDX 3 (284 tokens) ===
+[NOSPEC]  212 tokens | 14.9 tok/s | prefill=110.9 tok/s (ttft=2.560s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[DFLASH2] 212 tokens | 42.3 tok/s | avg_accept=7.889 | prefill=92.7 tok/s (ttft=3.062s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[PARITY]  212/212 exact match (0-DIFF PASS)
+[NVMe] SSD read total=61149.7 MiB (581.3 MB/s) | PLE=1.6 MiB (hit=61.0%) | embed=2.2 MiB | df_cb=2.2 MiB | cold_exp=61143.7 MiB (static=558343, lru=87116, ssd=54020, ram_hit=92.28%) | phys_footprint=10.54 GiB
+
+--- [prose] preview ---
+'# Transformer Attention: The Mechanism Behind Modern Language Models\n\n## The Core Problem Attention Solves\n\nBefore the transformer architecture was introduced in the 2017 paper "Attention Is All You Need," sequence processing relied heavily'
+
+
+--- [code] preview ---
+'# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr):\n    """\n    Main function to sort an array using the quicksort algorithm.\n    Returns a new sorted list without modifying the original array.\n    """\n    # Base case: an em'
+
+
+--- [json] preview ---
+'```json\n[\n  {"host": "srv-prod-us-east-1a", "region": "us-east-1", "cpu_pct": 72.4, "mem_gb": 14.2, "p99_ms": 187, "status": "healthy", "alerts": []},\n  {"host": "srv-prod-us-east-1b", "region": "us-east-1", "cpu_pct": 91.8, "mem_gb": 28.6,'
+
+
+--- [edit] preview ---
+'```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_requests = 0\n        self.successes = 0\n        self.latencies = []\n\n    def record(self, ok: bool, latency'
+

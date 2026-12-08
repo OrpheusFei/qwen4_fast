@@ -146,6 +146,7 @@ struct LayerWeightsMetal {
     // MoE Routed Experts
     uint32_t gu_type = 0, dn_type = 0;
     uint32_t gu_row_bytes = 0, dn_row_bytes = 0, up_off = 0, dn_off = 0, blob_bytes = 0;
+    bool all_static = false;
     id<MTLBuffer> exp_locs = nil; // [256] ColdExpertCache::ExpLoc (shared!)
 };
 
@@ -168,8 +169,8 @@ struct QsaAttnParams   { int base_pos; int n_splits; int use_sparse; int kv_mode
 struct MoeParams       { uint32_t gu_row_bytes; uint32_t dn_row_bytes; uint32_t up_off; uint32_t dn_off; };
 struct LmHeadParams    { uint32_t row_bytes; int active_B; int vocab_limit; int n_parts; };
 
-static constexpr int LM_PARTS       = 256;
-static constexpr int DF_TOPK_BLOCKS = 256;
+static constexpr int LM_PARTS       = 512;
+static constexpr int DF_TOPK_BLOCKS = 512;
 
 // ============================================================================
 // Main Qwen4 Metal 3.1 Engine
@@ -309,19 +310,30 @@ struct Qwen4MetalEngine {
         NSError* err = nil;
         MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
         desc.computeFunction = fn;
-        if (bin_archive) desc.binaryArchives = @[bin_archive];
-        id<MTLComputePipelineState> st = [device newComputePipelineStateWithDescriptor:desc
-                                                                               options:MTLPipelineOptionNone
-                                                                            reflection:nil
-                                                                                 error:&err];
-        if (!st) {
-            std::fprintf(stderr, "[Metal] PSO error for '%s': %s\n", name.c_str(), err.localizedDescription.UTF8String);
-            std::exit(1);
-        }
+        id<MTLComputePipelineState> st = nil;
         if (bin_archive) {
-            NSError* aerr = nil;
-            if ([bin_archive addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) {
-                bin_archive_dirty = true;
+            desc.binaryArchives = @[bin_archive];
+            // Fast path: load directly from pre-compiled binary archive without recompiling!
+            NSError* miss_err = nil;
+            st = [device newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                    reflection:nil
+                                                         error:&miss_err];
+        }
+        if (!st) {
+            st = [device newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&err];
+            if (!st) {
+                std::fprintf(stderr, "[Metal] PSO error for '%s': %s\n", name.c_str(), err.localizedDescription.UTF8String);
+                std::exit(1);
+            }
+            if (bin_archive) {
+                NSError* aerr = nil;
+                if ([bin_archive addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) {
+                    bin_archive_dirty = true;
+                }
             }
         }
         psos[name] = st;
@@ -350,7 +362,8 @@ struct Qwen4MetalEngine {
         accum_gpu_cbs++;
     }
 
-    // Universal Matrix Multiply Dispatcher (B=1 exact, B>1 chunked by 8 -> 100% 0-diff!)
+    // Universal Matrix Multiply Dispatcher (Wave 8: Wave 6 sgMMA + low-tgMem splitk for Dense/DFlash2!)
+    // Guarantees 100% bit-exact 0-DIFF across B=1, B=8, B=16, B=32, B=64!
     void encode_matmul(
         id<MTLComputeCommandEncoder> enc,
         const MSlice& W,
@@ -360,17 +373,28 @@ struct Qwen4MetalEngine {
     ) {
         const char* suf = gtype_suffix(W.gtype);
         if (!suf) { std::fprintf(stderr, "Unsupported gtype %u\n", W.gtype); std::exit(1); }
-        int bt = (B == 1) ? 1 : 8;
-        std::string kname = std::string("mmv_") + suf + (bt == 1 ? "_b1_" : "_b8_") + (out_f32 ? "f32" : "bf16");
-        [enc setComputePipelineState:pso(kname)];
-        [enc setBuffer:W.buf offset:W.offset atIndex:0];
-        [enc setBuffer:X_buf offset:X_off atIndex:1];
-        [enc setBuffer:Y_buf offset:Y_off atIndex:2];
         MmvParams p{W.N, W.K, (uint32_t)W.row_bytes, B};
-        [enc setBytes:&p length:sizeof(p) atIndex:3];
-        NSUInteger gx = (NSUInteger)((W.N + 3) / 4);
-        NSUInteger gy = (NSUInteger)((B + bt - 1) / bt);
-        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (W.N <= 2048 && W.K >= 1024) {
+            std::string kname = std::string("sgmma_sk_") + suf + (out_f32 ? "_f32" : "_bf16");
+            [enc setComputePipelineState:pso(kname)];
+            [enc setBuffer:W.buf offset:W.offset atIndex:0];
+            [enc setBuffer:X_buf offset:X_off atIndex:1];
+            [enc setBuffer:Y_buf offset:Y_off atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            NSUInteger gx = (NSUInteger)((W.N + 7) / 8);
+            NSUInteger gy = (NSUInteger)((B + 7) / 8);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            std::string kname = std::string("sgmma_") + suf + "_b8_" + (out_f32 ? "f32" : "bf16");
+            [enc setComputePipelineState:pso(kname)];
+            [enc setBuffer:W.buf offset:W.offset atIndex:0];
+            [enc setBuffer:X_buf offset:X_off atIndex:1];
+            [enc setBuffer:Y_buf offset:Y_off atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            NSUInteger gx = (NSUInteger)((W.N + 63) / 64);
+            NSUInteger gy = (NSUInteger)((B + 7) / 8);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     }
 
     void encode_copy_u32(
@@ -799,11 +823,13 @@ struct Qwen4MetalEngine {
                 auto* locs = reinterpret_cast<ColdExpertCache::ExpLoc*>(layers[l].exp_locs.contents);
                 std::memset(locs, 0, NUM_EXPERTS * sizeof(ColdExpertCache::ExpLoc));
 
-                // Check if any expert in layer l is static
-                bool any_static = false;
+                // Check if any / all experts in layer l are static
+                bool any_static = false, all_st = true;
                 for (int e = 0; e < NUM_EXPERTS; ++e) {
-                    if (exp_slab_id[l * NUM_EXPERTS + e] >= 0) { any_static = true; break; }
+                    if (exp_slab_id[l * NUM_EXPERTS + e] >= 0) any_static = true;
+                    else all_st = false;
                 }
+                layers[l].all_static = all_st;
                 if (any_static) {
                     std::string bname = "L" + std::to_string(l) + ".moe.blobs";
                     const auto& e_ent = mf.entry(bname);
@@ -1311,7 +1337,7 @@ struct Qwen4MetalEngine {
                     [enc dispatchThreadgroups:MTLSizeMake((cnt + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
 
-                // Shared Expert (runs right here — and on 16GB tier, we can sync right before routed MoE!)
+                // Shared Expert (runs inside the same CB before sync, so ZERO extra CB split!)
                 [enc setComputePipelineState:pso("k_sh_gate_dot_f32")];
                 [enc setBuffer:lw.moe_sh_gate.buf offset:lw.moe_sh_gate.offset atIndex:0];
                 [enc setBuffer:b_mixed offset:0 atIndex:1];
@@ -1326,8 +1352,8 @@ struct Qwen4MetalEngine {
                 [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 encode_matmul(enc, lw.moe_sh_d, b_sh_act, 0, b_sh_out, 0, B, false);
 
-                // If 16GB cold-expert streaming is active: commit up to here, check topk_ids & ensure LRU!
-                if (need_cold_stream) {
+                // Sync ONLY for ColdExpertCache::ensure_layer() on 16GB tier (1 CB per layer instead of 2!)
+                if (need_cold_stream && !lw.all_static) {
                     [enc endEncoding];
                     commit_and_wait(cb);
                     auto* locs = reinterpret_cast<ColdExpertCache::ExpLoc*>(lw.exp_locs.contents);
@@ -1336,36 +1362,13 @@ struct Qwen4MetalEngine {
                     enc = [cb computeCommandEncoder];
                 }
 
-                // MoE Routed Experts
+                // MoE Routed Experts (Unified 7.5 KB tgMem sgMMA for ALL B >= 1 -> 100% 0-DIFF B=1..64!)
                 MoeParams mp{lw.gu_row_bytes, lw.dn_row_bytes, lw.up_off, lw.dn_off};
                 const char* gu_suf = gtype_suffix(lw.gu_type);
                 const char* dn_suf = gtype_suffix(lw.dn_type);
-                if (B == 1) {
-                    [enc setComputePipelineState:pso(std::string("moe_gu_t1_") + gu_suf)];
-                    [enc setBuffer:lw.exp_locs offset:0 atIndex:0];
-                    [enc setBuffer:exp_slabs[0] offset:0 atIndex:1];
-                    [enc setBuffer:exp_slabs[1] offset:0 atIndex:2];
-                    [enc setBuffer:exp_slabs[2] offset:0 atIndex:3];
-                    [enc setBuffer:exp_stage    offset:0 atIndex:4];
-                    [enc setBuffer:b_topk_ids   offset:0 atIndex:5];
-                    [enc setBuffer:b_mixed      offset:0 atIndex:6];
-                    [enc setBuffer:b_moe_inter  offset:0 atIndex:7];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc dispatchThreadgroups:MTLSizeMake(8, 128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                    [enc setComputePipelineState:pso(std::string("moe_dn_t1_") + dn_suf)];
-                    [enc setBuffer:lw.exp_locs offset:0 atIndex:0];
-                    [enc setBuffer:exp_slabs[0] offset:0 atIndex:1];
-                    [enc setBuffer:exp_slabs[1] offset:0 atIndex:2];
-                    [enc setBuffer:exp_slabs[2] offset:0 atIndex:3];
-                    [enc setBuffer:exp_stage    offset:0 atIndex:4];
-                    [enc setBuffer:b_topk_ids   offset:0 atIndex:5];
-                    [enc setBuffer:b_topk_w     offset:0 atIndex:6];
-                    [enc setBuffer:b_moe_inter  offset:0 atIndex:7];
-                    [enc setBuffer:b_moe_part8  offset:0 atIndex:8];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake(8, 256, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {
+                int is_t1 = (B == 1) ? 1 : 0;
+                int max_exp_grid = (B == 1) ? TOP_K : std::min(256, B * TOP_K);
+                if (B > 1) {
                     [enc setComputePipelineState:pso("k_moe_group_tokens")];
                     [enc setBuffer:b_topk_ids    offset:0 atIndex:0];
                     [enc setBuffer:b_exp_off     offset:0 atIndex:1];
@@ -1375,40 +1378,40 @@ struct Qwen4MetalEngine {
                     [enc setBuffer:b_sorted_slot offset:0 atIndex:5];
                     [enc setBytes:&B length:sizeof(B) atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                    int max_exp_grid = std::min(256, B * TOP_K);
-                    [enc setComputePipelineState:pso(std::string("moe_gu_grp_") + gu_suf)];
-                    [enc setBuffer:lw.exp_locs  offset:0 atIndex:0];
-                    [enc setBuffer:exp_slabs[0] offset:0 atIndex:1];
-                    [enc setBuffer:exp_slabs[1] offset:0 atIndex:2];
-                    [enc setBuffer:exp_slabs[2] offset:0 atIndex:3];
-                    [enc setBuffer:exp_stage    offset:0 atIndex:4];
-                    [enc setBuffer:b_act_exp    offset:0 atIndex:5];
-                    [enc setBuffer:b_n_act      offset:0 atIndex:6];
-                    [enc setBuffer:b_exp_off    offset:0 atIndex:7];
-                    [enc setBuffer:b_sorted_tok offset:0 atIndex:8];
-                    [enc setBuffer:b_mixed      offset:0 atIndex:9];
-                    [enc setBuffer:b_moe_inter  offset:0 atIndex:10];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:11];
-                    [enc dispatchThreadgroups:MTLSizeMake(max_exp_grid, 128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                    [enc setComputePipelineState:pso(std::string("moe_dn_grp_") + dn_suf)];
-                    [enc setBuffer:lw.exp_locs   offset:0 atIndex:0];
-                    [enc setBuffer:exp_slabs[0]  offset:0 atIndex:1];
-                    [enc setBuffer:exp_slabs[1]  offset:0 atIndex:2];
-                    [enc setBuffer:exp_slabs[2]  offset:0 atIndex:3];
-                    [enc setBuffer:exp_stage     offset:0 atIndex:4];
-                    [enc setBuffer:b_act_exp     offset:0 atIndex:5];
-                    [enc setBuffer:b_n_act       offset:0 atIndex:6];
-                    [enc setBuffer:b_exp_off     offset:0 atIndex:7];
-                    [enc setBuffer:b_sorted_tok  offset:0 atIndex:8];
-                    [enc setBuffer:b_sorted_slot offset:0 atIndex:9];
-                    [enc setBuffer:b_topk_w      offset:0 atIndex:10];
-                    [enc setBuffer:b_moe_inter   offset:0 atIndex:11];
-                    [enc setBuffer:b_moe_part8   offset:0 atIndex:12];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:13];
-                    [enc dispatchThreadgroups:MTLSizeMake(max_exp_grid, 256, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
+                [enc setComputePipelineState:pso(std::string("moe_gu_sgmma_") + gu_suf)];
+                [enc setBuffer:lw.exp_locs  offset:0 atIndex:0];
+                [enc setBuffer:exp_slabs[0] offset:0 atIndex:1];
+                [enc setBuffer:exp_slabs[1] offset:0 atIndex:2];
+                [enc setBuffer:exp_slabs[2] offset:0 atIndex:3];
+                [enc setBuffer:exp_stage    offset:0 atIndex:4];
+                [enc setBuffer:(B == 1 ? b_topk_ids : b_act_exp) offset:0 atIndex:5];
+                [enc setBuffer:b_n_act      offset:0 atIndex:6];
+                [enc setBuffer:b_exp_off    offset:0 atIndex:7];
+                [enc setBuffer:b_sorted_tok offset:0 atIndex:8];
+                [enc setBuffer:b_mixed      offset:0 atIndex:9];
+                [enc setBuffer:b_moe_inter  offset:0 atIndex:10];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:11];
+                [enc setBytes:&is_t1 length:sizeof(is_t1) atIndex:12];
+                [enc dispatchThreadgroups:MTLSizeMake(max_exp_grid, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso(std::string("moe_dn_sgmma_") + dn_suf)];
+                [enc setBuffer:lw.exp_locs   offset:0 atIndex:0];
+                [enc setBuffer:exp_slabs[0]  offset:0 atIndex:1];
+                [enc setBuffer:exp_slabs[1]  offset:0 atIndex:2];
+                [enc setBuffer:exp_slabs[2]  offset:0 atIndex:3];
+                [enc setBuffer:exp_stage     offset:0 atIndex:4];
+                [enc setBuffer:(B == 1 ? b_topk_ids : b_act_exp) offset:0 atIndex:5];
+                [enc setBuffer:b_n_act       offset:0 atIndex:6];
+                [enc setBuffer:b_exp_off     offset:0 atIndex:7];
+                [enc setBuffer:b_sorted_tok  offset:0 atIndex:8];
+                [enc setBuffer:b_sorted_slot offset:0 atIndex:9];
+                [enc setBuffer:b_topk_w      offset:0 atIndex:10];
+                [enc setBuffer:b_moe_inter   offset:0 atIndex:11];
+                [enc setBuffer:b_moe_part8   offset:0 atIndex:12];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:13];
+                [enc setBytes:&is_t1 length:sizeof(is_t1) atIndex:14];
+                [enc dispatchThreadgroups:MTLSizeMake(max_exp_grid, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 // FFN HC Combine (+ optional cvec) + Next Layer Attn HC Norm!
                 {
@@ -1448,29 +1451,14 @@ struct Qwen4MetalEngine {
                 [enc dispatchThreadgroups:MTLSizeMake(lm_B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 const char* lm_suf = gtype_suffix(w_lm_head.gtype);
-                if (lm_B == 1) {
-                    [enc setComputePipelineState:pso(std::string("lm_arg1_") + lm_suf + "_b1")];
-                    [enc setBuffer:w_lm_head.buf offset:w_lm_head.offset atIndex:0];
-                    [enc setBuffer:b_mixed offset:0 atIndex:1];
-                    [enc setBuffer:b_lm_part_v offset:0 atIndex:2];
-                    [enc setBuffer:b_lm_part_i offset:0 atIndex:3];
-                    LmHeadParams lmp{(uint32_t)w_lm_head.row_bytes, 1, VOCAB_SIZE, LM_PARTS};
-                    [enc setBytes:&lmp length:sizeof(lmp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(LM_PARTS, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {
-                    auto st1 = pso(std::string("lm_arg1_") + lm_suf + "_b8");
-                    for (int b0 = 0; b0 < lm_B; b0 += 8) {
-                        int ab = std::min(8, lm_B - b0);
-                        [enc setComputePipelineState:st1];
-                        [enc setBuffer:w_lm_head.buf offset:w_lm_head.offset atIndex:0];
-                        [enc setBuffer:b_mixed offset:(size_t)b0 * HIDDEN_SIZE * 2 atIndex:1];
-                        [enc setBuffer:b_lm_part_v offset:(size_t)b0 * LM_PARTS * sizeof(float) atIndex:2];
-                        [enc setBuffer:b_lm_part_i offset:(size_t)b0 * LM_PARTS * sizeof(int) atIndex:3];
-                        LmHeadParams lmp{(uint32_t)w_lm_head.row_bytes, ab, VOCAB_SIZE, LM_PARTS};
-                        [enc setBytes:&lmp length:sizeof(lmp) atIndex:4];
-                        [enc dispatchThreadgroups:MTLSizeMake(LM_PARTS, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    }
-                }
+                [enc setComputePipelineState:pso(std::string("lm_sgmma_") + lm_suf)];
+                [enc setBuffer:w_lm_head.buf offset:w_lm_head.offset atIndex:0];
+                [enc setBuffer:b_mixed offset:0 atIndex:1];
+                [enc setBuffer:b_lm_part_v offset:0 atIndex:2];
+                [enc setBuffer:b_lm_part_i offset:0 atIndex:3];
+                LmHeadParams lmp{(uint32_t)w_lm_head.row_bytes, lm_B, VOCAB_SIZE, LM_PARTS};
+                [enc setBytes:&lmp length:sizeof(lmp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(LM_PARTS, (NSUInteger)((lm_B + 7) / 8), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 int nparts = LM_PARTS;
                 [enc setComputePipelineState:pso("k_lm_head_argmax_stage2")];
                 [enc setBuffer:b_lm_part_v offset:0 atIndex:0];
@@ -1603,7 +1591,7 @@ struct Qwen4MetalEngine {
 
             // Top-16 LM-Head on slots 1..7 + h_proj!
             const char* lm_suf = gtype_suffix(w_lm_head.gtype);
-            [enc setComputePipelineState:pso(std::string("df_lm1_") + lm_suf)];
+            [enc setComputePipelineState:pso(std::string("df_lm_sgmma_") + lm_suf)];
             [enc setBuffer:w_lm_head.buf offset:w_lm_head.offset atIndex:0];
             [enc setBuffer:b_df_xn offset:(size_t)HIDDEN_SIZE * 2 atIndex:1];
             [enc setBuffer:b_df_part_v offset:0 atIndex:2];
@@ -1893,7 +1881,166 @@ struct Qwen4MetalEngine {
             bench("DFlash2 draft",  [&]() { dflash2_draft(100, 64, outb); }, 10);
             bench("commit(acc=5)",  [&]() { commit_verify_state(dummy, 5, 64); }, 10);
         }
+        // Micro-kernel roofline breakdown (ms + effective GB/s!)
+        auto bench_gpu = [&](const char* name, double bytes_mb, auto encode_fn, int iters) {
+            @autoreleasepool {
+                for (int w = 0; w < 2; ++w) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    for (int k = 0; k < 4; ++k) encode_fn(enc);
+                    [enc endEncoding];
+                    commit_and_wait(cb);
+                }
+                accum_gpu_sec = 0.0;
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (int i = 0; i < iters; ++i) encode_fn(enc);
+                [enc endEncoding];
+                commit_and_wait(cb);
+                double ms = (accum_gpu_sec * 1000.0) / iters;
+                double gbps = (bytes_mb > 0 && ms > 0) ? (bytes_mb / ms) : 0.0;
+                std::printf("  [MICRO]   %-24s: gpu=%.3f ms (%.1f GB/s)\n", name, ms, gbps);
+            }
+        };
+        const char* pso_chk[] = {
+            "lm_sgmma_q6_k", "df_lm_sgmma_q6_k", "sgmma_q4_0_b8_bf16",
+            "sgmma_q4_k_b8_bf16", "sgmma_sk_q6_k_bf16", "sgmma_sk_q8_0_f32",
+            "moe_gu_sgmma_iq2_xxs", "moe_gu_sgmma_iq3_s", "moe_dn_sgmma_iq3_s"
+        };
+        for (const char* pn : pso_chk) {
+            id<MTLComputePipelineState> st = pso(pn);
+            std::printf("  [PSO]     %-24s: maxT=%4lu tgMem=%5lu B simd=%lu\n",
+                        pn, (unsigned long)st.maxTotalThreadsPerThreadgroup,
+                        (unsigned long)st.staticThreadgroupMemoryLength,
+                        (unsigned long)st.threadExecutionWidth);
+        }
+        bench_gpu("lm_head B=1 (sgMMA)", w_lm_head.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:pso(std::string("lm_sgmma_") + gtype_suffix(w_lm_head.gtype))];
+            [enc setBuffer:w_lm_head.buf offset:w_lm_head.offset atIndex:0];
+            [enc setBuffer:b_mixed offset:0 atIndex:1];
+            [enc setBuffer:b_lm_part_v offset:0 atIndex:2];
+            [enc setBuffer:b_lm_part_i offset:0 atIndex:3];
+            LmHeadParams lmp{(uint32_t)w_lm_head.row_bytes, 1, VOCAB_SIZE, LM_PARTS};
+            [enc setBytes:&lmp length:sizeof(lmp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(LM_PARTS, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }, 10);
+        bench_gpu("lm_head B=8 (sgMMA)", w_lm_head.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:pso(std::string("lm_sgmma_") + gtype_suffix(w_lm_head.gtype))];
+            [enc setBuffer:w_lm_head.buf offset:w_lm_head.offset atIndex:0];
+            [enc setBuffer:b_mixed offset:0 atIndex:1];
+            [enc setBuffer:b_lm_part_v offset:0 atIndex:2];
+            [enc setBuffer:b_lm_part_i offset:0 atIndex:3];
+            LmHeadParams lmp{(uint32_t)w_lm_head.row_bytes, 8, VOCAB_SIZE, LM_PARTS};
+            [enc setBytes:&lmp length:sizeof(lmp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(LM_PARTS, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }, 10);
+        if (has_dflash) {
+            bench_gpu("df_lm1 B=7 (sgMMA)", w_lm_head.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+                [enc setComputePipelineState:pso(std::string("df_lm_sgmma_") + gtype_suffix(w_lm_head.gtype))];
+                [enc setBuffer:w_lm_head.buf offset:w_lm_head.offset atIndex:0];
+                [enc setBuffer:b_df_xn offset:(size_t)HIDDEN_SIZE * 2 atIndex:1];
+                [enc setBuffer:b_df_part_v offset:0 atIndex:2];
+                [enc setBuffer:b_df_part_i offset:0 atIndex:3];
+                LmHeadParams lmp{(uint32_t)w_lm_head.row_bytes, 7, df_vocab_limit, DF_TOPK_BLOCKS};
+                [enc setBytes:&lmp length:sizeof(lmp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(DF_TOPK_BLOCKS, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }, 10);
+            bench_gpu("df_gu B=8 (sgMMA)", df_layers[0].gu.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+                encode_matmul(enc, df_layers[0].gu, b_df_c1, 0, b_df_gu, 0, 8, false);
+            }, 20);
+        }
+        // Also measure L0 MoE routed T=1 (8 experts via 7.5 KB sgMMA!)
+        bench_gpu("L0 moe_gu T=1 (sgMMA)", (8.0 * layers[0].dn_off) / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            MoeParams mp{layers[0].gu_row_bytes, layers[0].dn_row_bytes, layers[0].up_off, layers[0].dn_off};
+            int is_t1 = 1;
+            [enc setComputePipelineState:pso(std::string("moe_gu_sgmma_") + gtype_suffix(layers[0].gu_type))];
+            [enc setBuffer:layers[0].exp_locs offset:0 atIndex:0];
+            [enc setBuffer:exp_slabs[0] offset:0 atIndex:1];
+            [enc setBuffer:exp_slabs[1] offset:0 atIndex:2];
+            [enc setBuffer:exp_slabs[2] offset:0 atIndex:3];
+            [enc setBuffer:exp_stage    offset:0 atIndex:4];
+            [enc setBuffer:b_topk_ids   offset:0 atIndex:5];
+            [enc setBuffer:b_n_act      offset:0 atIndex:6];
+            [enc setBuffer:b_exp_off    offset:0 atIndex:7];
+            [enc setBuffer:b_sorted_tok offset:0 atIndex:8];
+            [enc setBuffer:b_mixed      offset:0 atIndex:9];
+            [enc setBuffer:b_moe_inter  offset:0 atIndex:10];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:11];
+            [enc setBytes:&is_t1 length:sizeof(is_t1) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(8, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }, 20);
+        bench_gpu("L0 moe_dn T=1 (sgMMA)", (8.0 * (layers[0].blob_bytes - layers[0].dn_off)) / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            MoeParams mp{layers[0].gu_row_bytes, layers[0].dn_row_bytes, layers[0].up_off, layers[0].dn_off};
+            int is_t1 = 1;
+            [enc setComputePipelineState:pso(std::string("moe_dn_sgmma_") + gtype_suffix(layers[0].dn_type))];
+            [enc setBuffer:layers[0].exp_locs offset:0 atIndex:0];
+            [enc setBuffer:exp_slabs[0] offset:0 atIndex:1];
+            [enc setBuffer:exp_slabs[1] offset:0 atIndex:2];
+            [enc setBuffer:exp_slabs[2] offset:0 atIndex:3];
+            [enc setBuffer:exp_stage    offset:0 atIndex:4];
+            [enc setBuffer:b_topk_ids   offset:0 atIndex:5];
+            [enc setBuffer:b_n_act      offset:0 atIndex:6];
+            [enc setBuffer:b_exp_off    offset:0 atIndex:7];
+            [enc setBuffer:b_sorted_tok offset:0 atIndex:8];
+            [enc setBuffer:b_sorted_slot offset:0 atIndex:9];
+            [enc setBuffer:b_topk_w     offset:0 atIndex:10];
+            [enc setBuffer:b_moe_inter  offset:0 atIndex:11];
+            [enc setBuffer:b_moe_part8  offset:0 atIndex:12];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:13];
+            [enc setBytes:&is_t1 length:sizeof(is_t1) atIndex:14];
+            [enc dispatchThreadgroups:MTLSizeMake(8, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }, 20);
+        bench_gpu("L0 gdn_qkvz B=1", layers[0].gdn_qkvz.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].gdn_qkvz, b_mixed, 0, b_gdn_qkvz, 0, 1, false);
+        }, 20);
+        bench_gpu("L0 gdn_qkvz B=8", layers[0].gdn_qkvz.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].gdn_qkvz, b_mixed, 0, b_gdn_qkvz, 0, 8, false);
+        }, 20);
+        bench_gpu("L0 gdn_out B=1", layers[0].gdn_out.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].gdn_out, b_gdn_core, 0, b_block_out, 0, 1, false);
+        }, 20);
+        bench_gpu("L0 gdn_out B=8", layers[0].gdn_out.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].gdn_out, b_gdn_core, 0, b_block_out, 0, 8, false);
+        }, 20);
+        bench_gpu("L0 ahc_down B=1 (Q8_0)", layers[0].ahc_down_inj.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].ahc_down_inj, b_normed, 0, b_hc_down_inj_f32, 0, 1, true);
+        }, 20);
+        bench_gpu("L0 ahc_up B=1 (Q8_0)", layers[0].ahc_up.nbytes / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_matmul(enc, layers[0].ahc_up, b_hc_down, 0, b_hc_up, 0, 1, false);
+        }, 20);
+        bench_gpu("L20 moe_gu T=1 (IQ3_S)", (8.0 * layers[20].dn_off) / 1e6, [&](id<MTLComputeCommandEncoder> enc) {
+            MoeParams mp{layers[20].gu_row_bytes, layers[20].dn_row_bytes, layers[20].up_off, layers[20].dn_off};
+            int is_t1 = 1;
+            [enc setComputePipelineState:pso(std::string("moe_gu_sgmma_") + gtype_suffix(layers[20].gu_type))];
+            [enc setBuffer:layers[20].exp_locs offset:0 atIndex:0];
+            [enc setBuffer:exp_slabs[0] offset:0 atIndex:1];
+            [enc setBuffer:exp_slabs[1] offset:0 atIndex:2];
+            [enc setBuffer:exp_slabs[2] offset:0 atIndex:3];
+            [enc setBuffer:exp_stage    offset:0 atIndex:4];
+            [enc setBuffer:b_topk_ids   offset:0 atIndex:5];
+            [enc setBuffer:b_n_act      offset:0 atIndex:6];
+            [enc setBuffer:b_exp_off    offset:0 atIndex:7];
+            [enc setBuffer:b_sorted_tok offset:0 atIndex:8];
+            [enc setBuffer:b_mixed      offset:0 atIndex:9];
+            [enc setBuffer:b_moe_inter  offset:0 atIndex:10];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:11];
+            [enc setBytes:&is_t1 length:sizeof(is_t1) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(8, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }, 20);
+        bench_gpu("L0 gdn_rec B=8", 16.0, [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:pso("k_gdn_recurrence")];
+            [enc setBuffer:b_gdn_qkvz offset:0 atIndex:0];
+            [enc setBuffer:b_gdn_ba_f32 offset:0 atIndex:1];
+            [enc setBuffer:layers[0].gdn_neg_A.buf offset:layers[0].gdn_neg_A.offset atIndex:2];
+            [enc setBuffer:layers[0].gdn_dt_bias.buf offset:layers[0].gdn_dt_bias.offset atIndex:3];
+            [enc setBuffer:b_gdn_state[0] offset:0 atIndex:4];
+            [enc setBuffer:b_gdn_core offset:0 atIndex:5];
+            GdnRecParams grp{8, 0, 1};
+            [enc setBytes:&grp length:sizeof(grp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }, 20);
         reset_state();
+        std::fflush(stdout);
     }
 
     void print_nvme_stats(double total_sec) {

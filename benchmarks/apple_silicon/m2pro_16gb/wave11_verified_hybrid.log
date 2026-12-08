@@ -1,0 +1,41 @@
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+[Metal] Device: Apple M2 Pro | hw.memsize=16.00 GiB | recommendedMaxWorkingSetSize=11.84 GiB | maxBufferLength=8.88 GiB
+[Metal] Compiled Metal 3.1 shader library in 0.01s
+[Metal] Loaded dense weights (1.78 GiB) in 0.51s | PLE=NVMe pread+LRU | embed=NVMe pread+16MiB cache
+[Metal] Loaded DFlash2 drafter (159.0 MiB wired + NVMe+8MiB cache codebooks)
+[Metal] SysVM: wired=2.16 GiB | comp=1.14 GiB | active=3.35 GiB | avail=9.24 GiB -> target_budget=10.20 GiB
+[Metal] Experts wired: 6345/10240 (62.0% = 6.95 GiB, profile=Q4EP) + cold_lru=384 slots (0.48 GiB) in 3.82s
+[Metal] Ready! max_seq=65536 (INT8 KV) | Total wired Metal=10.20 / 11.84 GiB recWS (16.00 GiB RAM)
+=== PROMPT_IDX 0 (36 tokens) ===
+[NOSPEC]  256 tokens | 12.3 tok/s | prefill=8.0 tok/s (ttft=4.487s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 26012 271 760 41163 17120 11
+[HYBRID] 256 tokens | 12.5 tok/s | avg_accept=2.425 | prefill=91.1 tok/s (ttft=0.395s) | first 16 ids: 2 60277 59930 25 561 26898 2074 40967 17722 11106 26012 271 760 41163 17120 11
+[PARITY]  256/256 exact match (0-DIFF PASS)
+=== PROMPT_IDX 1 (36 tokens) ===
+[NOSPEC]  256 tokens | 15.8 tok/s | prefill=88.5 tok/s (ttft=0.407s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[HYBRID] 256 tokens | 29.8 tok/s | avg_accept=4.397 | prefill=92.6 tok/s (ttft=0.389s) | first 16 ids: 2 3297 5607 366 29806 303 12654 271 71093 12305 198 727 3841 6646 10620 1590
+[PARITY]  256/256 exact match (0-DIFF PASS)
+=== PROMPT_IDX 2 (70 tokens) ===
+[NOSPEC]  256 tokens | 13.4 tok/s | prefill=108.5 tok/s (ttft=0.645s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 3147 2817 9546 67 24864 38200 12 16
+[HYBRID] 256 tokens | 21.2 tok/s | avg_accept=3.643 | prefill=97.5 tok/s (ttft=0.718s) | first 16 ids: 71093 2164 198 58 198 220 5046 3662 3147 2817 9546 67 24864 38200 12 16
+[PARITY]  256/256 exact match (0-DIFF PASS)
+=== PROMPT_IDX 3 (284 tokens) ===
+[NOSPEC]  212 tokens | 13.4 tok/s | prefill=115.0 tok/s (ttft=2.469s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[HYBRID] 212 tokens | 42.8 tok/s | avg_accept=9.591 | prefill=118.2 tok/s (ttft=2.403s) | first 16 ids: 71093 12305 198 1005 22784 4272 570 25 198 262 687 1259 2251 3676 701 11
+[PARITY]  212/212 exact match (0-DIFF PASS)
+[NVMe] SSD read total=87944.7 MiB (712.1 MB/s) | PLE=1.8 MiB (hit=59.8%) | embed=2.3 MiB | df_cb=2.0 MiB | cold_exp=87938.6 MiB (static=555496, lru=86649, ssd=77531, ram_hit=89.23%) | phys_footprint=10.27 GiB
+
+--- [prose] preview ---
+'# Transformer Attention: The Mechanism Behind Modern Language Models\n\nThe transformer architecture, introduced in the landmark 2017 paper "Attention Is All You Need" by Vaswani and colleagues at Google, fundamentally reshaped the landscape '
+
+
+--- [code] preview ---
+'# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr):\n    """\n    Main function to sort an array using the quicksort algorithm.\n    Returns a new sorted list without modifying the original array.\n    """\n    # Base case: an em'
+
+
+--- [json] preview ---
+'```json\n[\n  {"host":"web-prod-us-east-1a","region":"us-east-1","cpu_pct":72.4,"mem_gb":14.2,"p99_ms":187,"status":"healthy","alerts":[]},\n  {"host":"api-gw-eu-west-2b","region":"eu-west-2","cpu_pct":91.8,"mem_gb":28.6,"p99_ms":1342,"status"'
+
+
+--- [edit] preview ---
+'```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_requests = 0\n        self.successes = 0\n        self.latencies = []\n\n    def record(self, ok: bool, latency'
+
