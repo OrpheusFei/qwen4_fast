@@ -422,7 +422,7 @@ if ($NeedDownload) {
             }
             Write-Host "  Compiling $BinName locally for sm_$SmNum..."
             if ($Track -eq "nvfp4") {
-                & nvcc -O3 -std=c++17 -Icsrc -gencode=arch=compute_120a,code=sm_120a --use_fast_math csrc\engine.cu -o qwen4_fast.exe.new -lcudart
+                & nvcc -O3 -std=c++17 -Icsrc "-gencode=arch=compute_120a,code=sm_120a" --use_fast_math csrc\engine.cu -o qwen4_fast.exe.new -lcudart
                 Assert-Ok "Compiling qwen4_fast.exe"
                 Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast.exe.new") -DestFile $BinPath
             } else {
