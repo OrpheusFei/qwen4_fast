@@ -226,7 +226,7 @@ export default function App() {
               className={`cat-tab ${osTab === 'linux' ? 'active' : ''}`}
               onClick={() => setOsTab('linux')}
             >
-              Linux
+              Linux / macOS
             </button>
             <button
               type="button"
