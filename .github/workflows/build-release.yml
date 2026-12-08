@@ -1,0 +1,101 @@
+name: Build Release Binaries (Linux & Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.8 (compiler + cublas)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.0'
+          sub-packages: '["cuda-nvcc", "cuda-cudart-dev", "libcublas-dev", "cuda-cccl"]'
+
+      - name: Compile multi-arch qwen4_fast_iq (sm_86 + sm_89 + sm_120) and Blackwell qwen4_fast (sm_120a)
+        run: |
+          export PATH="/usr/local/cuda/bin:${PATH}"
+          nvcc --version
+          nvcc -O3 -std=c++17 --use_fast_math \
+            -gencode arch=compute_86,code=sm_86 \
+            -gencode arch=compute_89,code=sm_89 \
+            -gencode arch=compute_120,code=sm_120 \
+            csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+          nvcc -O3 -std=c++17 --use_fast_math \
+            -gencode=arch=compute_120a,code=sm_120a \
+            -Xcompiler -fopenmp \
+            csrc/engine.cu -o qwen4_fast -lcudart
+          tar -czf qwen4_fast-linux-x86_64.tar.gz qwen4_fast_iq qwen4_fast
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: qwen4_fast-linux-x86_64.tar.gz
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.8
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.0'
+          method: 'local'
+          sub-packages: '["nvcc_12.8", "cudart_12.8", "cublas_12.8", "cublas_dev_12.8"]'
+
+      - name: Compile Windows fatbins (qwen4_fast_iq.exe + qwen4_fast.exe) and bundle CUDA runtime DLLs
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          nvcc --version
+          nvcc -O3 -std=c++17 --use_fast_math ^
+            -gencode arch=compute_86,code=sm_86 ^
+            -gencode arch=compute_89,code=sm_89 ^
+            -gencode arch=compute_120,code=sm_120 ^
+            csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe
+          nvcc -O3 -std=c++17 --use_fast_math ^
+            -gencode=arch=compute_120a,code=sm_120a ^
+            csrc\engine.cu -o qwen4_fast.exe -lcudart
+
+      - name: Package self-contained Windows zip (no CUDA Toolkit required by user)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist_win | Out-Null
+          Copy-Item qwen4_fast_iq.exe, qwen4_fast.exe dist_win\
+          $cudaBin = Join-Path $env:CUDA_PATH "bin"
+          foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+            $p = Join-Path $cudaBin $dll
+            if (Test-Path $p) { Copy-Item $p dist_win\ }
+          }
+          Compress-Archive -Path dist_win\* -DestinationPath qwen4_fast-windows-x86_64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: qwen4_fast-windows-x86_64.zip
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/linux-x86_64/qwen4_fast-linux-x86_64.tar.gz
+            artifacts/windows-x86_64/qwen4_fast-windows-x86_64.zip

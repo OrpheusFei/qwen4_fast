@@ -27,6 +27,10 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#ifdef _WIN32
+#define fseeko _fseeki64
+#define ftello _ftelli64
+#endif
 
 #include "model_format_iq.hpp"
 #include "kernels_iq_sm86.cuh"
@@ -91,7 +95,7 @@ struct Q4IQFile {
     bool has(const std::string& name) const { return map.find(name) != map.end(); }
 
     void read_slice(uint64_t file_off, void* dst, size_t nbytes) {
-        fseeko(fp, (off_t)file_off, SEEK_SET);
+        fseeko(fp, (int64_t)file_off, SEEK_SET);
         size_t done = 0;
         uint8_t* p = reinterpret_cast<uint8_t*>(dst);
         while (done < nbytes) {
@@ -170,7 +174,7 @@ static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t&
     if (!f) { fprintf(stderr, "Cannot open PLE GGUF %s\n", path.c_str()); std::exit(1); }
     auto rd_u32 = [&]() { uint32_t v=0; if (fread(&v,4,1,f)!=1) exit(1); return v; };
     auto rd_u64 = [&]() { uint64_t v=0; if (fread(&v,8,1,f)!=1) exit(1); return v; };
-    auto skip_str = [&]() { uint64_t l = rd_u64(); fseeko(f, (off_t)l, SEEK_CUR); };
+    auto skip_str = [&]() { uint64_t l = rd_u64(); fseeko(f, (int64_t)l, SEEK_CUR); };
     std::function<void(uint32_t)> skip_val = [&](uint32_t vt) {
         if (vt==0||vt==1||vt==7) fseeko(f, 1, SEEK_CUR);
         else if (vt==2||vt==3)   fseeko(f, 2, SEEK_CUR);
@@ -898,7 +902,7 @@ struct Qwen4IQEngine {
             uint64_t ple_off = find_gguf_first_tensor_offset(ple_gguf_path, ple_bytes);
             CUDA_CHECK(cudaHostAlloc(&h_ple_uva, ple_bytes, cudaHostAllocMapped));
             FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
-            fseeko(pf, (off_t)ple_off, SEEK_SET);
+            fseeko(pf, (int64_t)ple_off, SEEK_SET);
             size_t done = 0;
             while (done < ple_bytes) {
                 size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);

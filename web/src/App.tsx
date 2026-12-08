@@ -127,6 +127,9 @@ export default function App() {
   }, []);
 
   const [category, setCategory] = useState<CategoryKey>(availableCategories[0] ?? 'consumer');
+  const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
+    typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
+  );
   const [selectedId, setSelectedId] = useState<string>(
     groupsByCategory[availableCategories[0] ?? 'consumer']?.[0]?.best.id ?? data.gpus[0]?.id ?? ''
   );
@@ -163,7 +166,9 @@ export default function App() {
     }
   };
 
-  const installCmd = `git clone ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh --serve`;
+  const linuxInstallCmd = `git clone ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh --serve`;
+  const winInstallCmd = `irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex`;
+  const installCmd = osTab === 'windows' ? winInstallCmd : linuxInstallCmd;
 
   const opencodeSnippet = `{
   "$schema": "https://opencode.ai/config.json",
@@ -206,22 +211,41 @@ export default function App() {
 
       <main className="container">
         <section className="hero">
-          <h1>
-            Qwen4-35B-A3B on your GPU,{' '}
-            <span style={{ whiteSpace: 'nowrap' }}>4×–30×</span> faster than llama.cpp.
-          </h1>
+          <h1>The fastest local AI for home hardware, streamlined.</h1>
           <p className="hero-lead">
-            Native C++/CUDA engine with bit-exact speculative decoding. Tested on {uniqueGpuCount}{' '}
-            real GPUs from a 12 GB RTX 3060 to a 32 GB RTX 5090.
+            Qwen4-35B-A3B running <span style={{ whiteSpace: 'nowrap' }}>4×–30×</span> faster than
+            llama.cpp on the GPU you already own — tested across {uniqueGpuCount} real cards from a
+            12 GB RTX 3060 to an RTX 3090 or 5090.
           </p>
 
+          <div className="os-switch" role="tablist" aria-label="Operating system">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={osTab === 'linux'}
+              className={`cat-tab ${osTab === 'linux' ? 'active' : ''}`}
+              onClick={() => setOsTab('linux')}
+            >
+              Linux
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={osTab === 'windows'}
+              className={`cat-tab ${osTab === 'windows' ? 'active' : ''}`}
+              onClick={() => setOsTab('windows')}
+            >
+              Windows (PowerShell)
+            </button>
+          </div>
           <div className="cmd-block">
             <pre className="cmd-pre">{installCmd}</pre>
             <CopyButton text={installCmd} />
           </div>
           <p className="cmd-caption">
-            Auto-detects VRAM, pulls pre-packed Apache-2.0 weights, builds, verifies 0-diff parity,
-            and serves <span className="mono">http://127.0.0.1:8080/v1</span>.
+            {osTab === 'windows'
+              ? 'Detects your NVIDIA GPU, pulls Apache-2.0 weights, adds a Desktop shortcut, and opens local chat at http://127.0.0.1:8080 (OpenCode API at /v1).'
+              : 'Auto-detects VRAM, pulls pre-packed Apache-2.0 weights, opens local chat at http://127.0.0.1:8080, and serves OpenCode at /v1.'}
           </p>
         </section>
 

@@ -119,6 +119,13 @@ button {
 }
 
 /* Command block */
+.os-switch {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 10px;
+}
+
 .cmd-block {
   display: flex;
   align-items: flex-start;

@@ -26,12 +26,19 @@
 #include <iostream>
 #include <sstream>
 #include <algorithm>
+#ifdef _WIN32
+#include <atomic>
+#include <filesystem>
+#include <thread>
+#define Q4F_FSEEK64 _fseeki64
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <omp.h>
+#endif
 
 #include "model_format.hpp"
 #include "kernels_gemm.cuh"
@@ -105,6 +112,40 @@ struct Q4BGpuBundle {
 
     void load(const std::string& path) {
         auto t0 = std::chrono::high_resolution_clock::now();
+#ifdef _WIN32
+        FILE* fp = fopen(path.c_str(), "rb");
+        if (!fp) { perror(("fopen " + path).c_str()); std::exit(1); }
+        Q4BHeader hdr{};
+        if (fread(&hdr, sizeof(Q4BHeader), 1, fp) != 1 || hdr.magic != Q4B_MAGIC || hdr.version != Q4B_VERSION) {
+            fprintf(stderr, "Bad .q4b header in %s\n", path.c_str());
+            std::exit(1);
+        }
+        const uint32_t num_tensors = hdr.num_tensors;
+        std::vector<TensorEntry> entries(num_tensors);
+        if (num_tensors > 0 && fread(entries.data(), sizeof(TensorEntry), num_tensors, fp) != num_tensors) {
+            fprintf(stderr, "Truncated .q4b table in %s\n", path.c_str());
+            std::exit(1);
+        }
+        total_data_bytes = hdr.total_file_bytes - hdr.data_start_offset;
+        CUDA_CHECK(cudaMalloc(&d_base, total_data_bytes));
+        uint8_t* dst = static_cast<uint8_t*>(d_base);
+        constexpr size_t CHUNK = 64ULL * 1024 * 1024;
+        std::vector<uint8_t> buf(CHUNK);
+        Q4F_FSEEK64(fp, (int64_t)hdr.data_start_offset, SEEK_SET);
+        for (size_t off = 0; off < total_data_bytes; off += CHUNK) {
+            size_t n = std::min(CHUNK, total_data_bytes - off);
+            if (fread(buf.data(), 1, n, fp) != n) {
+                fprintf(stderr, "Short read in %s\n", path.c_str());
+                std::exit(1);
+            }
+            CUDA_CHECK(cudaMemcpy(dst + off, buf.data(), n, cudaMemcpyHostToDevice));
+        }
+        for (uint32_t i = 0; i < num_tensors; ++i) {
+            size_t rel = entries[i].offset - hdr.data_start_offset;
+            ptrs[std::string(entries[i].name)] = dst + rel;
+        }
+        fclose(fp);
+#else
         int fd = open(path.c_str(), O_RDONLY);
         if (fd < 0) { perror(("open " + path).c_str()); std::exit(1); }
         struct stat st;
@@ -141,6 +182,7 @@ struct Q4BGpuBundle {
         }
         munmap(mapped, fsize);
         close(fd);
+#endif
         auto t1 = std::chrono::high_resolution_clock::now();
         double s = std::chrono::duration<double>(t1 - t0).count();
         printf("Loaded %s: %u tensors (%.2f GB) to GPU in %.2fs (%.1f GB/s)\n",
@@ -193,6 +235,15 @@ struct PleHostTable {
 
         // Scan all *.safetensors files in dir (works with 5-shard, 7-shard, 11-shard, or custom layouts)
         std::vector<std::string> sf_files;
+#ifdef _WIN32
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            if (!entry.is_regular_file()) continue;
+            std::string name = entry.path().filename().string();
+            if (name.size() > 12 && name.compare(name.size() - 12, 12, ".safetensors") == 0) {
+                sf_files.push_back(entry.path().string());
+            }
+        }
+#else
         if (DIR* dp = opendir(dir.c_str())) {
             while (struct dirent* de = readdir(dp)) {
                 std::string name = de->d_name;
@@ -202,16 +253,27 @@ struct PleHostTable {
             }
             closedir(dp);
         }
+#endif
         std::sort(sf_files.begin(), sf_files.end());
 
         for (const std::string& fpath : sf_files) {
+            uint64_t hlen = 0;
+            std::string hdr;
+#ifdef _WIN32
+            FILE* fp = fopen(fpath.c_str(), "rb");
+            if (!fp) continue;
+            if (fread(&hlen, 8, 1, fp) != 1) { fclose(fp); continue; }
+            hdr.resize(hlen);
+            if (fread(&hdr[0], 1, hlen, fp) != hlen) { fclose(fp); continue; }
+            fclose(fp);
+#else
             int fd = open(fpath.c_str(), O_RDONLY);
             if (fd < 0) continue;
-            uint64_t hlen = 0;
             if (pread(fd, &hlen, 8, 0) != 8) { close(fd); continue; }
-            std::string hdr(hlen, '\0');
+            hdr.resize(hlen);
             if (pread(fd, &hdr[0], hlen, 8) != (ssize_t)hlen) { close(fd); continue; }
             close(fd);
+#endif
 
             // Fast targeted substring scan for "ngram_embedding.shard_"
             const std::string needle = "ngram_embedding.shard_";
@@ -233,7 +295,33 @@ struct PleHostTable {
             std::exit(1);
         }
 
-        // Parallel pread across 16 threads directly into pinned mapped RAM!
+        // Parallel read across 16 threads directly into pinned mapped RAM!
+#ifdef _WIN32
+        std::atomic<size_t> next_i{0};
+        std::vector<std::thread> pool;
+        for (int t = 0; t < 16; ++t) {
+            pool.emplace_back([&]() {
+                while (true) {
+                    size_t i = next_i.fetch_add(1);
+                    if (i >= locs.size()) break;
+                    const auto& loc = locs[i];
+                    FILE* fp = fopen(loc.file_path.c_str(), "rb");
+                    if (!fp) { perror("fopen shard"); std::exit(1); }
+                    Q4F_FSEEK64(fp, (int64_t)loc.file_offset, SEEK_SET);
+                    uint8_t* dst = h_ptr + (size_t)loc.shard_idx * SHARD_ROWS * PLE_HEAD_DIM;
+                    size_t done = 0;
+                    while (done < loc.nbytes) {
+                        size_t chunk = std::min<size_t>(16ULL * 1024 * 1024, loc.nbytes - done);
+                        size_t r = fread(dst + done, 1, chunk, fp);
+                        if (r == 0) { perror("fread shard"); std::exit(1); }
+                        done += r;
+                    }
+                    fclose(fp);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+#else
         #pragma omp parallel for num_threads(16) schedule(dynamic)
         for (size_t i = 0; i < locs.size(); ++i) {
             const auto& loc = locs[i];
@@ -248,6 +336,7 @@ struct PleHostTable {
             }
             close(fd);
         }
+#endif
         auto t1 = std::chrono::high_resolution_clock::now();
         double s = std::chrono::duration<double>(t1 - t0).count();
         printf("Loaded 128 FP8 PLE shards (%.2f GB) into zero-copy UVA pinned RAM in %.2fs (%.1f GB/s)\n",

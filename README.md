@@ -1,6 +1,7 @@
 # `qwen4_fast`
 
-**Zero-Python C++17 + CUDA inference engine for `Qwen4-35B-A3B` + `DFlash2`** — **4.0×–6.5× faster** than stock `llama.cpp` (`-ngl 99`) on 16–48 GB GPUs and **7×–30×+ faster** on 12 GB home cards, with **100% `0`-diff speculative parity** and up to **1M context** on a single GPU.
+**The fastest local AI for home hardware, streamlined.**  
+Zero-Python C++17 + CUDA engine for `Qwen4-35B-A3B` + `DFlash2` — **4.0×–6.5× faster** than stock `llama.cpp` (`-ngl 99`) on 16–48 GB GPUs and **7×–30×+ faster** on 12 GB home cards, with **100% `0`-diff speculative parity**, up to **1M context**, a built-in browser chat UI (`http://127.0.0.1:8080`), and an OpenAI-compatible API (`/v1`) for OpenCode on Linux and Windows.
 
 **Interactive Benchmarks & GPU Picker:** [qwen4-fast.vercel.app](https://qwen4-fast.vercel.app) · **Single-Repo Weights (Apache-2.0):** [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast) · **Apple Silicon Metal Spec:** [`MAC_METAL_SPEC.md`](MAC_METAL_SPEC.md)
 
@@ -108,16 +109,22 @@ Reasons through `<think>` and streams an 11 KB self-contained animated SVG with 
 
 ---
 
-## Quickstart (2 Lines · Single Hugging Face Repo)
+## Quickstart (Linux & Windows · Single Hugging Face Repo)
 
 All pre-packed weights (`nvfp4/` for 32 GB+ Blackwell, `iq3_xxs/` for 12–48 GB GPUs, plus `tokenizer-compat/`) live in one Apache-2.0 Hugging Face repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)** — no PyTorch and no manual weight packing.
 
+**Linux:**
 ```bash
 git clone https://github.com/chenwainuo/qwen4_fast && cd qwen4_fast
 bash deploy.sh --serve
 ```
 
-`bash deploy.sh --serve` auto-detects your GPU, pulls pre-packed weights, builds the native engine, runs `0`-diff parity verification, and launches the local OpenAI-compatible HTTP/SSE server (`tools/serve.py`, supporting streaming, `<think>` → `reasoning_content`, and Qwen4 XML tool calls) on `http://127.0.0.1:8080/v1`. Run `bash deploy.sh` without `--serve` to build & benchmark only, or launch the server anytime with `python3 tools/serve.py`.
+**Windows (PowerShell — auto-detects NVIDIA GPU, creates Desktop shortcut, opens browser chat):**
+```powershell
+irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex
+```
+
+Both commands auto-detect your GPU, pull pre-packed weights, and launch the local browser chat UI at **`http://127.0.0.1:8080`** alongside the OpenAI-compatible HTTP/SSE server (`tools/serve.py`, supporting streaming, `<think>` → `reasoning_content`, and Qwen4 XML tool calls) at **`http://127.0.0.1:8080/v1`**. Run `bash deploy.sh` without `--serve` to build & benchmark only, or launch the server anytime with `python3 tools/serve.py --open`.
 
 <details>
 <summary><b>Connect to OpenCode (<code>~/.config/opencode/opencode.json</code>)</b></summary>
@@ -294,12 +301,12 @@ On 12 GB GPUs, `qwen4_fast_iq` places `token_embd` (`0.95 GiB`) in UVA RAM and p
 <details>
 <summary><b>Repository Structure & Full Engineering Report</b></summary>
 
-- [`deploy.sh`](deploy.sh) — One-command GPU-detecting installer (downloads pre-packed weights from `chenwainuo/Qwen4-35B-A3B-qwen4_fast`, compiles & verifies)
+- [`deploy.sh`](deploy.sh) & [`deploy.ps1`](deploy.ps1) — One-command Linux & Windows GPU-detecting installers (auto-pull prebuilt release binaries or compile locally, download pre-packed weights from `chenwainuo/Qwen4-35B-A3B-qwen4_fast`, add Desktop chat launcher on Windows, launch local chat UI + API)
 - [`csrc/engine.cu`](csrc/engine.cu) — Blackwell `sm_120a` RTX 5090 engine, short & sparse CUDA Mega-Graphs, UVA PLE loader, profiler & CLI
 - [`csrc/engine_iq.cu`](csrc/engine_iq.cu), [`csrc/kernels_iq_w4.cuh`](csrc/kernels_iq_w4.cuh), [`csrc/kernels_iq_sm86.cuh`](csrc/kernels_iq_sm86.cuh), [`csrc/ggml_iq_common.cuh`](csrc/ggml_iq_common.cuh), [`csrc/ggml_iq_tables.cuh`](csrc/ggml_iq_tables.cuh), [`csrc/model_format_iq.hpp`](csrc/model_format_iq.hpp) — Multi-arch `sm_86 + sm_89 + sm_120` GGUF/IQ engine (all 13 GGML quant formats, FP16/INT8-TC prefill, Chunk-64 WY GDN, packed INT8-TC `T=8..128` verify, 4-gram AIMD hybrid, hot-VRAM/cold-UVA expert placement, `--cvec`)
 - [`csrc/kernels_w22_qsa.cuh`](csrc/kernels_w22_qsa.cuh), [`csrc/kernels_w21.cuh`](csrc/kernels_w21.cuh), [`csrc/kernels_w21c.cuh`](csrc/kernels_w21c.cuh), [`csrc/kernels_w20.cuh`](csrc/kernels_w20.cuh), [`csrc/kernels_longctx.cuh`](csrc/kernels_longctx.cuh) — Native QSA Top-2048 sparse attention, Head-Major BF16/FP8/INT4 KV, Schur WY GDN & prefill kernels
 - [`csrc/kernels_w18.cuh`](csrc/kernels_w18.cuh), [`csrc/kernels_tc.cuh`](csrc/kernels_tc.cuh), [`csrc/kernels_w15.cuh`](csrc/kernels_w15.cuh), [`csrc/kernels_w16.cuh`](csrc/kernels_w16.cuh), [`csrc/kernels_ops.cuh`](csrc/kernels_ops.cuh), [`csrc/kernels_dflash2.cuh`](csrc/kernels_dflash2.cuh) — Blackwell `sm_120a` MXFP6/MXFP8/NVFP4 GEMMs, MoE, `jmeans-MXFP6` exact `lm_head`, GDN & DFlash2 kernels
-- [`tools/serve.py`](tools/serve.py) — Zero-extra-dependency OpenAI-compatible HTTP/SSE server (`/v1/models`, streaming `/v1/chat/completions`, Qwen4 `<think>` reasoning & XML `<tool_call>` support for OpenCode / Cursor / API clients)
+- [`tools/serve.py`](tools/serve.py) & [`tools/chat_ui.html`](tools/chat_ui.html) — Zero-extra-dependency local browser chat UI (`http://127.0.0.1:8080`) + OpenAI-compatible HTTP/SSE server (`/v1/models`, streaming `/v1/chat/completions`, Qwen4 `<think>` reasoning & XML `<tool_call>` support for OpenCode / Cursor / API clients)
 - [`tools/pack_weights.py`](tools/pack_weights.py), [`tools/pack_gguf_iq.py`](tools/pack_gguf_iq.py), [`tools/bench_iq_3090_4070.py`](tools/bench_iq_3090_4070.py), [`tools/eval_engine.py`](tools/eval_engine.py), [`tools/eval_longctx.py`](tools/eval_longctx.py), [`tools/eval_accuracy.py`](tools/eval_accuracy.py), [`tools/make_readme_charts.py`](tools/make_readme_charts.py) — Weight packers, evaluation/NIAH/accuracy suites & chart generator
 - [`profiles/expert_profile_q4ep.bin`](profiles/expert_profile_q4ep.bin) — 19.1M-hit multi-domain expert routing profile for 12 GB GPUs
 - [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) & [`benchmarks/`](benchmarks/) — Full engineering report, `autoresearch_log.tsv`, and all raw logs / per-problem JSONs

@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -62,6 +63,14 @@ def detect_nvidia_gpu() -> Tuple[str, int, int]:
         return "", 0, 0
 
 
+def _exe(path: Path) -> Path:
+    if os.name == "nt":
+        win_p = path.with_suffix(".exe")
+        if win_p.exists():
+            return win_p
+    return path
+
+
 def build_default_engine_cmd(
     repo_root: Path,
     models_dir: Path,
@@ -73,10 +82,10 @@ def build_default_engine_cmd(
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB expert profile."""
     gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
+    nvfp4_bin = _exe(repo_root / "qwen4_fast")
+    iq_bin = _exe(repo_root / "qwen4_fast_iq")
 
     if track == "auto":
-        nvfp4_bin = repo_root / "qwen4_fast"
-        iq_bin = repo_root / "qwen4_fast_iq"
         nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
         iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
         if cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
@@ -89,9 +98,9 @@ def build_default_engine_cmd(
             track = "iq3_xxs"
 
     if track == "nvfp4":
-        binary = repo_root / "qwen4_fast"
+        binary = nvfp4_bin
         if not binary.exists():
-            raise FileNotFoundError(f"Engine binary not found: {binary}. Run `bash deploy.sh` first.")
+            raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
         seq = max_seq or 262144
         kv = kv_mode or "fp8"
         cmd = [
@@ -107,9 +116,9 @@ def build_default_engine_cmd(
         desc = f"nvfp4 ({prec_flag}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
         return cmd, desc
 
-    binary = repo_root / "qwen4_fast_iq"
+    binary = iq_bin
     if not binary.exists():
-        raise FileNotFoundError(f"Engine binary not found: {binary}. Run `bash deploy.sh` first.")
+        raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
     seq = max_seq or 65536
     if kv_mode:
         kv = kv_mode
@@ -564,6 +573,16 @@ def make_handler(ctx: ServerContext):
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                ui_path = Path(__file__).resolve().parent / "chat_ui.html"
+                if ui_path.exists():
+                    raw = ui_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
             if path in ("/health", "/v1/health"):
                 self._send_json(200, {
                     "status": "ok",
@@ -997,6 +1016,7 @@ def main() -> None:
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
     ap.add_argument("--max-tokens", type=int, default=4096, help="Default max_tokens when omitted by client")
     ap.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Served OpenAI model ID")
+    ap.add_argument("--open", action="store_true", help="Open local browser chat UI automatically")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
 
@@ -1043,15 +1063,19 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
 
-    base_url = f"http://{args.host}:{args.port}/v1"
+    ui_url = f"http://{args.host}:{args.port}"
+    base_url = f"{ui_url}/v1"
     print(
-        f"\n=== qwen4_fast OpenAI server listening on {base_url} ===\n"
+        f"\n=== qwen4_fast ready ===\n"
+        f"  Chat UI  : {ui_url}\n"
+        f"  API / v1 : {base_url}\n"
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
-        f"  Mode     : {args.mode} · reasoning={args.reasoning_effort}\n"
-        f"  OpenCode : point ~/.config/opencode/opencode.json baseURL -> {base_url}\n",
+        f"  Mode     : {args.mode} · reasoning={args.reasoning_effort}\n",
         flush=True,
     )
+    if args.open:
+        threading.Timer(0.6, lambda: webbrowser.open(ui_url)).start()
     try:
         httpd.serve_forever()
     finally:

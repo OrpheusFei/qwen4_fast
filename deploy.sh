@@ -100,9 +100,9 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
   echo "ERROR: nvidia-smi not found. An NVIDIA CUDA GPU is required." >&2
   exit 1
 fi
-if ! command -v nvcc >/dev/null 2>&1; then
-  echo "ERROR: nvcc not found. Install the CUDA Toolkit (12.x for Ampere/Ada, 12.8+ for Blackwell)." >&2
-  exit 1
+HAS_NVCC=0
+if command -v nvcc >/dev/null 2>&1; then
+  HAS_NVCC=1
 fi
 
 GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | xargs)
@@ -142,10 +142,18 @@ print(f"Weights ready in {out_dir}/{track}", flush=True)
 PY
 
 if [[ "$TRACK" == "nvfp4" ]]; then
-  echo "[3/4] Compiling qwen4_fast for Blackwell sm_120a..."
-  nvcc -O3 -std=c++17 -gencode=arch=compute_120a,code=sm_120a --use_fast_math \
-    -Xcompiler -fopenmp -lineinfo \
-    csrc/engine.cu -o qwen4_fast -lcudart
+  if (( HAS_NVCC == 1 )); then
+    echo "[3/4] Compiling qwen4_fast for Blackwell sm_120a..."
+    nvcc -O3 -std=c++17 -gencode=arch=compute_120a,code=sm_120a --use_fast_math \
+      -Xcompiler -fopenmp -lineinfo \
+      csrc/engine.cu -o qwen4_fast -lcudart
+  elif [[ ! -x ./qwen4_fast ]]; then
+    echo "[3/4] nvcc not found — fetching prebuilt Linux binary from GitHub Releases..."
+    curl -fsSL "https://github.com/chenwainuo/qwen4_fast/releases/latest/download/qwen4_fast-linux-x86_64.tar.gz" | tar -xzf - || {
+      echo "ERROR: nvcc not found and no prebuilt Linux release available yet. Install CUDA Toolkit 12.8+." >&2
+      exit 1
+    }
+  fi
 
   if (( SKIP_RUN == 0 )); then
     echo "[4/4] Running RTX 5090 verification (${PREC_FLAG}, 0-diff parity + profile)..."
@@ -165,10 +173,18 @@ else
   # Pick exact native SM for fast compile (supports sm_80, sm_86, sm_89, sm_90, sm_120)
   ARCH_CODE="sm_${SM_NUM}"
   COMPUTE_CODE="compute_${SM_NUM}"
-  echo "[3/4] Compiling qwen4_fast_iq for ${ARCH_CODE}..."
-  nvcc -O3 -std=c++17 --use_fast_math \
-    -gencode "arch=${COMPUTE_CODE},code=${ARCH_CODE}" \
-    csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+  if (( HAS_NVCC == 1 )); then
+    echo "[3/4] Compiling qwen4_fast_iq for ${ARCH_CODE}..."
+    nvcc -O3 -std=c++17 --use_fast_math \
+      -gencode "arch=${COMPUTE_CODE},code=${ARCH_CODE}" \
+      csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+  elif [[ ! -x ./qwen4_fast_iq ]]; then
+    echo "[3/4] nvcc not found — fetching prebuilt Linux binary from GitHub Releases..."
+    curl -fsSL "https://github.com/chenwainuo/qwen4_fast/releases/latest/download/qwen4_fast-linux-x86_64.tar.gz" | tar -xzf - || {
+      echo "ERROR: nvcc not found and no prebuilt Linux release available yet. Install CUDA Toolkit 12.x+." >&2
+      exit 1
+    }
+  fi
 
   if (( VRAM_MB >= 22000 )); then
     KV_MODE="bf16"
@@ -197,14 +213,15 @@ fi
 
 echo "=== Deploy complete! ==="
 if (( SERVE == 1 )); then
-  echo "Launching OpenAI-compatible HTTP server for OpenCode / API clients on http://${SERVE_HOST}:${SERVE_PORT}/v1 ..."
+  echo "Launching local Chat UI (http://${SERVE_HOST}:${SERVE_PORT}) & OpenAI API (http://${SERVE_HOST}:${SERVE_PORT}/v1) ..."
   exec python3 tools/serve.py \
     --models-dir "${MODELS_DIR}" \
     --track "${TRACK}" \
     "${PREC_FLAG}" \
     --host "${SERVE_HOST}" \
-    --port "${SERVE_PORT}"
+    --port "${SERVE_PORT}" \
+    --open
 else
-  echo "Start the OpenAI-compatible server (OpenCode / Cursor / API) anytime with:"
-  echo "  python3 tools/serve.py --models-dir \"${MODELS_DIR}\" --track \"${TRACK}\" ${PREC_FLAG} --port ${SERVE_PORT}"
+  echo "Start the local Chat UI + OpenAI API (OpenCode / browser) anytime with:"
+  echo "  python3 tools/serve.py --models-dir \"${MODELS_DIR}\" --track \"${TRACK}\" ${PREC_FLAG} --port ${SERVE_PORT} --open"
 fi
