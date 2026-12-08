@@ -507,6 +507,8 @@ export default function App() {
               <span className="mono">{data.llamacppBuild}</span> on the exact same GPU using{' '}
               <span className="mono">llama-bench -fa 1 -p 2048,8192 -n 256 -r 3</span> on{' '}
               <span className="mono">GSQ-RCO-IQ3_XXS</span> (-ngl 99 on ≥16 GB; max fitting -ngl 30 on 12 GB).
+              Speed ratios anchor to Claude Sonnet 4.5 API median (~80 tok/s); Bench tier reflects HumanEval-164
+              coding parity vs Claude 3.5 Sonnet (92.0%) / Claude 3.5 Haiku (88.1%), distinct from 2026 Claude Haiku 5.5 / Sonnet 5.5.
             </p>
           </div>
           <div>

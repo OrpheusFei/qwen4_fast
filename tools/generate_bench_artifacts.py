@@ -91,28 +91,32 @@ def parse_gpu_csv(path: Path):
 
 
 def speed_equivalent(avg_tps: float) -> str:
-    if avg_tps >= 1200:
-        return "~Cerebras API"
-    if avg_tps >= 700:
-        return "~Groq LPU"
-    if avg_tps >= 500:
-        return "~2–3× Gemini Flash"
-    if avg_tps >= 260:
-        return "~Gemini Flash"
-    if avg_tps >= 160:
-        return "~Haiku 4.5 / 5.5"
-    return "~Sonnet 4.5 / GPT-5"
+    # Anchored strictly to Claude Sonnet 4.5 API median (~80 tok/s)
+    mult = avg_tps / 80.0
+    if mult >= 10.0:
+        return f"{mult:.0f}× Sonnet 4.5"
+    return f"{mult:.1f}× Sonnet 4.5"
 
 
 def bench_equivalent(track: str, quant: str, he_pass1: str | None) -> str:
-    if track == "nvfp4":
-        if "MXFP6" in quant:
-            return "~Gemini Flash (91% HE)"
-        return "~Gemini Flash (90% HE)"
+    # Version-specific Claude coding parity:
+    # Claude 3.5 Sonnet (Oct 2024) = 92.0% HumanEval | Claude 3.5 Haiku = 88.1% HumanEval
+    # (Below 2026 Claude Haiku 5.5 [AA v5: 36] & Sonnet 5.5 [55]; Qwen4-35B-A3B AA v5 = 25)
+    pct_val = None
+    pct_str = None
     if he_pass1 and "(" in he_pass1:
-        pct = he_pass1.split("(")[1].rstrip(")")
-        return f"~Flash-Lite / Haiku ({pct} HE)"
-    return "~Flash-Lite / Haiku (IQ3)"
+        pct_str = he_pass1.split("(")[1].rstrip(")")
+        try:
+            pct_val = float(pct_str.rstrip("%"))
+        except ValueError:
+            pct_val = None
+    if track == "nvfp4":
+        return f"~Claude 3.5 Sonnet ({pct_str or '91%'} HE)"
+    if pct_val is not None and pct_val >= 90.0:
+        return f"~Claude 3.5 Sonnet ({pct_str} HE)"
+    if pct_str:
+        return f">Claude 3.5 Haiku ({pct_str} HE)"
+    return ">Claude 3.5 Haiku (IQ3)"
 
 
 def parse_iq_dir(tag: str, meta: dict):
@@ -387,7 +391,7 @@ def main():
             "hePass1": None,
             "exactParity": "4/4 0-Diff",
             "speedSimilarTo": speed_equivalent(137.0),
-            "benchSimilarTo": "~Flash-Lite / Haiku (IQ3)",
+            "benchSimilarTo": ">Claude 3.5 Haiku (IQ3)",
             "speedupAvg": None,
             "speedupPeak": None,
             "speedupPrefill": None,
