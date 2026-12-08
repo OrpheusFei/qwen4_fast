@@ -163,7 +163,7 @@ export default function App() {
     }
   };
 
-  const installCmd = `git clone ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh`;
+  const installCmd = `git clone ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh --serve`;
 
   const opencodeSnippet = `{
   "$schema": "https://opencode.ai/config.json",
@@ -220,8 +220,8 @@ export default function App() {
             <CopyButton text={installCmd} />
           </div>
           <p className="cmd-caption">
-            Auto-detects VRAM, pulls pre-packed Apache-2.0 weights, builds &amp; verifies 0-diff
-            parity.
+            Auto-detects VRAM, pulls pre-packed Apache-2.0 weights, builds, verifies 0-diff parity,
+            and serves <span className="mono">http://127.0.0.1:8080/v1</span>.
           </p>
         </section>
 
@@ -491,9 +491,8 @@ export default function App() {
             <summary className="specs-summary">OpenCode config snippet</summary>
             <div className="opencode-body">
               <p className="opencode-note">
-                A local OpenAI-compatible server wrapper is next on the roadmap (
-                <span className="mono">deploy.sh</span> currently runs CLI verification). Once a
-                local server is listening on port 8080, drop this into{' '}
+                Run <span className="mono">bash deploy.sh --serve</span> (or{' '}
+                <span className="mono">python3 tools/serve.py</span>), then drop this into{' '}
                 <span className="mono">~/.config/opencode/opencode.json</span>:
               </p>
               <div className="cmd-block">

@@ -42,6 +42,7 @@ Directly measured on real hardware (`temp=0`, deterministic greedy, single-strea
 - **Hardware disclosure:** On all GPUs ≥16 GB, **100% (`10,240/10,240`) of MoE experts** stay in VRAM (`14.2–17.6 GiB` for `IQ3_XXS`, `27.9–28.5 GiB` for `NVFP4`/`MXFP6`). On 12 GB cards, the top **77–78% hottest experts** stay in `11.2 GiB` VRAM via `profiles/expert_profile_q4ep.bin` with the cold tail in zero-copy UVA host RAM. On *every* GPU, Qwen4's **PLE n-gram table** (`20.5 GB` FP8 on 32 GB Blackwell, `10.7 GiB` `IQ4_NL` on `IQ3_XXS`) sits in pinned host RAM over zero-copy UVA PCIe.
 - **Host caveats (`*`):** On 12 GB cards, stock `llama.cpp` OOMs at `-ngl 99` and `-ngl 34`, forcing `-ngl 30` (10 CPU layers), which depends heavily on host CPU speed (`31.4 tok/s` on RTX 5070's i5-14500HX vs `10.0` on 3080 Ti, `1.15` on 3060's Xeon E5-2696 v3, and `<0.6` timeout on 4070 Ti's Xeon E5-2673 v4 — `3.5×` shown for 4070 Ti is `pp2048` prefill). The Vast.ai RTX 4080 host had a bandwidth-limited PCIe slot (`~190 MB/s` DMA) that slowed `llama.cpp` (`112.1 tg` / `549 pp`), while `qwen4_fast` stayed at `615` avg / `6,974` PF with 100% experts in VRAM.
 - **Versioned Claude API comparisons (`Speed ~` / `Bench ~`):** `Speed ~` divides measured `Avg Out` (`HumanEval-164` DFlash2 avg) by **Claude Sonnet 4.5** single-stream API median speed (`~80 tok/s`). `Bench ~` compares each card's measured `HumanEval-164` score (`89.0%–92.7%`) against **Claude 3.5 Sonnet** (`92.0%` HumanEval) and **Claude 3.5 Haiku** (`88.1%` HumanEval) — intentionally distinct from newer 2026 **Claude Haiku 5.5** (`AA Intelligence Index v5: 36–37`) and **Claude Sonnet 5.5** (`54–55`), as `Qwen4-35B-A3B` scores `25` on AA v5 (strong coding/math at `89%–93%` HE-164 and `98%` GSM8K, below flagship 5.5 reasoning tiers). The `89.0%–92.7%` range across `IQ3_XXS` GPUs reflects minor `T=0` FP reduction-order variance (`±2–3` tasks of 164), not quant differences.
+- **Why `NVFP4` / `IQ3_XXS`? (Engine supports up to `Q8_0`):** Full BF16 (`~70 GB`) does not fit on any consumer GPU. On 32 GB Blackwell, default `--fp6` keeps `MXFP6` attention + `MXFP8` shared weights + exact BF16 `lm_head` (`94.5%` HE / `98.5%` GSM8K — matches unquantized BF16) with up to **`1M` context**. On 12–16 GB cards, `GSQ-RCO-IQ3_XXS` is mixed-precision (`Q6_K` `lm_head`, `91%–93%` HE / `98%` GSM8K, up to **`256K` ctx** on 12–16 GB and **`1M` ctx** on 24–48 GB) so all `10,240` experts fit 100% in 16 GB VRAM and stay apples-to-apples across GPUs. `qwen4_fast_iq` also natively supports **`IQ4_XS`, `Q4_K`, `Q6_K`, and `Q8_0`** GGUFs via `tools/pack_gguf_iq.py` on 24–48 GB GPUs.
 
 <details>
 <summary><b>Full Head-to-Head Stock <code>llama.cpp</code> Baseline Receipts &amp; Raw Log Links (All 16 GPUs)</b></summary>
@@ -113,8 +114,31 @@ All pre-packed weights (`nvfp4/` for 32 GB+ Blackwell, `iq3_xxs/` for 12–48 GB
 
 ```bash
 git clone https://github.com/chenwainuo/qwen4_fast && cd qwen4_fast
-bash deploy.sh
+bash deploy.sh --serve
 ```
+
+`bash deploy.sh --serve` auto-detects your GPU, pulls pre-packed weights, builds the native engine, runs `0`-diff parity verification, and launches the local OpenAI-compatible HTTP/SSE server (`tools/serve.py`, supporting streaming, `<think>` → `reasoning_content`, and Qwen4 XML tool calls) on `http://127.0.0.1:8080/v1`. Run `bash deploy.sh` without `--serve` to build & benchmark only, or launch the server anytime with `python3 tools/serve.py`.
+
+<details>
+<summary><b>Connect to OpenCode (<code>~/.config/opencode/opencode.json</code>)</b></summary>
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "qwen4_fast": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "qwen4_fast (local)",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "models": {
+        "qwen4-35b-a3b": { "name": "Qwen4-35B-A3B" }
+      }
+    }
+  }
+}
+```
+
+</details>
 
 ### Auto-Selected Settings by VRAM Tier
 
@@ -275,6 +299,7 @@ On 12 GB GPUs, `qwen4_fast_iq` places `token_embd` (`0.95 GiB`) in UVA RAM and p
 - [`csrc/engine_iq.cu`](csrc/engine_iq.cu), [`csrc/kernels_iq_w4.cuh`](csrc/kernels_iq_w4.cuh), [`csrc/kernels_iq_sm86.cuh`](csrc/kernels_iq_sm86.cuh), [`csrc/ggml_iq_common.cuh`](csrc/ggml_iq_common.cuh), [`csrc/ggml_iq_tables.cuh`](csrc/ggml_iq_tables.cuh), [`csrc/model_format_iq.hpp`](csrc/model_format_iq.hpp) — Multi-arch `sm_86 + sm_89 + sm_120` GGUF/IQ engine (all 13 GGML quant formats, FP16/INT8-TC prefill, Chunk-64 WY GDN, packed INT8-TC `T=8..128` verify, 4-gram AIMD hybrid, hot-VRAM/cold-UVA expert placement, `--cvec`)
 - [`csrc/kernels_w22_qsa.cuh`](csrc/kernels_w22_qsa.cuh), [`csrc/kernels_w21.cuh`](csrc/kernels_w21.cuh), [`csrc/kernels_w21c.cuh`](csrc/kernels_w21c.cuh), [`csrc/kernels_w20.cuh`](csrc/kernels_w20.cuh), [`csrc/kernels_longctx.cuh`](csrc/kernels_longctx.cuh) — Native QSA Top-2048 sparse attention, Head-Major BF16/FP8/INT4 KV, Schur WY GDN & prefill kernels
 - [`csrc/kernels_w18.cuh`](csrc/kernels_w18.cuh), [`csrc/kernels_tc.cuh`](csrc/kernels_tc.cuh), [`csrc/kernels_w15.cuh`](csrc/kernels_w15.cuh), [`csrc/kernels_w16.cuh`](csrc/kernels_w16.cuh), [`csrc/kernels_ops.cuh`](csrc/kernels_ops.cuh), [`csrc/kernels_dflash2.cuh`](csrc/kernels_dflash2.cuh) — Blackwell `sm_120a` MXFP6/MXFP8/NVFP4 GEMMs, MoE, `jmeans-MXFP6` exact `lm_head`, GDN & DFlash2 kernels
+- [`tools/serve.py`](tools/serve.py) — Zero-extra-dependency OpenAI-compatible HTTP/SSE server (`/v1/models`, streaming `/v1/chat/completions`, Qwen4 `<think>` reasoning & XML `<tool_call>` support for OpenCode / Cursor / API clients)
 - [`tools/pack_weights.py`](tools/pack_weights.py), [`tools/pack_gguf_iq.py`](tools/pack_gguf_iq.py), [`tools/bench_iq_3090_4070.py`](tools/bench_iq_3090_4070.py), [`tools/eval_engine.py`](tools/eval_engine.py), [`tools/eval_longctx.py`](tools/eval_longctx.py), [`tools/eval_accuracy.py`](tools/eval_accuracy.py), [`tools/make_readme_charts.py`](tools/make_readme_charts.py) — Weight packers, evaluation/NIAH/accuracy suites & chart generator
 - [`profiles/expert_profile_q4ep.bin`](profiles/expert_profile_q4ep.bin) — 19.1M-hit multi-domain expert routing profile for 12 GB GPUs
 - [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) & [`benchmarks/`](benchmarks/) — Full engineering report, `autoresearch_log.tsv`, and all raw logs / per-problem JSONs

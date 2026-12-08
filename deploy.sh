@@ -8,6 +8,9 @@ HF_REPO="${QWEN4_HF_REPO:-chenwainuo/Qwen4-35B-A3B-qwen4_fast}"
 MODELS_DIR="${QWEN4_MODELS_DIR:-./models}"
 TRACK="auto"
 SKIP_RUN=0
+SERVE=0
+SERVE_HOST="127.0.0.1"
+SERVE_PORT="8080"
 PREC_FLAG="--fp6"
 
 while [[ $# -gt 0 ]]; do
@@ -18,8 +21,11 @@ while [[ $# -gt 0 ]]; do
     --fp4)        PREC_FLAG="--fp4"; shift ;;
     --fp6)        PREC_FLAG="--fp6"; shift ;;
     --skip-run)   SKIP_RUN=1; shift ;;
+    --serve)      SERVE=1; shift ;;
+    --host)       SERVE_HOST="$2"; shift 2 ;;
+    --port)       SERVE_PORT="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: bash deploy.sh [--models-dir ./models] [--track auto|nvfp4|iq3_xxs] [--fp6|--fp4] [--skip-run]"
+      echo "Usage: bash deploy.sh [--models-dir ./models] [--track auto|nvfp4|iq3_xxs] [--fp6|--fp4] [--skip-run] [--serve] [--host 127.0.0.1] [--port 8080]"
       exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
@@ -128,3 +134,15 @@ else
 fi
 
 echo "=== Deploy complete! ==="
+if (( SERVE == 1 )); then
+  echo "Launching OpenAI-compatible HTTP server for OpenCode / API clients on http://${SERVE_HOST}:${SERVE_PORT}/v1 ..."
+  exec python3 tools/serve.py \
+    --models-dir "${MODELS_DIR}" \
+    --track "${TRACK}" \
+    "${PREC_FLAG}" \
+    --host "${SERVE_HOST}" \
+    --port "${SERVE_PORT}"
+else
+  echo "Start the OpenAI-compatible server (OpenCode / Cursor / API) anytime with:"
+  echo "  python3 tools/serve.py --models-dir \"${MODELS_DIR}\" --track \"${TRACK}\" ${PREC_FLAG} --port ${SERVE_PORT}"
+fi

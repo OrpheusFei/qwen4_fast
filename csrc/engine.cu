@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <chrono>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <algorithm>
 #include <sys/mman.h>
@@ -3111,7 +3112,7 @@ struct Qwen4Engine {
     }
 
     // Complete Generation: No-Spec Autoregressive (B=1) — 100% Static CUDA Graph!
-    std::vector<int64_t> generate_nospec(const std::vector<int64_t>& prompt_ids, int max_new_tokens, double& out_tps) {
+    std::vector<int64_t> generate_nospec(const std::vector<int64_t>& prompt_ids, int max_new_tokens, double& out_tps, bool stream_tokens = false) {
         if ((int)prompt_ids.size() + max_new_tokens > max_seq) {
             fprintf(stderr, "ERROR: prompt (%zu) + max_new (%d) exceeds --max-seq %d! Pass --max-seq %zu (and --kv int4 for >256K).\n",
                     prompt_ids.size(), max_new_tokens, max_seq, prompt_ids.size() + max_new_tokens);
@@ -3163,6 +3164,7 @@ struct Qwen4Engine {
 
         std::vector<int64_t> gen;
         gen.push_back(next_tok);
+        if (stream_tokens) { printf("T %lld\n", (long long)next_tok); fflush(stdout); }
 
         cudaGraphExec_t b1_g = use_short_graph ? graph_b1_short : graph_b1;
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -3178,6 +3180,7 @@ struct Qwen4Engine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             next_tok = h_pred_pin[0];
             gen.push_back(next_tok);
+            if (stream_tokens) { printf("T %lld\n", (long long)next_tok); fflush(stdout); }
         }
         auto t1 = std::chrono::high_resolution_clock::now();
         double dt = std::chrono::duration<double>(t1 - t0).count();
@@ -3192,7 +3195,8 @@ struct Qwen4Engine {
     std::vector<int64_t> generate_dflash2(
         const std::vector<int64_t>& prompt_ids, int max_new_tokens,
         double& out_tps, double& out_avg_accept,
-        bool use_suffix = false, int* out_suffix_hits = nullptr, int* out_total_steps = nullptr
+        bool use_suffix = false, int* out_suffix_hits = nullptr, int* out_total_steps = nullptr,
+        bool stream_tokens = false
     ) {
         if ((int)prompt_ids.size() + max_new_tokens + 8 > max_seq) {
             fprintf(stderr, "ERROR: prompt (%zu) + max_new (%d) + 8 exceeds --max-seq %d! Pass --max-seq %zu (and --kv int4 for >256K).\n",
@@ -3282,6 +3286,7 @@ struct Qwen4Engine {
 
         std::vector<int64_t> gen;
         gen.push_back(anchor_tok);
+        if (stream_tokens) { printf("T %lld\n", (long long)anchor_tok); fflush(stdout); }
 
         int verify_steps = 0;
         int total_accepted = 0;
@@ -3367,6 +3372,7 @@ struct Qwen4Engine {
             pos += acc_len;
 
             bool hit_stop = false;
+            size_t prev_gen_sz = gen.size();
             for (int i = 1; i < acc_len && (int)gen.size() < max_new_tokens; ++i) {
                 gen.push_back(block_toks[i]);
                 if (stop_ids.count(block_toks[i])) { hit_stop = true; break; }
@@ -3374,6 +3380,13 @@ struct Qwen4Engine {
             if (!hit_stop && (int)gen.size() < max_new_tokens) {
                 gen.push_back(next_anchor);
                 if (stop_ids.count(next_anchor)) hit_stop = true;
+            }
+            if (stream_tokens && gen.size() > prev_gen_sz) {
+                printf("T ");
+                for (size_t k = prev_gen_sz; k < gen.size(); ++k)
+                    printf("%s%lld", (k > prev_gen_sz) ? "," : "", (long long)gen[k]);
+                printf("\n");
+                fflush(stdout);
             }
 
             anchor_tok = hit_stop ? PLE_EOS_TOKEN_ID : next_anchor;
@@ -4125,6 +4138,7 @@ int main(int argc, char** argv) {
     bool no_pdl              = false;
     bool l2pin               = false;
     bool do_profile          = false;
+    bool serve_stdin         = false;
     int  max_seq             = 262144;
     int  kv_mode             = -1;
     bool qsa_sparse          = true;
@@ -4193,6 +4207,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-l2pin") l2pin = false;
         else if (a == "--l2pin") l2pin = true;
         else if (a == "--profile") do_profile = true;
+        else if (a == "--serve-stdin") serve_stdin = true;
     }
 
     auto parse_ids = [](const std::string& s) {
@@ -4271,6 +4286,57 @@ int main(int argc, char** argv) {
     std::vector<int64_t> w_prompt(prompts[0].begin(), prompts[0].begin() + std::min<size_t>(64, prompts[0].size()));
     eng.generate_nospec(w_prompt, 8, wtps);
     if (mode != "nospec") eng.generate_dflash2(w_prompt, 16, wtps, wal);
+
+    if (serve_stdin) {
+        const auto default_stops = eng.stop_ids;
+        printf("READY\n");
+        fflush(stdout);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line == "QUIT") break;
+            std::istringstream iss(line);
+            std::string cmd, req_mode, req_stops, req_ids;
+            int req_max_new = 512;
+            if (!(iss >> cmd >> req_mode >> req_max_new >> req_stops >> req_ids) || cmd != "GEN") {
+                printf("ERR bad_request\n");
+                fflush(stdout);
+                continue;
+            }
+            auto req_prompt = parse_ids(req_ids);
+            if (req_prompt.empty()) {
+                printf("ERR empty_prompt\n");
+                fflush(stdout);
+                continue;
+            }
+            int avail = eng.max_seq - (int)req_prompt.size() - 16;
+            if (avail < 1) {
+                printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
+                fflush(stdout);
+                continue;
+            }
+            if (req_max_new < 1) req_max_new = 1;
+            if (req_max_new > avail) req_max_new = avail;
+            if (req_stops == "-") {
+                eng.stop_ids = default_stops;
+            } else {
+                eng.stop_ids.clear();
+                for (int64_t sid : parse_ids(req_stops)) eng.stop_ids.insert(sid);
+            }
+            double tps = 0.0, al = 1.0;
+            std::vector<int64_t> out;
+            if (req_mode == "nospec") {
+                out = eng.generate_nospec(req_prompt, req_max_new, tps, true);
+            } else {
+                bool use_sfx = (req_mode == "hybrid");
+                out = eng.generate_dflash2(req_prompt, req_max_new, tps, al, use_sfx, nullptr, nullptr, true);
+            }
+            printf("DONE %zu %.1f %.1f %.3f\n", out.size(), eng.last_prefill_tps, tps, al);
+            fflush(stdout);
+        }
+        return 0;
+    }
 
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         const auto& prompt_ids = prompts[pi];
