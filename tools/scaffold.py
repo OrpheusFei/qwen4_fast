@@ -371,6 +371,10 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": MODEL_ID,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": MODEL_ID,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+            "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
+            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx_window),
             "API_TIMEOUT_MS": "600000",
         })
         settings_p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -399,6 +403,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             'name = "qwen4_fast (Local Qwen4-35B-A3B)"',
             f'base_url = "{base_url}"',
             'wire_api = "responses"',
+            'stream_idle_timeout_ms = 1200000',
         ])
         txt = _upsert_toml_section(txt, "[profiles.qwen4_fast]", [
             f'model = "{MODEL_ID}"',
@@ -1096,6 +1101,10 @@ def _connect_preview_spec(
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL": MODEL_ID,
                 "ANTHROPIC_DEFAULT_SONNET_MODEL": MODEL_ID,
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+                "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
+                "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+                "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx_window),
                 "API_TIMEOUT_MS": "600000",
             }
         }
@@ -1112,7 +1121,8 @@ def _connect_preview_spec(
             "[model_providers.qwen4_fast]\n"
             'name = "qwen4_fast (Local Qwen4-35B-A3B)"\n'
             f'base_url = "{base_url}"\n'
-            'wire_api = "responses"\n\n'
+            'wire_api = "responses"\n'
+            'stream_idle_timeout_ms = 1200000\n\n'
             "[profiles.qwen4_fast]\n"
             f'model = "{MODEL_ID}"\n'
             'model_provider = "qwen4_fast"\n\n'

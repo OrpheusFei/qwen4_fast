@@ -914,8 +914,34 @@ def make_handler(ctx: ServerContext):
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
 
+        def _is_allowed_origin(self, origin: str) -> bool:
+            if not origin:
+                return True
+            try:
+                from urllib.parse import urlparse
+                u = urlparse(origin)
+                if u.scheme not in ("http", "https") or not u.hostname:
+                    return False
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                origin_host = (u.netloc or "").strip().lower()
+                if host_hdr and origin_host == host_hdr:
+                    return True
+                if u.hostname.lower() in ("127.0.0.1", "localhost", "::1"):
+                    return True
+                extra = os.environ.get("QWEN4_CORS_ORIGINS", "")
+                if extra:
+                    allowed = {x.strip().rstrip("/") for x in extra.split(",") if x.strip()}
+                    if origin.rstrip("/") in allowed:
+                        return True
+            except Exception:
+                return False
+            return False
+
         def _send_cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and self._is_allowed_origin(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
@@ -927,6 +953,10 @@ def make_handler(ctx: ServerContext):
             return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
         def _check_auth(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not self._is_allowed_origin(origin):
+                self._send_json(403, {"error": {"message": "Origin not allowed", "type": "forbidden_error"}})
+                return False
             if not ctx.api_key or self._is_loopback():
                 return True
             auth = self.headers.get("Authorization", "")
@@ -949,6 +979,12 @@ def make_handler(ctx: ServerContext):
                 pass
 
         def do_OPTIONS(self) -> None:
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not self._is_allowed_origin(origin):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(204)
             self._send_cors()
             self.send_header("Content-Length", "0")
@@ -990,6 +1026,8 @@ def make_handler(ctx: ServerContext):
                 })
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json"):
+                if not self._check_auth():
+                    return
                 self._send_json(200, ctx.get_telemetry())
                 return
             if path in ("/v1/models", "/models"):
