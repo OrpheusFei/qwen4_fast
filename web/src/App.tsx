@@ -145,28 +145,6 @@ function NA() {
   );
 }
 
-function HeroHorizon() {
-  return (
-    <svg
-      className="hero-horizon"
-      viewBox="0 0 880 420"
-      preserveAspectRatio="xMaxYMax slice"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <g fill="none" strokeWidth={1}>
-        <circle cx="742" cy="128" r="112" stroke="#ece5d8" strokeOpacity="0.045" />
-        <circle cx="742" cy="128" r="96" stroke="#ece5d8" strokeOpacity="0.09" />
-        <circle cx="754" cy="120" r="96" stroke="#ece5d8" strokeOpacity="0.05" />
-        <path d="M 658.86 176 A 96 96 0 0 0 790 211.14" stroke="#d49b4b" strokeOpacity="0.32" />
-        <path d="M0 356 C150 330 270 318 400 330 S640 368 880 322" stroke="#ece5d8" strokeOpacity="0.10" />
-        <path d="M0 380 C130 368 280 354 440 364 S720 392 880 356" stroke="#ece5d8" strokeOpacity="0.07" />
-        <path d="M0 402 C170 396 320 388 480 396 S760 410 880 392" stroke="#ece5d8" strokeOpacity="0.05" />
-      </g>
-    </svg>
-  );
-}
-
 function TableWrap({ label, children }: { label: string; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const [fade, setFade] = useState<'none' | 'left' | 'right' | 'both'>('none');
@@ -493,9 +471,6 @@ export default function App() {
             </div>
 
             <section className="bench-block">
-              <p className="eyebrow" aria-hidden="true">
-                <span className="mono">01</span>Quality
-              </p>
               <h2>Non-Saturated Quality Matrix (1× RTX 5090 · Greedy 8K Cap)</h2>
               <p className="bench-sub">
                 Evaluated end-to-end through <span className="mono">tools/serve.py</span> with{' '}
@@ -595,9 +570,6 @@ export default function App() {
             </section>
 
             <section className="bench-block">
-              <p className="eyebrow" aria-hidden="true">
-                <span className="mono">02</span>Fidelity
-              </p>
               <h2>Dual-Track KL Divergence vs Uncompressed BF16</h2>
               <p className="bench-sub">
                 Reference: <span className="mono">Qwen/Qwen4-35B-A3B</span> BF16 logits. Lower KLD and higher Top-k agreement mean closer to BF16.{' '}
@@ -680,9 +652,6 @@ export default function App() {
             </section>
 
             <section className="bench-block">
-              <p className="eyebrow" aria-hidden="true">
-                <span className="mono">03</span>Throughput
-              </p>
               <h2>Hardware Decode &amp; Prefill Speeds ({uniqueGpuCount} Real Devices vs llama.cpp)</h2>
               <p className="bench-sub">
                 Every number measured directly on physical hardware (single-stream greedy <span className="mono">temp=0</span>, 100% <span className="mono">0</span>-diff parity). Click any device&apos;s log link for raw receipts.
@@ -744,9 +713,6 @@ export default function App() {
             </section>
 
             <section className="bench-block" id="metal-w13" tabIndex={-1}>
-              <p className="eyebrow" aria-hidden="true">
-                <span className="mono">04</span>Apple Silicon
-              </p>
               <h2>Apple Silicon Metal 3.1 · Wave 13 (16 GB M2 Pro)</h2>
               <p className="bench-sub">
                 <span className="mono">qwen4_fast_metal</span>, single arm64 binary.
@@ -755,16 +721,7 @@ export default function App() {
                 {METAL_W13.map((item) => (
                   <div className="bench-card" key={item.label}>
                     <div className="bench-card-label">{item.label}</div>
-                    <div className="bench-card-val">
-                      {item.val.endsWith('×') ? (
-                        <>
-                          {item.val.slice(0, -1)}
-                          <span className="unit-x">×</span>
-                        </>
-                      ) : (
-                        item.val
-                      )}
-                    </div>
+                    <div className="bench-card-val">{item.val}</div>
                     {item.meta && <div className="bench-card-meta mono">{item.meta}</div>}
                   </div>
                 ))}
@@ -789,15 +746,11 @@ export default function App() {
         ) : (
         <>
         <section className="hero">
-          <HeroHorizon />
           <h1>Qwen4-35B-A3B, compiled for your machine.</h1>
           <p className="hero-lead">
             One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality and already set up in OpenCode.
           </p>
 
-          <p className="eyebrow" aria-hidden="true">
-            <span className="mono">01</span>Deploy
-          </p>
           <div className="os-switch" role="group" aria-label="Operating system">
             <button
               type="button"
@@ -838,10 +791,7 @@ export default function App() {
           </p>
         </section>
 
-        <section className="demo-section ruled" aria-labelledby="demo-heading">
-          <p className="eyebrow" aria-hidden="true">
-            <span className="mono">02</span>Demo
-          </p>
+        <section className="demo-section" aria-labelledby="demo-heading">
           <div className="section-bar">
             <h2 id="demo-heading" className="section-title">
               See it run
@@ -882,40 +832,38 @@ export default function App() {
             </div>
           </div>
 
-          <div className="demo-mount ticked">
-            <div className="demo-frame">
-              {demoTab === 'twoline' && (
-                <video
-                  src="/demos/qwen4_fast_3090_twoline_demo.mp4"
-                  autoPlay={!prefersReducedMotion}
-                  muted
-                  loop={!prefersReducedMotion}
-                  playsInline
-                  controls
-                />
-              )}
-              {demoTab === 'fp6' && (
-                <img
-                  src="/demos/pelican_bike_fp6_think_demo.gif"
-                  alt="RTX 5090 --fp6 Thinking-ON 1.0x real-time SVG generation at 768 tok/s"
-                  loading="lazy"
-                />
-              )}
-              {demoTab === 'iq3' && (
-                <img
-                  src="/demos/pelican_beach_animated_rtx3090.gif"
-                  alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
-                  loading="lazy"
-                />
-              )}
-              {demoTab === 'ui' && (
-                <img
-                  src="/demos/local_chat_ui.png"
-                  alt="Built-in offline browser chat UI served at http://127.0.0.1:8080"
-                  loading="lazy"
-                />
-              )}
-            </div>
+          <div className="demo-frame">
+            {demoTab === 'twoline' && (
+              <video
+                src="/demos/qwen4_fast_3090_twoline_demo.mp4"
+                autoPlay={!prefersReducedMotion}
+                muted
+                loop={!prefersReducedMotion}
+                playsInline
+                controls
+              />
+            )}
+            {demoTab === 'fp6' && (
+              <img
+                src="/demos/pelican_bike_fp6_think_demo.gif"
+                alt="RTX 5090 --fp6 Thinking-ON 1.0x real-time SVG generation at 768 tok/s"
+                loading="lazy"
+              />
+            )}
+            {demoTab === 'iq3' && (
+              <img
+                src="/demos/pelican_beach_animated_rtx3090.gif"
+                alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
+                loading="lazy"
+              />
+            )}
+            {demoTab === 'ui' && (
+              <img
+                src="/demos/local_chat_ui.png"
+                alt="Built-in offline browser chat UI served at http://127.0.0.1:8080"
+                loading="lazy"
+              />
+            )}
           </div>
 
           <p className="cmd-caption">
@@ -930,10 +878,7 @@ export default function App() {
           </p>
         </section>
 
-        <section className="gpu-section ruled" aria-labelledby="gpu-heading">
-          <p className="eyebrow" aria-hidden="true">
-            <span className="mono">03</span>Hardware
-          </p>
+        <section className="gpu-section" aria-labelledby="gpu-heading">
           <div className="section-bar">
             <h2 id="gpu-heading" className="section-title">
               Your GPU
@@ -957,7 +902,7 @@ export default function App() {
           </div>
 
           {selected && selectedGroup && (
-            <section ref={spotlightRef} className="spotlight ticked" aria-label="Selected hardware details">
+            <section ref={spotlightRef} className="spotlight" aria-label="Selected hardware details">
               <div className="spotlight-head">
                 <h3 className="spotlight-name">{selected.shortName}</h3>
                 {selectedGroup.variants.length > 1 && (
@@ -1163,7 +1108,7 @@ export default function App() {
         )}
       </main>
 
-      <footer className="footer ruled">
+      <footer className="footer">
         <div className="container">
           <div className="footer-faq">
             <p className="footer-note">
