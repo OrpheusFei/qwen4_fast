@@ -272,7 +272,7 @@ def parse_nvfp4_dir(tag: str, mode: str, meta: dict):
     lc_pf = (lc["pp2048"] or lc["pp8192"]) if lc else None
     sp_pf = (prefill / lc_pf) if (lc_pf and prefill) else None
 
-    quant_label = "MXFP6 (--fp6)" if mode == "fp6" else "NVFP4 (--fp4)"
+    quant_label = "NVFP4+MXFP6 (--fp6)" if mode == "fp6" else "NVFP4 (--fp4)"
     flag = "--fp6" if mode == "fp6" else "--fp4"
 
     return {

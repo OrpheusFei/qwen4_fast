@@ -91,6 +91,18 @@ PY
   fi
 
   echo "=== Apple Silicon Metal deploy complete! ==="
+  if (( SERVE == 1 )); then
+    echo "Launching local Chat UI (http://${SERVE_HOST}:${SERVE_PORT}) & OpenAI API (http://${SERVE_HOST}:${SERVE_PORT}/v1) ..."
+    exec "${PY_BIN}" tools/serve.py \
+      --models-dir "${MODELS_DIR}" \
+      --track metal \
+      --host "${SERVE_HOST}" \
+      --port "${SERVE_PORT}" \
+      --open
+  else
+    echo "Start the local Chat UI + OpenAI API (OpenCode / browser) anytime with:"
+    echo "  ${PY_BIN} tools/serve.py --models-dir \"${MODELS_DIR}\" --track metal --port ${SERVE_PORT} --open"
+  fi
   exit 0
 fi
 

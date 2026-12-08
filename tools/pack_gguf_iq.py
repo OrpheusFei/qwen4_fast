@@ -72,6 +72,149 @@ def align64(x: int) -> int:
     return (x + 63) & ~63
 
 
+KVALUES_IQ4NL = np.array(
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
+    dtype=np.float32,
+)
+
+
+def f32_to_bf16_bytes(x: np.ndarray) -> bytes:
+    """IEEE-754 round-to-nearest-even FP32 -> BF16 raw bytes."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    rb = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    bf16 = np.where(is_nan, (u >> np.uint32(16)) | np.uint32(0x0040), (u + rb) >> np.uint32(16)).astype(np.uint16)
+    return bf16.tobytes()
+
+
+def dequant_ggml_blocks_f32(raw_u8: np.ndarray, ggml_type: int) -> np.ndarray:
+    """Exact pure-NumPy GGML dequantizer returning flat float32 array."""
+    if ggml_type == GGML_F32:
+        return raw_u8.view(np.float32).copy()
+    if ggml_type == GGML_F16:
+        return raw_u8.view(np.float16).astype(np.float32)
+    if ggml_type == GGML_BF16:
+        u32 = raw_u8.view(np.uint16).astype(np.uint32) << np.uint32(16)
+        return u32.view(np.float32)
+    if ggml_type == GGML_Q8_0:
+        b = raw_u8.reshape(-1, 34)
+        d = b[:, :2].copy().view(np.float16).astype(np.float32)
+        qs = b[:, 2:].view(np.int8).astype(np.float32)
+        return (d * qs).reshape(-1)
+    if ggml_type == GGML_Q4_0:
+        b = raw_u8.reshape(-1, 18)
+        d = b[:, :2].copy().view(np.float16).astype(np.float32)
+        qs = b[:, 2:]
+        lo = (qs & 0x0F).astype(np.float32) - 8.0
+        hi = (qs >> 4).astype(np.float32) - 8.0
+        return (d * np.concatenate([lo, hi], axis=1)).reshape(-1)
+    if ggml_type == GGML_IQ4_NL:
+        b = raw_u8.reshape(-1, 18)
+        d = b[:, :2].copy().view(np.float16).astype(np.float32)
+        qs = b[:, 2:]
+        lo = KVALUES_IQ4NL[qs & 0x0F]
+        hi = KVALUES_IQ4NL[qs >> 4]
+        return (d * np.concatenate([lo, hi], axis=1)).reshape(-1)
+    if ggml_type == GGML_IQ4_XS:
+        b = raw_u8.reshape(-1, 136)
+        nb = b.shape[0]
+        d = b[:, :2].copy().view(np.float16).astype(np.float32).reshape(nb, 1)
+        sh = b[:, 2:4].copy().view(np.uint16).reshape(nb)
+        sl = b[:, 4:8]
+        qs = b[:, 8:]
+        out = np.empty((nb, 8, 32), dtype=np.float32)
+        for sub8 in range(8):
+            ls = ((sl[:, sub8 >> 1] >> ((sub8 & 1) << 2)) & 0x0F) | (((sh >> (2 * sub8)) & 0x03) << 4)
+            dw = d * (ls.astype(np.float32) - 32.0)[:, None]
+            qsub = qs[:, sub8 * 16:(sub8 + 1) * 16]
+            out[:, sub8, :16] = dw * KVALUES_IQ4NL[qsub & 0x0F]
+            out[:, sub8, 16:] = dw * KVALUES_IQ4NL[qsub >> 4]
+        return out.reshape(-1)
+    if ggml_type == GGML_Q4_K:
+        b = raw_u8.reshape(-1, 144)
+        nb = b.shape[0]
+        dm = b[:, :4].copy().view(np.float16).astype(np.float32).reshape(nb, 2)
+        d, dmin = dm[:, 0:1], dm[:, 1:2]
+        sc_b = b[:, 4:16]
+        qs = b[:, 16:]
+        out = np.empty((nb, 8, 32), dtype=np.float32)
+        for sub8 in range(8):
+            if sub8 < 4:
+                sc = (sc_b[:, sub8] & 63).astype(np.float32)[:, None]
+                m = (sc_b[:, sub8 + 4] & 63).astype(np.float32)[:, None]
+            else:
+                sc = ((sc_b[:, sub8 + 4] & 0x0F) | ((sc_b[:, sub8 - 4] >> 6) << 4)).astype(np.float32)[:, None]
+                m = ((sc_b[:, sub8 + 4] >> 4) | ((sc_b[:, sub8] >> 6) << 4)).astype(np.float32)[:, None]
+            chunk = sub8 >> 1
+            shift = (sub8 & 1) * 4
+            q = ((qs[:, chunk * 32:(chunk + 1) * 32] >> shift) & 0x0F).astype(np.float32)
+            out[:, sub8, :] = (d * sc) * q - (dmin * m)
+        return out.reshape(-1)
+    if ggml_type == GGML_Q5_K:
+        b = raw_u8.reshape(-1, 176)
+        nb = b.shape[0]
+        dm = b[:, :4].copy().view(np.float16).astype(np.float32).reshape(nb, 2)
+        d, dmin = dm[:, 0:1], dm[:, 1:2]
+        sc_b = b[:, 4:16]
+        qh = b[:, 16:48]
+        qs = b[:, 48:]
+        out = np.empty((nb, 8, 32), dtype=np.float32)
+        for sub8 in range(8):
+            if sub8 < 4:
+                sc = (sc_b[:, sub8] & 63).astype(np.float32)[:, None]
+                m = (sc_b[:, sub8 + 4] & 63).astype(np.float32)[:, None]
+            else:
+                sc = ((sc_b[:, sub8 + 4] & 0x0F) | ((sc_b[:, sub8 - 4] >> 6) << 4)).astype(np.float32)[:, None]
+                m = ((sc_b[:, sub8 + 4] >> 4) | ((sc_b[:, sub8] >> 6) << 4)).astype(np.float32)[:, None]
+            chunk = sub8 >> 1
+            shift = (sub8 & 1) * 4
+            lo = (qs[:, chunk * 32:(chunk + 1) * 32] >> shift) & 0x0F
+            hi = ((qh >> sub8) & 1) << 4
+            q = (lo | hi).astype(np.float32)
+            out[:, sub8, :] = (d * sc) * q - (dmin * m)
+        return out.reshape(-1)
+    if ggml_type == GGML_Q6_K:
+        b = raw_u8.reshape(-1, 210)
+        nb = b.shape[0]
+        ql = b[:, :128]
+        qh = b[:, 128:192]
+        scales = b[:, 192:208].view(np.int8).astype(np.float32)
+        d = b[:, 208:210].copy().view(np.float16).astype(np.float32).reshape(nb, 1)
+        out = np.empty((nb, 8, 32), dtype=np.float32)
+        for sub8 in range(8):
+            ip = sub8 >> 2
+            qg = sub8 & 3
+            ql_off = 64 * ip + 32 * (qg & 1)
+            ql_sh = 4 if qg >= 2 else 0
+            qh_off = 32 * ip
+            qh_sh = 2 * qg
+            lo = (ql[:, ql_off:ql_off + 32] >> ql_sh) & 0x0F
+            hi = ((qh[:, qh_off:qh_off + 32] >> qh_sh) & 0x03) << 4
+            q = (lo | hi).astype(np.int32) - 32
+            out[:, sub8, :16] = (d * scales[:, 2 * sub8:2 * sub8 + 1]) * q[:, :16]
+            out[:, sub8, 16:] = (d * scales[:, 2 * sub8 + 1:2 * sub8 + 2]) * q[:, 16:]
+        return out.reshape(-1)
+    raise ValueError(f"Unsupported GGML type {ggml_type} ({GGML_INFO.get(ggml_type)}) for BF16 dequantization")
+
+
+def gguf_tensor_to_bf16_chunks(mv: memoryview, ggml_type: int, c_shape):
+    """Return list of raw BF16 chunks (zero-copy pass-through when already GGML_BF16)."""
+    if ggml_type == GGML_BF16:
+        return [mv]
+    _, bs, nb = GGML_INFO[ggml_type]
+    raw = np.frombuffer(mv, dtype=np.uint8)
+    total_blocks = raw.size // nb
+    # Stream in chunks (~8M elements -> 16 MiB BF16) to keep peak host RAM tiny on 16 GB laptops
+    blocks_per_chunk = max(1, (8 * 1024 * 1024) // bs)
+    chunks = []
+    for b0 in range(0, total_blocks, blocks_per_chunk):
+        b1 = min(total_blocks, b0 + blocks_per_chunk)
+        f32 = dequant_ggml_blocks_f32(raw[b0 * nb:b1 * nb], ggml_type)
+        chunks.append(f32_to_bf16_bytes(f32))
+    mv.release()
+    return chunks
+
+
 class GGUFReaderFast:
     """Minimal zero-dependency mmap GGUF v3 reader."""
     def __init__(self, path: str):
@@ -222,12 +365,24 @@ def pack_target_gguf(gguf_path: str, out_path: str):
         c_shape = list(reversed(dims))
         w.add_raw(dst_name, r.get_view(src_name), tt, c_shape)
 
+    def copy_gguf_as_bf16(src_name: str, dst_name: str):
+        dims, tt, _, _ = r.tensors[src_name]
+        c_shape = list(reversed(dims))
+        if tt != GGML_BF16:
+            tname = GGML_INFO.get(tt, (str(tt),))[0]
+            print(f"  [dequant->BF16] {src_name} ({tname} -> BF16, shape={c_shape})", flush=True)
+        chunks = gguf_tensor_to_bf16_chunks(r.get_view(src_name), tt, c_shape)
+        w.add_raw(dst_name, chunks, GGML_BF16, c_shape)
+
     print("Packing global tensors (embed_tokens, lm_head, output_hc, PLE metadata)...", flush=True)
-    copy_gguf("token_embd.weight",     "embed_tokens")
-    copy_gguf("output.weight",         "lm_head")
-    copy_gguf("output_hc_norm.weight", "output_hc.norm")
-    copy_gguf("output_hc_down.weight", "output_hc.down")
-    copy_gguf("output_hc_up.weight",   "output_hc.up")
+    # Engine kernels require BF16 for embed_tokens, output_hc.{down,up}, ple.{key_proj,value_proj,conv1d}.
+    # Zero-copy pass-through when source GGUF is already BF16 (e.g. GSQ-RCO-IQ3_XXS);
+    # cleanly dequantizes Unsloth/Bartowski F16/Q8_0/IQ4_NL/Q4_K/Q5_K/Q6_K/IQ4_XS tensors to BF16.
+    copy_gguf_as_bf16("token_embd.weight",     "embed_tokens")
+    copy_gguf("output.weight",                 "lm_head")
+    copy_gguf("output_hc_norm.weight",         "output_hc.norm")
+    copy_gguf_as_bf16("output_hc_down.weight", "output_hc.down")
+    copy_gguf_as_bf16("output_hc_up.weight",   "output_hc.up")
 
     # PLE metadata arrays from GGUF KV
     mult = np.array(r.kv["qwen4exp.ple.layer_multipliers"], dtype=np.int64)
@@ -237,12 +392,12 @@ def pack_target_gguf(gguf_path: str, out_path: str):
     w.add_numpy("ple.offsets",     offs, GGML_I64)
     w.add_numpy("ple.vocab_sizes", vsz,  GGML_I64)
 
-    copy_gguf("blk.1.ple_key.weight",        "ple.key_proj")
-    copy_gguf("blk.1.ple_value.weight",      "ple.value_proj")
-    copy_gguf("blk.1.ple_norm_key.weight",   "ple.norm_key")
-    copy_gguf("blk.1.ple_norm_query.weight", "ple.norm_query")
-    copy_gguf("blk.1.ple_norm_conv.weight",  "ple.norm_conv")
-    copy_gguf("blk.1.ple_conv1d.weight",     "ple.conv1d")
+    copy_gguf_as_bf16("blk.1.ple_key.weight",   "ple.key_proj")
+    copy_gguf_as_bf16("blk.1.ple_value.weight", "ple.value_proj")
+    copy_gguf("blk.1.ple_norm_key.weight",      "ple.norm_key")
+    copy_gguf("blk.1.ple_norm_query.weight",    "ple.norm_query")
+    copy_gguf("blk.1.ple_norm_conv.weight",     "ple.norm_conv")
+    copy_gguf_as_bf16("blk.1.ple_conv1d.weight","ple.conv1d")
 
     for l in range(40):
         b = f"blk.{l}."
@@ -272,12 +427,11 @@ def pack_target_gguf(gguf_path: str, out_path: str):
             copy_gguf(b + "attn_k_norm.weight",   f"L{l}.attn.k_norm")
             copy_gguf(b + "attn_output.weight",   f"L{l}.attn.o")
             # Concatenate indexer.q_proj [512, 2048] + k_proj [128, 2048] -> [640, 2048] BF16
-            _, qt, _, _ = r.tensors[b + "indexer.q_proj.weight"]
-            _, kt, _, _ = r.tensors[b + "indexer.k_proj.weight"]
-            assert qt == kt == GGML_BF16
-            w.add_raw(f"L{l}.attn.idx_qk",
-                      [r.get_view(b + "indexer.q_proj.weight"), r.get_view(b + "indexer.k_proj.weight")],
-                      GGML_BF16, [640, 2048])
+            q_dims, qt, _, _ = r.tensors[b + "indexer.q_proj.weight"]
+            k_dims, kt, _, _ = r.tensors[b + "indexer.k_proj.weight"]
+            q_chunks = gguf_tensor_to_bf16_chunks(r.get_view(b + "indexer.q_proj.weight"), qt, list(reversed(q_dims)))
+            k_chunks = gguf_tensor_to_bf16_chunks(r.get_view(b + "indexer.k_proj.weight"), kt, list(reversed(k_dims)))
+            w.add_raw(f"L{l}.attn.idx_qk", q_chunks + k_chunks, GGML_BF16, [640, 2048])
             copy_gguf(b + "indexer.q_norm.weight", f"L{l}.attn.idx_qn")
             copy_gguf(b + "indexer.k_norm.weight", f"L{l}.attn.idx_kn")
 

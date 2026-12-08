@@ -234,6 +234,7 @@ struct Qwen4IQEngine {
     int idx_batch = 64;
     bool use_s8tc_packed = false;
     bool disable_wy = false;
+    bool force_embed_uva = false;
     bool has_dflash = false;
     bool has_cvec   = false;
     float cvec_scale_mult = 1.0f;
@@ -612,7 +613,17 @@ struct Qwen4IQEngine {
         // Decide VRAM tier: 24GB+ gets full s8tc_packed + T=64 hybrid + pf_chunk=1024 + Q4_0 DF2 LM-head;
         // 16GB gets s8tc_packed + T=16 + pf_chunk=512; 12GB keeps exact 11.63 GiB footprint!
         size_t eff_total_b = (force_vram_mb > 0) ? ((size_t)force_vram_mb << 20) : total_b;
-        bool embed_in_uva = (eff_total_b < (20ULL << 30));
+        size_t mf_total_bytes = 0;
+        for (const auto& kv : mf.map) mf_total_bytes += kv.second.nbytes;
+        const auto& emb_ent = mf.entry("embed_tokens");
+        if (emb_ent.ggml_type != GGML_TYPE_BF16) {
+            fprintf(stderr, "ERROR: embed_tokens must be BF16 (got ggml_type=%u). Re-pack with latest tools/pack_gguf_iq.py.\n",
+                    emb_ent.ggml_type);
+            std::exit(1);
+        }
+        bool embed_in_uva = force_embed_uva
+                         || (eff_total_b < (20ULL << 30))
+                         || (mf_total_bytes + (3584ULL << 20) > eff_total_b);
         use_s8tc_packed   = (eff_total_b >= (14ULL << 30));
         if (eff_total_b >= (20ULL << 30))      max_verify_T = (req_max_seq <= 262144) ? 128 : 64;
         else if (eff_total_b >= (14ULL << 30)) max_verify_T = 16;
@@ -631,7 +642,7 @@ struct Qwen4IQEngine {
             if (name.find(".moe.meta")  != std::string::npos) continue;
             if (embed_in_uva && name == "embed_tokens") continue;
             const auto& e = kv.second;
-            bool can_pack = use_s8tc_packed && gtype_supports_s8tc(e.ggml_type)
+            bool can_pack = use_s8tc_packed && (name != "embed_tokens") && gtype_supports_s8tc(e.ggml_type)
                          && e.ndim == 2 && (e.shape[1] % 32 == 0) && e.shape[0] >= 16;
             if (can_pack) {
                 pack_names.push_back(name);
@@ -2127,6 +2138,7 @@ int main(int argc, char** argv) {
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool no_wy = false;
+    bool embed_uva = false;
     bool serve_stdin = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -2142,6 +2154,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-expert-profile") dump_prof = next();
         else if (a == "--profile-step")    profile_step = true;
         else if (a == "--no-wy")           no_wy        = true;
+        else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
@@ -2165,6 +2178,7 @@ int main(int argc, char** argv) {
     Qwen4IQEngine eng;
     eng.df_vocab_limit = df_vocab;
     eng.disable_wy = no_wy;
+    eng.force_embed_uva = embed_uva;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();

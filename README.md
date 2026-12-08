@@ -16,7 +16,7 @@ Directly measured on real hardware (`temp=0`, deterministic greedy, single-strea
 | GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | Bench ~ |
 |---|---|---|---:|---:|---:|---:|---:|---|---|
 | **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | 18,321 | **6.5×** | 19× Sonnet 4.5 | >Haiku 4.5 (90.2% HE) |
-| **RTX 5090** (`--fp6`) | 32 GB | `MXFP6` | 346 | **1,371** | 1,633 | 16,901 | **6.0×** | 17× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **RTX 5090** (`--fp6`) | 32 GB | `NVFP4+MXFP6` | 346 | **1,371** | 1,633 | 16,901 | **6.0×** | 17× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
 | **RTX 4090** | 24 GB | `IQ3_XXS` | 178 | **780** | 1,230 | 12,069 | **5.2×** | 9.7× Sonnet 4.5 | >Haiku 4.5 (90.2% HE) |
 | **RTX 5080** | 16 GB | `IQ3_XXS` | 156 | **653** | 826 | 7,403 | **4.0×** | 8.2× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
 | **RTX 5070 Ti** | 16 GB | `IQ3_XXS` | 152 | **617** | 770 | 6,725 | **4.1×** | 7.7× Sonnet 4.5 | >Haiku 4.5 (92.1% HE) |
@@ -34,7 +34,7 @@ Directly measured on real hardware (`temp=0`, deterministic greedy, single-strea
 | GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | Bench ~ |
 |---|---|---|---:|---:|---:|---:|---:|---|---|
 | **RTX PRO 4500 Blackwell** (`--fp4`) | 32 GB | `NVFP4` | 247 | **906** | 1,051 | 9,022 | **5.8×** | 11× Sonnet 4.5 | >Haiku 4.5 (90.2% HE) |
-| **RTX PRO 4500 Blackwell** (`--fp6`) | 32 GB | `MXFP6` | 217 | **838** | 1,000 | 8,239 | **5.4×** | 10× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **RTX PRO 4500 Blackwell** (`--fp6`) | 32 GB | `NVFP4+MXFP6` | 217 | **838** | 1,000 | 8,239 | **5.4×** | 10× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
 | **NVIDIA L40S** | 48 GB | `IQ3_XXS` | 150 | **655** | 1,085 | 11,646 | **4.5×** | 8.2× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
 | **RTX A6000** | 48 GB | `IQ3_XXS` | 134 | **528** | 629 | 5,360 | **4.4×** | 6.6× Sonnet 4.5 | >Haiku 4.5 (91.5% HE) |
 | **RTX 2000 Ada** (70W) | 16 GB | `IQ3_XXS` | 70 | **137** | 221 | 579 | — | 1.7× Sonnet 4.5 | >Haiku 4.5 (IQ3) |

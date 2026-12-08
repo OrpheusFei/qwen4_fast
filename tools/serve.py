@@ -63,6 +63,28 @@ def detect_nvidia_gpu() -> Tuple[str, int, int]:
         return "", 0, 0
 
 
+def detect_apple_silicon() -> Tuple[str, int]:
+    """Return (chip_name, mem_gb) on macOS Apple Silicon, or ('', 0) elsewhere."""
+    if sys.platform != "darwin":
+        return "", 0
+    try:
+        chip = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip() or "Apple Silicon"
+    except Exception:
+        chip = "Apple Silicon"
+    try:
+        mem_bytes = int(subprocess.check_output(
+            ["sysctl", "-n", "hw.memsize"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip())
+        mem_gb = mem_bytes // (1024 ** 3)
+    except Exception:
+        mem_gb = 16
+    return chip, mem_gb
+
+
 def _exe(path: Path) -> Path:
     if os.name == "nt":
         win_p = path.with_suffix(".exe")
@@ -80,7 +102,36 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
 ) -> Tuple[List[str], str]:
-    """Auto-detect binary, weights, KV precision, and 12 GB expert profile."""
+    """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
+    if sys.platform == "darwin" or track == "metal":
+        chip, mem_gb = detect_apple_silicon()
+        metal_bin = repo_root / "qwen4_fast_metal"
+        if not metal_bin.exists():
+            raise FileNotFoundError(f"Metal engine binary not found: {metal_bin}. Run `bash deploy.sh` first.")
+        seq = max_seq or (65536 if mem_gb >= 24 else 16384)
+        kv = kv_mode or ("bf16" if mem_gb >= 32 else "int8")
+        cmd = [
+            str(metal_bin),
+            "--model", str(models_dir / "iq3_xxs" / "qwen4_iq.q4iq"),
+            "--ple-gguf", str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
+            "--dflash", str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
+            "--max-seq", str(seq),
+            "--kv", kv,
+            "--serve-stdin",
+        ]
+        prof = expert_profile
+        if not prof:
+            cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
+            cand_b = models_dir / "iq3_xxs" / "expert_profile_q4ep.bin"
+            if cand_a.exists():
+                prof = str(cand_a)
+            elif cand_b.exists():
+                prof = str(cand_b)
+        if prof:
+            cmd.extend(["--expert-profile", prof])
+        desc = f"metal iq3_xxs (kv={kv}, max_seq={seq}, chip={chip} {mem_gb} GB)"
+        return cmd, desc
+
     gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
     iq_bin = _exe(repo_root / "qwen4_fast_iq")
@@ -1006,7 +1057,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=str(repo_root / "models"), help="Directory containing downloaded weights & tokenizer-compat")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
-    ap.add_argument("--track", choices=["auto", "nvfp4", "iq3_xxs"], default="auto", help="Weight track")
+    ap.add_argument("--track", choices=["auto", "nvfp4", "iq3_xxs", "metal"], default="auto", help="Weight track")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
@@ -1075,7 +1126,9 @@ def main() -> None:
         flush=True,
     )
     if args.open:
-        threading.Timer(0.6, lambda: webbrowser.open(ui_url)).start()
+        can_open = (sys.platform in ("darwin", "win32")) or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        if can_open:
+            threading.Timer(0.6, lambda: webbrowser.open(ui_url)).start()
     try:
         httpd.serve_forever()
     finally:
