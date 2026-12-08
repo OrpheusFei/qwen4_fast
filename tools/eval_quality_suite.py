@@ -43,21 +43,29 @@ def chat_completion_stream(
     base_url: str,
     model: str,
     messages: List[Dict[str, Any]],
-    max_tokens: int = 8192,
+    max_tokens: int = 32768,
     reasoning_effort: str = "high",
     tools: Optional[List[Dict[str, Any]]] = None,
-    timeout: float = 300.0,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    seed: Optional[int] = None,
+    timeout: float = 900.0,
 ) -> Dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     payload: Dict[str, Any] = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
-        "temperature": 0.0,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
         "stream": True,
         "stream_options": {"include_usage": True},
         "reasoning_effort": reasoning_effort,
     }
+    if seed is not None:
+        payload["seed"] = seed
     if tools is not None:
         payload["tools"] = tools
 
@@ -161,7 +169,19 @@ def extract_gpqa_choice(text: str) -> Optional[str]:
     return None
 
 
-def run_gpqa(base_url: str, model: str, max_tokens: int, reasoning_effort: str, limit: int = 0) -> Dict[str, Any]:
+def run_gpqa(
+    base_url: str,
+    model: str,
+    max_tokens: int,
+    reasoning_effort: str,
+    limit: int = 0,
+    n_samples: int = 1,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    base_seed: int = 42,
+    checkpoint_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
     import pyarrow.parquet as pq
 
     p = hf_hub_download("fingertap/GPQA-Diamond", "test/gpqa_diamond.parquet", repo_type="dataset")
@@ -175,7 +195,12 @@ def run_gpqa(base_url: str, model: str, max_tokens: int, reasoning_effort: str, 
         "You are an expert scientist. Solve the multiple-choice question carefully step by step. "
         "Conclude with your final choice formatted strictly as \\boxed{X} where X is one of A, B, C, or D."
     )
-    passed = 0
+    n_samples = max(1, int(n_samples))
+    seed_passed = [0] * n_samples
+    pass_at_k = 0
+    truncated = 0
+    total_runs = 0
+    total_passed = 0
     total_toks = 0
     total_gen_sec = 0.0
     details = []
@@ -183,38 +208,83 @@ def run_gpqa(base_url: str, model: str, max_tokens: int, reasoning_effort: str, 
 
     for idx, (q, gold) in enumerate(zip(qs, ans)):
         gold = gold.strip().upper()
-        res = chat_completion_stream(
-            base_url,
-            model,
-            [{"role": "system", "content": sys_prompt}, {"role": "user", "content": q}],
-            max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
-        )
-        pred = extract_gpqa_choice(res["content"]) or extract_gpqa_choice(res["reasoning"])
-        ok = (pred == gold)
-        if ok:
-            passed += 1
-        total_toks += res["completion_tokens"]
-        total_gen_sec += res["gen_sec"]
+        q_samples = []
+        any_ok = False
+        for s_i in range(n_samples):
+            seed_val = base_seed + s_i * 1000 + idx
+            res = chat_completion_stream(
+                base_url,
+                model,
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": q}],
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                seed=seed_val,
+            )
+            pred = extract_gpqa_choice(res["content"]) or extract_gpqa_choice(res["reasoning"])
+            ok = (pred == gold)
+            if ok:
+                seed_passed[s_i] += 1
+                total_passed += 1
+                any_ok = True
+            if res["finish_reason"] == "length":
+                truncated += 1
+            total_runs += 1
+            total_toks += res["completion_tokens"]
+            total_gen_sec += res["gen_sec"]
+            q_samples.append({
+                "seed": seed_val, "pred": pred, "ok": ok,
+                "tokens": res["completion_tokens"], "tps": round(res["tps"], 1),
+                "finish": res["finish_reason"],
+            })
+        if any_ok:
+            pass_at_k += 1
         details.append({
-            "idx": idx, "gold": gold, "pred": pred, "ok": ok,
-            "tokens": res["completion_tokens"], "tps": round(res["tps"], 1),
-            "finish": res["finish_reason"],
+            "idx": idx, "gold": gold,
+            "ok_count": sum(1 for x in q_samples if x["ok"]),
+            "samples": q_samples,
         })
-        if (idx + 1) % 10 == 0 or idx + 1 == len(qs):
+        if (idx + 1) % 5 == 0 or idx + 1 == len(qs):
             avg_tps = total_toks / max(1e-6, total_gen_sec)
+            avg_acc = 100.0 * total_passed / max(1, total_runs)
+            last_s = q_samples[-1]
             print(
-                f"  [GPQA] {idx+1:3d}/{len(qs)} | acc={passed}/{idx+1} ({100.0*passed/(idx+1):.1f}%) "
-                f"| avg={avg_tps:.0f} tok/s | last={res['completion_tokens']} tok ({pred}/{gold})",
+                f"  [GPQA avg@{n_samples}] {idx+1:3d}/{len(qs)} | avg@{n_samples}={avg_acc:.2f}% ({total_passed}/{total_runs}) "
+                f"| pass@{n_samples}={pass_at_k}/{idx+1} | trunc={truncated} | avg={avg_tps:.0f} tok/s "
+                f"| last={last_s['tokens']} tok ({[x['pred'] for x in q_samples]}/{gold})",
                 flush=True,
             )
+            if checkpoint_fn is not None:
+                checkpoint_fn({
+                    "benchmark": "GPQA-Diamond",
+                    "n_samples": n_samples,
+                    "completed_questions": idx + 1,
+                    "total": len(qs),
+                    "passed": total_passed,
+                    "total_runs": total_runs,
+                    "accuracy_pct": round(avg_acc, 2),
+                    "per_seed_pct": [round(100.0 * sp / (idx + 1), 2) for sp in seed_passed],
+                    "pass_at_k_pct": round(100.0 * pass_at_k / (idx + 1), 2),
+                    "truncated_runs": truncated,
+                    "avg_tps": round(avg_tps, 1),
+                    "total_completion_tokens": total_toks,
+                    "wall_sec": round(time.perf_counter() - t_start, 1),
+                    "details": details,
+                })
 
     wall = time.perf_counter() - t_start
     return {
         "benchmark": "GPQA-Diamond",
-        "passed": passed,
+        "n_samples": n_samples,
+        "passed": total_passed,
+        "total_runs": total_runs,
         "total": len(qs),
-        "accuracy_pct": round(100.0 * passed / max(1, len(qs)), 2),
+        "accuracy_pct": round(100.0 * total_passed / max(1, total_runs), 2),
+        "per_seed_pct": [round(100.0 * sp / max(1, len(qs)), 2) for sp in seed_passed],
+        "pass_at_k_pct": round(100.0 * pass_at_k / max(1, len(qs)), 2),
+        "truncated_runs": truncated,
         "avg_tps": round(total_toks / max(1e-6, total_gen_sec), 1),
         "total_completion_tokens": total_toks,
         "wall_sec": round(wall, 1),
@@ -322,13 +392,25 @@ def grade_lcb_problem(code: str, tests: List[Dict[str, Any]], starter_code: str,
             return False, f"fail_func_rc{r.returncode}"
 
 
-def run_lcb(base_url: str, model: str, max_tokens: int, reasoning_effort: str, limit: int = 0) -> Dict[str, Any]:
+def run_lcb(
+    base_url: str,
+    model: str,
+    max_tokens: int,
+    reasoning_effort: str,
+    limit: int = 0,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    base_seed: int = 42,
+    checkpoint_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
     p = hf_hub_download("livecodebench/code_generation_lite", "test6.jsonl", repo_type="dataset")
     rows = [json.loads(x) for x in open(p, encoding="utf-8") if x.strip()]
     if limit > 0:
         rows = rows[:limit]
 
     passed = 0
+    truncated = 0
     by_diff: Dict[str, List[int]] = {}
     total_toks = 0
     total_gen_sec = 0.0
@@ -356,6 +438,10 @@ def run_lcb(base_url: str, model: str, max_tokens: int, reasoning_effort: str, l
             [{"role": "user", "content": prompt}],
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            seed=base_seed + idx,
         )
         code = extract_python_code(res["content"])
         pub = decode_lcb_tests(row.get("public_test_cases", ""))
@@ -368,20 +454,37 @@ def run_lcb(base_url: str, model: str, max_tokens: int, reasoning_effort: str, l
         if ok:
             passed += 1
             by_diff[diff][0] += 1
+        if res["finish_reason"] == "length":
+            truncated += 1
         total_toks += res["completion_tokens"]
         total_gen_sec += res["gen_sec"]
         details.append({
             "idx": idx, "id": row["question_id"], "difficulty": diff,
             "ok": ok, "reason": reason, "n_tests": len(all_tests),
             "tokens": res["completion_tokens"], "tps": round(res["tps"], 1),
+            "finish": res["finish_reason"],
         })
-        if (idx + 1) % 10 == 0 or idx + 1 == len(rows):
+        if (idx + 1) % 5 == 0 or idx + 1 == len(rows):
             avg_tps = total_toks / max(1e-6, total_gen_sec)
             print(
                 f"  [LCB-v6] {idx+1:3d}/{len(rows)} | pass@1={passed}/{idx+1} ({100.0*passed/(idx+1):.1f}%) "
-                f"| avg={avg_tps:.0f} tok/s | last={row['question_id']} ({diff}: {reason})",
+                f"| trunc={truncated} | avg={avg_tps:.0f} tok/s | last={row['question_id']} ({diff}: {reason}, {res['completion_tokens']} tok)",
                 flush=True,
             )
+            if checkpoint_fn is not None:
+                checkpoint_fn({
+                    "benchmark": "LiveCodeBench-v6",
+                    "completed_questions": idx + 1,
+                    "passed": passed,
+                    "total": len(rows),
+                    "pass1_pct": round(100.0 * passed / (idx + 1), 2),
+                    "truncated_runs": truncated,
+                    "by_difficulty": {k: {"passed": v[0], "total": v[1], "pct": round(100.0 * v[0] / max(1, v[1]), 1)} for k, v in by_diff.items()},
+                    "avg_tps": round(avg_tps, 1),
+                    "total_completion_tokens": total_toks,
+                    "wall_sec": round(time.perf_counter() - t_start, 1),
+                    "details": details,
+                })
 
     wall = time.perf_counter() - t_start
     return {
@@ -389,6 +492,7 @@ def run_lcb(base_url: str, model: str, max_tokens: int, reasoning_effort: str, l
         "passed": passed,
         "total": len(rows),
         "pass1_pct": round(100.0 * passed / max(1, len(rows)), 2),
+        "truncated_runs": truncated,
         "by_difficulty": {k: {"passed": v[0], "total": v[1], "pct": round(100.0 * v[0] / max(1, v[1]), 1)} for k, v in by_diff.items()},
         "avg_tps": round(total_toks / max(1e-6, total_gen_sec), 1),
         "total_completion_tokens": total_toks,
@@ -519,7 +623,17 @@ def grade_bfcl_calls(tool_calls: List[Dict[str, Any]], ground_truth: Optional[Li
     return True
 
 
-def run_bfcl(base_url: str, model: str, max_tokens: int, reasoning_effort: str, limit_per_cat: int = 0) -> Dict[str, Any]:
+def run_bfcl(
+    base_url: str,
+    model: str,
+    max_tokens: int,
+    reasoning_effort: str,
+    limit_per_cat: int = 0,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    base_seed: int = 42,
+) -> Dict[str, Any]:
     cats = [
         ("simple", "BFCL_v3_simple.json", "possible_answer/BFCL_v3_simple.json", False),
         ("multiple", "BFCL_v3_multiple.json", "possible_answer/BFCL_v3_multiple.json", False),
@@ -558,6 +672,10 @@ def run_bfcl(base_url: str, model: str, max_tokens: int, reasoning_effort: str, 
                 max_tokens=max_tokens,
                 reasoning_effort=reasoning_effort,
                 tools=tools,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                seed=base_seed + idx,
             )
             ok = grade_bfcl_calls(res["tool_calls"], gt_map.get(row["id"]), is_irrel)
             if ok:
@@ -600,9 +718,14 @@ def main():
     ap.add_argument("--benchmarks", default="gpqa,lcb,bfcl", help="Comma-separated subset of gpqa,lcb,bfcl")
     ap.add_argument("--reasoning-effort", default="high", choices=["xhigh", "high", "low", "off"])
     ap.add_argument("--bfcl-reasoning", default="low", choices=["xhigh", "high", "low", "off"], help="Reasoning effort for BFCL tool calls (default: low)")
-    ap.add_argument("--gpqa-max-tokens", type=int, default=8192)
-    ap.add_argument("--lcb-max-tokens", type=int, default=8192)
-    ap.add_argument("--bfcl-max-tokens", type=int, default=2048)
+    ap.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature (Qwen4 official thinking: 1.0)")
+    ap.add_argument("--top-p", type=float, default=0.95, help="Nucleus top_p (Qwen4 official thinking: 0.95)")
+    ap.add_argument("--top-k", type=int, default=20, help="Top-k filter (Qwen4 official thinking: 20)")
+    ap.add_argument("--seed", type=int, default=42, help="Base PRNG seed")
+    ap.add_argument("--gpqa-samples", type=int, default=4, help="Number of samples per GPQA question for avg@k (Qwen4 official: 4)")
+    ap.add_argument("--gpqa-max-tokens", type=int, default=65536)
+    ap.add_argument("--lcb-max-tokens", type=int, default=65536)
+    ap.add_argument("--bfcl-max-tokens", type=int, default=4096)
     ap.add_argument("--limit", type=int, default=0, help="Optional smoke-test item limit (0 = full benchmark)")
     ap.add_argument("--out", required=True, help="Output JSON path")
     args = ap.parse_args()
@@ -615,25 +738,67 @@ def main():
         "label": args.label,
         "model": args.model,
         "base_url": args.base_url,
+        "protocol": {
+            "reasoning_effort": args.reasoning_effort,
+            "bfcl_reasoning": args.bfcl_reasoning,
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "top_k": args.top_k,
+            "gpqa_samples": args.gpqa_samples,
+            "gpqa_max_tokens": args.gpqa_max_tokens,
+            "lcb_max_tokens": args.lcb_max_tokens,
+            "bfcl_max_tokens": args.bfcl_max_tokens,
+            "seed": args.seed,
+        },
         "reasoning_effort": args.reasoning_effort,
         "bfcl_reasoning": args.bfcl_reasoning,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "results": {},
     }
 
+    def _save_ckpt(key: str):
+        def _fn(val: Dict[str, Any]):
+            report["results"][key] = val
+            out_p.write_text(json.dumps(report, indent=2) + "\n")
+        return _fn
+
     if "gpqa" in selected:
-        print(f"=== Running GPQA Diamond ({args.label}, reasoning={args.reasoning_effort}) ===", flush=True)
-        report["results"]["gpqa_diamond"] = run_gpqa(args.base_url, args.model, args.gpqa_max_tokens, args.reasoning_effort, args.limit)
+        print(
+            f"=== Running GPQA Diamond ({args.label}, reasoning={args.reasoning_effort}, "
+            f"temp={args.temperature}, top_p={args.top_p}, top_k={args.top_k}, avg@{args.gpqa_samples}, max_tok={args.gpqa_max_tokens}) ===",
+            flush=True,
+        )
+        report["results"]["gpqa_diamond"] = run_gpqa(
+            args.base_url, args.model, args.gpqa_max_tokens, args.reasoning_effort,
+            limit=args.limit, n_samples=args.gpqa_samples,
+            temperature=args.temperature, top_p=args.top_p, top_k=args.top_k, base_seed=args.seed,
+            checkpoint_fn=_save_ckpt("gpqa_diamond"),
+        )
         out_p.write_text(json.dumps(report, indent=2) + "\n")
 
     if "lcb" in selected:
-        print(f"=== Running LiveCodeBench v6 ({args.label}, reasoning={args.reasoning_effort}) ===", flush=True)
-        report["results"]["livecodebench_v6"] = run_lcb(args.base_url, args.model, args.lcb_max_tokens, args.reasoning_effort, args.limit)
+        print(
+            f"=== Running LiveCodeBench v6 ({args.label}, reasoning={args.reasoning_effort}, "
+            f"temp={args.temperature}, top_p={args.top_p}, top_k={args.top_k}, max_tok={args.lcb_max_tokens}) ===",
+            flush=True,
+        )
+        report["results"]["livecodebench_v6"] = run_lcb(
+            args.base_url, args.model, args.lcb_max_tokens, args.reasoning_effort,
+            limit=args.limit, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k, base_seed=args.seed,
+            checkpoint_fn=_save_ckpt("livecodebench_v6"),
+        )
         out_p.write_text(json.dumps(report, indent=2) + "\n")
 
     if "bfcl" in selected:
-        print(f"=== Running BFCL v3 ({args.label}, reasoning={args.bfcl_reasoning}) ===", flush=True)
-        report["results"]["bfcl_v3"] = run_bfcl(args.base_url, args.model, args.bfcl_max_tokens, args.bfcl_reasoning, args.limit)
+        print(
+            f"=== Running BFCL v3 ({args.label}, reasoning={args.bfcl_reasoning}, "
+            f"temp={args.temperature}, top_p={args.top_p}, top_k={args.top_k}) ===",
+            flush=True,
+        )
+        report["results"]["bfcl_v3"] = run_bfcl(
+            args.base_url, args.model, args.bfcl_max_tokens, args.bfcl_reasoning,
+            limit_per_cat=args.limit, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k, base_seed=args.seed,
+        )
         out_p.write_text(json.dumps(report, indent=2) + "\n")
 
     print(f"\n=== QUALITY SUITE COMPLETE ({args.label}) -> {out_p} ===", flush=True)

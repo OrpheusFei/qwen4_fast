@@ -4,7 +4,8 @@
 #   1. Instant hardware/RAM/VRAM & shared-cache preflight (zero double-downloads across clones).
 #   2. Up-front interactive choices (~8s): client/harness, project folder, CLI install, phone QR.
 #   3. Isolated lightweight venv (tokenizers + jinja2 only; zero PyTorch / global pip pollution)
-#      + fast prebuilt release binary (1-2s; --build-from-source available).
+#      + fast SHA-256-verified prebuilt release binary with automatic tag-tracked upgrades
+#      & .prev atomic swap (1-2s; --build-from-source available).
 #   4. Aggregate GB / MB/s / ETA resumable weight download (~/.qwen4_fast/models shared cache).
 #   5. Straight into warm server daemon + chosen coding harness (installs Day-2 `qwen4` CLI!).
 set -euo pipefail
@@ -12,6 +13,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
+REPO_OWNER="${QWEN4_REPO_OWNER:-chenwainuo}"
+REPO_NAME="${QWEN4_REPO_NAME:-qwen4_fast}"
+STATE_FILE="${HOME}/.qwen4_fast/state.json"
 HF_REPO="${QWEN4_HF_REPO:-chenwainuo/Qwen4-35B-A3B-qwen4_fast}"
 MODELS_DIR="${QWEN4_MODELS_DIR:-}"
 TRACK="auto"
@@ -25,6 +29,16 @@ HARNESS="auto"
 PROJECT_NAME=""
 PHONE=0
 BUILD_FROM_SOURCE=0
+FORCE_UPGRADE=0
+[[ "${QWEN4_FORCE_BINARY_UPDATE:-0}" == "1" ]] && FORCE_UPGRADE=1
+
+UPGRADE_TMP_DIR=""
+cleanup_upgrade_tmp() {
+  if [[ -n "${UPGRADE_TMP_DIR:-}" && -d "${UPGRADE_TMP_DIR}" ]]; then
+    rm -rf "${UPGRADE_TMP_DIR}"
+  fi
+}
+trap cleanup_upgrade_tmp EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --host)              SERVE_HOST="$2"; shift 2 ;;
     --port)              SERVE_PORT="$2"; shift 2 ;;
     --build-from-source) BUILD_FROM_SOURCE=1; shift ;;
+    --force-upgrade)     FORCE_UPGRADE=1; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage: bash deploy.sh [options]
@@ -54,6 +69,7 @@ Usage: bash deploy.sh [options]
   --fp6 | --fp4           Blackwell precision preset (default: --fp6)
   --bench                 Run full 0-diff parity + step profile benchmark
   --skip-run              Install binary & weights only
+  --force-upgrade         Force re-download & atomic upgrade of the latest prebuilt engine binary
   --build-from-source     Compile C++/CUDA/Metal locally instead of using prebuilt GitHub Release
   --host / --port         Server bind host & port (default: 127.0.0.1:8080)
 EOF
@@ -101,6 +117,225 @@ setup_python_env() {
       "${PY_BIN}" -m pip install -q --prefer-binary --break-system-packages tokenizers jinja2 huggingface_hub hf-xet 2>/dev/null || \
       "${PY_BIN}" -m pip install -q --prefer-binary tokenizers jinja2 huggingface_hub hf-xet
   fi
+}
+
+# ----------------------------------------------------------------------------
+# Helpers: Release tag state, SHA-256 verification & atomic swap (.prev backup)
+# ----------------------------------------------------------------------------
+read_state_binary_tag() {
+  python3 - "${STATE_FILE}" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.exists():
+    sys.exit(0)
+try:
+    d = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(d, dict):
+        val = d.get("binary_release_tag") or d.get("engine_version") or ""
+        if isinstance(val, str):
+            print(val.strip())
+except Exception:
+    pass
+PY
+}
+
+write_state_binary_tag() {
+  local tag="$1"
+  python3 - "${STATE_FILE}" "${tag}" <<'PY'
+import json, os, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+tag = sys.argv[2]
+p.parent.mkdir(parents=True, exist_ok=True)
+data = {}
+if p.exists():
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+data["binary_release_tag"] = tag
+tmp = p.with_name(p.name + ".tmp")
+tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, p)
+PY
+}
+
+resolve_latest_release_tag() {
+  if [[ -n "${QWEN4_RELEASE_TAG:-}" ]]; then
+    echo "${QWEN4_RELEASE_TAG}"
+    return 0
+  fi
+  local eff_url=""
+  eff_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+    --connect-timeout 5 --max-time 10 \
+    "https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null || true)
+  if [[ "${eff_url}" == *"/releases/tag/"* ]]; then
+    local tag="${eff_url##*/releases/tag/}"
+    tag="${tag%%\?*}"
+    tag="${tag%%#*}"
+    if [[ -n "${tag}" ]]; then
+      echo "${tag}"
+      return 0
+    fi
+  fi
+  local api_json=""
+  api_json=$(curl -fsSL --connect-timeout 5 --max-time 10 \
+    -H "Accept: application/vnd.github+json" -H "User-Agent: qwen4_fast" \
+    "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null || true)
+  if [[ -n "${api_json}" ]]; then
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(str(d.get("tag_name","")).strip())' "${api_json}" 2>/dev/null || true
+  fi
+}
+
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${file}" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${file}" | awk '{print tolower($1)}'
+  else
+    python3 - "${file}" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+print(h.hexdigest().lower())
+PY
+  fi
+}
+
+verify_release_sha256() {
+  local tag="$1"
+  local asset_name="$2"
+  local local_file="$3"
+  local tmp_dir="$4"
+  local sums_url
+  if [[ -n "${tag}" ]]; then
+    sums_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}/SHA256SUMS.txt"
+  else
+    sums_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/SHA256SUMS.txt"
+  fi
+  local sums_file="${tmp_dir}/SHA256SUMS.txt"
+  local http_code="000"
+  http_code=$(curl -sSL --retry 2 --retry-delay 1 --connect-timeout 5 --max-time 20 \
+    -o "${sums_file}" -w '%{http_code}' "${sums_url}" 2>/dev/null || echo "000")
+
+  if [[ "${http_code}" == "404" ]]; then
+    echo "  ⚠ Warning: release ${tag:-latest} lacks SHA256SUMS.txt (older release); skipping SHA-256 verification." >&2
+    return 0
+  fi
+  if [[ "${http_code}" != "200" ]]; then
+    echo "ERROR: Failed to fetch SHA256SUMS.txt from ${sums_url} (HTTP ${http_code}). Refusing unverified binary." >&2
+    exit 1
+  fi
+
+  local expected=""
+  expected=$(python3 - "${sums_file}" "${asset_name}" <<'PY'
+import os, sys
+sums_path, target = sys.argv[1], sys.argv[2]
+with open(sums_path, "r", encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest = parts[0].strip().lower()
+        fname = parts[1].strip().lstrip("*").strip()
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            if fname == target or os.path.basename(fname) == target:
+                print(digest)
+                sys.exit(0)
+PY
+  )
+  if [[ -z "${expected}" ]]; then
+    echo "ERROR: SHA256SUMS.txt on release ${tag:-latest} does not contain an entry for ${asset_name}." >&2
+    exit 1
+  fi
+
+  local actual
+  actual=$(compute_sha256 "${local_file}")
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "ERROR: SHA-256 checksum mismatch for ${asset_name}!" >&2
+    echo "  Expected: ${expected}" >&2
+    echo "  Actual  : ${actual}" >&2
+    echo "  Refusing to install potentially corrupted or tampered binary." >&2
+    exit 1
+  fi
+  echo "  ✓ SHA-256 verified (${actual:0:12}...)"
+}
+
+backup_existing_binary() {
+  local bin="$1"
+  if [[ -e "./${bin}" ]]; then
+    cp -pf "./${bin}" "./${bin}.prev.tmp"
+    mv -f "./${bin}.prev.tmp" "./${bin}.prev"
+  fi
+}
+
+install_prebuilt_archive() {
+  local tag="$1"
+  local asset_name="$2"
+  local target_bin="$3"
+  shift 3
+  local expected_bins=("$@")
+
+  local download_url
+  if [[ -n "${tag}" ]]; then
+    download_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}/${asset_name}"
+  else
+    download_url="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/${asset_name}"
+  fi
+
+  UPGRADE_TMP_DIR="$(mktemp -d "${SCRIPT_DIR}/.qwen4_upgrade.XXXXXX")"
+  local archive_path="${UPGRADE_TMP_DIR}/${asset_name}"
+  local extract_dir="${UPGRADE_TMP_DIR}/extract"
+  mkdir -p "${extract_dir}"
+
+  if ! curl -fsSL --retry 2 --retry-delay 1 "${download_url}" -o "${archive_path}"; then
+    rm -rf "${UPGRADE_TMP_DIR}"
+    UPGRADE_TMP_DIR=""
+    return 1
+  fi
+
+  # Hard-fails (exit 1) on checksum mismatch; soft-warns only on HTTP 404 (older releases).
+  verify_release_sha256 "${tag}" "${asset_name}" "${archive_path}" "${UPGRADE_TMP_DIR}"
+
+  if ! tar -xzf "${archive_path}" -C "${extract_dir}" 2>/dev/null; then
+    echo "ERROR: Failed to extract ${asset_name}." >&2
+    rm -rf "${UPGRADE_TMP_DIR}"
+    UPGRADE_TMP_DIR=""
+    return 1
+  fi
+
+  if [[ ! -f "${extract_dir}/${target_bin}" ]]; then
+    echo "ERROR: Expected binary ${target_bin} not found inside ${asset_name}." >&2
+    rm -rf "${UPGRADE_TMP_DIR}"
+    UPGRADE_TMP_DIR=""
+    return 1
+  fi
+
+  local b
+  for b in "${expected_bins[@]}"; do
+    if [[ -f "${extract_dir}/${b}" ]]; then
+      chmod +x "${extract_dir}/${b}"
+      backup_existing_binary "${b}"
+      mv -f "${extract_dir}/${b}" "./${b}"
+    fi
+  done
+
+  rm -rf "${UPGRADE_TMP_DIR}"
+  UPGRADE_TMP_DIR=""
+
+  if [[ -n "${tag}" ]]; then
+    write_state_binary_tag "${tag}"
+  fi
+  return 0
 }
 
 # ----------------------------------------------------------------------------
@@ -202,50 +437,129 @@ if (( SERVE == 1 )); then
 fi
 
 # ----------------------------------------------------------------------------
-# Step 2: Lightweight Python deps + Fast Prebuilt Binary (1-2s; fallback to source build)
+# Step 2: Lightweight Python deps + Verified Prebuilt Binary (with auto-upgrade & .prev swap)
 # ----------------------------------------------------------------------------
 echo ""
 echo "[1/3] Setting up lightweight Python runtime & native engine binary..."
 setup_python_env
 
+INSTALLED_TAG="$(read_state_binary_tag)"
+
 if (( IS_MAC_ARM == 1 )); then
-  if [[ ! -x ./qwen4_fast_metal || "${BUILD_FROM_SOURCE}" == "1" ]]; then
+  TARGET_BIN="qwen4_fast_metal"
+  ASSET_NAME="qwen4_fast-macos-arm64.tar.gz"
+  NEED_BIN=0
+  IS_UPGRADE=0
+  LATEST_TAG=""
+
+  if (( BUILD_FROM_SOURCE == 1 )); then
+    NEED_BIN=1
+  elif [[ ! -x "./${TARGET_BIN}" ]]; then
+    NEED_BIN=1
+    LATEST_TAG="$(resolve_latest_release_tag)"
+  else
+    LATEST_TAG="$(resolve_latest_release_tag)"
+    if (( FORCE_UPGRADE == 1 )); then
+      NEED_BIN=1
+      IS_UPGRADE=1
+      echo "  Forcing binary upgrade for ./${TARGET_BIN} (${INSTALLED_TAG:-untracked} -> ${LATEST_TAG:-latest})..."
+    elif [[ -z "${LATEST_TAG}" ]]; then
+      echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})} (offline / release check skipped)"
+    elif [[ "${INSTALLED_TAG}" == "${LATEST_TAG}" ]]; then
+      echo "  ✓ Up to date: ./${TARGET_BIN} (${INSTALLED_TAG})"
+    else
+      NEED_BIN=1
+      IS_UPGRADE=1
+      echo "  New release available for ./${TARGET_BIN}: ${INSTALLED_TAG:-untracked} -> ${LATEST_TAG}"
+    fi
+  fi
+
+  if (( NEED_BIN == 1 )); then
     GOT_BIN=0
     if (( BUILD_FROM_SOURCE == 0 )); then
-      echo "  Fetching prebuilt macOS arm64 Metal 3.1 binary (133 KiB)..."
-      if curl -fsSL "https://github.com/chenwainuo/qwen4_fast/releases/latest/download/qwen4_fast-macos-arm64.tar.gz" | tar -xzf - 2>/dev/null && [[ -x ./qwen4_fast_metal ]]; then
+      echo "  Fetching prebuilt macOS arm64 Metal 3.1 binary (${LATEST_TAG:-latest})..."
+      if install_prebuilt_archive "${LATEST_TAG}" "${ASSET_NAME}" "${TARGET_BIN}" "qwen4_fast_metal"; then
         GOT_BIN=1
-        echo "  ✓ Ready: ./qwen4_fast_metal (prebuilt)"
+        if (( IS_UPGRADE == 1 )); then
+          echo "  ✓ Upgraded ./${TARGET_BIN} -> ${LATEST_TAG:-latest} (previous binary backed up as ./${TARGET_BIN}.prev)"
+        else
+          echo "  ✓ Ready: ./${TARGET_BIN} (${LATEST_TAG:-latest}, prebuilt)"
+        fi
+      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 0 )); then
+        echo "  ⚠ Could not download ${LATEST_TAG:-latest}; keeping existing ./${TARGET_BIN}." >&2
+        GOT_BIN=1
+      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 1 )); then
+        echo "ERROR: --force-upgrade requested, but failed to download ${ASSET_NAME}." >&2
+        exit 1
       fi
     fi
     if (( GOT_BIN == 0 )); then
       if xcode-select -p >/dev/null 2>&1; then
         echo "  Compiling native arm64 Metal 3.1 engine (qwen4_fast_metal)..."
+        backup_existing_binary "qwen4_fast_metal"
         make -f Makefile.metal
+        write_state_binary_tag "local-source"
       else
         echo "ERROR: Prebuilt binary unavailable and Xcode Command Line Tools not installed." >&2
         echo "  Run: xcode-select --install" >&2
         exit 1
       fi
     fi
-  else
-    echo "  ✓ Reusing existing ./qwen4_fast_metal"
   fi
 else
   TARGET_BIN="qwen4_fast_iq"
   [[ "${TRACK}" == "nvfp4" ]] && TARGET_BIN="qwen4_fast"
-  if [[ ! -x "./${TARGET_BIN}" || "${BUILD_FROM_SOURCE}" == "1" ]]; then
+  ASSET_NAME="qwen4_fast-linux-x86_64.tar.gz"
+  HAS_PREBUILT_ARCH=0
+  [[ "$(uname -m)" == "x86_64" ]] && HAS_PREBUILT_ARCH=1
+
+  NEED_BIN=0
+  IS_UPGRADE=0
+  LATEST_TAG=""
+
+  if (( BUILD_FROM_SOURCE == 1 )); then
+    NEED_BIN=1
+  elif [[ ! -x "./${TARGET_BIN}" ]]; then
+    NEED_BIN=1
+    if (( HAS_PREBUILT_ARCH == 1 )); then
+      LATEST_TAG="$(resolve_latest_release_tag)"
+    fi
+  elif (( HAS_PREBUILT_ARCH == 1 )); then
+    LATEST_TAG="$(resolve_latest_release_tag)"
+    if (( FORCE_UPGRADE == 1 )); then
+      NEED_BIN=1
+      IS_UPGRADE=1
+      echo "  Forcing binary upgrade for ./${TARGET_BIN} (${INSTALLED_TAG:-untracked} -> ${LATEST_TAG:-latest})..."
+    elif [[ -z "${LATEST_TAG}" ]]; then
+      echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})} (offline / release check skipped)"
+    elif [[ "${INSTALLED_TAG}" == "${LATEST_TAG}" ]]; then
+      echo "  ✓ Up to date: ./${TARGET_BIN} (${INSTALLED_TAG})"
+    else
+      NEED_BIN=1
+      IS_UPGRADE=1
+      echo "  New release available for ./${TARGET_BIN}: ${INSTALLED_TAG:-untracked} -> ${LATEST_TAG}"
+    fi
+  else
+    echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})}"
+  fi
+
+  if (( NEED_BIN == 1 )); then
     GOT_BIN=0
-    if (( BUILD_FROM_SOURCE == 0 )) && [[ "$(uname -m)" == "x86_64" ]]; then
-      echo "  Fetching prebuilt Linux CUDA fatbin (${TARGET_BIN}, 12 MiB)..."
-      if curl -fsSL "https://github.com/chenwainuo/qwen4_fast/releases/latest/download/qwen4_fast-linux-x86_64.tar.gz" | tar -xzf - 2>/dev/null && [[ -x "./${TARGET_BIN}" ]]; then
+    if (( BUILD_FROM_SOURCE == 0 && HAS_PREBUILT_ARCH == 1 )); then
+      echo "  Fetching prebuilt Linux CUDA fatbin (${TARGET_BIN}, ${LATEST_TAG:-latest})..."
+      if install_prebuilt_archive "${LATEST_TAG}" "${ASSET_NAME}" "${TARGET_BIN}" "qwen4_fast_iq" "qwen4_fast"; then
         GOT_BIN=1
-        echo "  ✓ Ready: ./${TARGET_BIN} (prebuilt multi-arch CUDA)"
-        # Ensure libcublas.so.12 / libcudart.so.12 are resolvable even without system CUDA Toolkit
-        if command -v ldd >/dev/null 2>&1 && ldd "./${TARGET_BIN}" 2>/dev/null | grep -q "libcublas.*not found"; then
-          echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas-cu12) into Python runtime..."
-          "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 2>/dev/null || true
+        if (( IS_UPGRADE == 1 )); then
+          echo "  ✓ Upgraded ./${TARGET_BIN} -> ${LATEST_TAG:-latest} (previous binary backed up as ./${TARGET_BIN}.prev)"
+        else
+          echo "  ✓ Ready: ./${TARGET_BIN} (${LATEST_TAG:-latest}, prebuilt multi-arch CUDA)"
         fi
+      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 0 )); then
+        echo "  ⚠ Could not download ${LATEST_TAG:-latest}; keeping existing ./${TARGET_BIN}." >&2
+        GOT_BIN=1
+      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 1 )); then
+        echo "ERROR: --force-upgrade requested, but failed to download ${ASSET_NAME}." >&2
+        exit 1
       fi
     fi
     if (( GOT_BIN == 0 )); then
@@ -255,17 +569,26 @@ else
       fi
       if [[ "${TRACK}" == "nvfp4" ]]; then
         echo "  Compiling qwen4_fast for Blackwell sm_120a..."
-        nvcc -O3 -std=c++17 -gencode=arch=compute_120a,code=sm_120a --use_fast_math \
-          -Xcompiler -fopenmp -lineinfo csrc/engine.cu -o qwen4_fast -lcudart
+        backup_existing_binary "qwen4_fast"
+        nvcc -O3 -std=c++17 -Icsrc -gencode=arch=compute_120a,code=sm_120a --use_fast_math \
+          -Xcompiler -fopenmp -lineinfo csrc/engine.cu -o qwen4_fast.new -lcudart
+        mv -f qwen4_fast.new qwen4_fast
       else
         echo "  Compiling qwen4_fast_iq for sm_${SM_NUM}..."
-        nvcc -O3 -std=c++17 --use_fast_math \
+        backup_existing_binary "qwen4_fast_iq"
+        nvcc -O3 -std=c++17 -Icsrc --use_fast_math \
           -gencode "arch=compute_${SM_NUM},code=sm_${SM_NUM}" \
-          csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+          csrc/engine_iq.cu -lcublas -o qwen4_fast_iq.new
+        mv -f qwen4_fast_iq.new qwen4_fast_iq
       fi
+      write_state_binary_tag "local-source"
     fi
-  else
-    echo "  ✓ Reusing existing ./${TARGET_BIN}"
+  fi
+
+  # Ensure libcublas.so.12 / libcudart.so.12 are resolvable even without system CUDA Toolkit
+  if [[ -x "./${TARGET_BIN}" ]] && command -v ldd >/dev/null 2>&1 && ldd "./${TARGET_BIN}" 2>/dev/null | grep -q "libcublas.*not found"; then
+    echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas-cu12) into Python runtime..."
+    "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 2>/dev/null || true
   fi
 fi
 
