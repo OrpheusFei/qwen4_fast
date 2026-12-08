@@ -32,6 +32,68 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "=== qwen4_fast one-shot deploy ==="
+
+# Detect Apple Silicon macOS (works natively on arm64 and even under Rosetta shells via sysctl)
+if [[ "$(uname -s)" == "Darwin" ]] && { [[ "$(uname -m)" == "arm64" ]] || [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; }; then
+  CHIP_NAME=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon")
+  MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)
+  MEM_GB=$(( MEM_BYTES / 1073741824 ))
+  echo "Detected Apple Silicon Mac: ${CHIP_NAME} (${MEM_GB} GiB Unified Memory)"
+  echo "Selected weight track: iq3_xxs (from https://huggingface.co/${HF_REPO})"
+
+  echo "[1/4] Checking Python tokenizer/HF dependencies..."
+  PY_BIN="python3"
+  if [[ -x "./.venv/bin/python" ]]; then
+    PY_BIN="./.venv/bin/python"
+  fi
+  "${PY_BIN}" -c "import huggingface_hub, transformers, tokenizers" 2>/dev/null || \
+    "${PY_BIN}" -m pip install -q --upgrade --break-system-packages huggingface_hub transformers tokenizers jinja2 2>/dev/null || \
+    "${PY_BIN}" -m pip install -q --upgrade huggingface_hub transformers tokenizers jinja2
+
+  echo "[2/4] Downloading pre-packed iq3_xxs weights + tokenizer from ${HF_REPO}..."
+  mkdir -p "${MODELS_DIR}"
+  "${PY_BIN}" - "${HF_REPO}" "${MODELS_DIR}" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+repo, out_dir = sys.argv[1], sys.argv[2]
+snapshot_download(
+    repo_id=repo,
+    allow_patterns=["iq3_xxs/*", "tokenizer-compat/*"],
+    local_dir=out_dir,
+)
+print(f"Weights ready in {out_dir}/iq3_xxs", flush=True)
+PY
+
+  echo "[3/4] Compiling native arm64 Metal 3.1 engine (qwen4_fast_metal)..."
+  make -f Makefile.metal
+
+  if (( MEM_GB >= 32 )); then
+    KV_MODE="bf16"
+    MAX_SEQ=65536
+  elif (( MEM_GB >= 24 )); then
+    KV_MODE="int8"
+    MAX_SEQ=65536
+  else
+    KV_MODE="int8"
+    MAX_SEQ=16384
+  fi
+
+  if (( SKIP_RUN == 0 )); then
+    echo "[4/4] Running Apple Silicon verification (${MAX_SEQ} ${KV_MODE} KV, 0-diff parity + step profile)..."
+    "${PY_BIN}" tools/bench_iq_3090_4070.py \
+      --bin ./qwen4_fast_metal \
+      --model "${MODELS_DIR}/iq3_xxs/qwen4_iq.q4iq" \
+      --ple-gguf "${MODELS_DIR}/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
+      --dflash "${MODELS_DIR}/iq3_xxs/dflash2_q4.q4iq" \
+      --expert-profile profiles/expert_profile_q4ep.bin \
+      --tokenizer "${MODELS_DIR}/tokenizer-compat" \
+      --mode both --max-seq "${MAX_SEQ}" --kv "${KV_MODE}" --profile-step
+  fi
+
+  echo "=== Apple Silicon Metal deploy complete! ==="
+  exit 0
+fi
+
 export PATH="/usr/local/cuda/bin:${PATH}"
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then

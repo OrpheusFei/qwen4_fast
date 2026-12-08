@@ -1,0 +1,2 @@
+wave	commit	t1_wall_ms	t1_gpu_ms	t1_tps	t8_wall_ms	t8_gpu_ms	df2_ms	commit_ms	prose_df2_tps	code_df2_tps	json_df2_tps	edit_hyb_tps	pp2048_tps	parity_4p	decision	notes
+wave0_phase1	HEAD	59.71	35.31	8.4	348.69	212.71	48.78	2.78	5.4	11.7	8.3	18.4	28.5	4/4_0DIFF	KEEP	Phase 1 functional baseline (6.54GiB auto, 0-diff PASS on all 4 board prompts + hybrid edit)

@@ -7,6 +7,7 @@
 qwen4_fast
 qwen4_fast_iq
 qwen4_fast_metal
+csrc/metal/shaders_embedded.hpp
 *.o
 *.so
 __pycache__/
@@ -16,6 +17,8 @@ __pycache__/
 *secret*
 reference/
 models/
+models_hf/
+.venv/
 web/node_modules/
 web/dist/
 web/.vercel/

@@ -102,7 +102,7 @@ def main():
     ap.add_argument("--max-new", type=int, default=256)
     ap.add_argument("--mode", default="both")
     ap.add_argument("--force-vram-mb", type=int, default=0)
-    ap.add_argument("--needle-len", type=int, default=0, help="If >0, run 50%-depth needle test at this context length")
+    ap.add_argument("--needle-len", type=int, default=0, help="If >0, run 50%%-depth needle test at this context length")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 

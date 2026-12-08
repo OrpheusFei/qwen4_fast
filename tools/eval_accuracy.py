@@ -25,7 +25,7 @@ from pathlib import Path
 
 MODEL_DIR = "/root/models/qwen4_nvfp4"
 ENGINE_BIN = "/root/qwen4_engine/qwen4_fast"
-DATA_CACHE = Path("/root/eval_cache")
+DATA_CACHE = Path("/root/eval_cache") if os.access("/root", os.W_OK) else (Path.home() / ".cache" / "qwen4_eval")
 
 
 def load_tokenizer(path=MODEL_DIR):
@@ -437,6 +437,11 @@ def main():
                         "--ple-gguf", "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
                         "--dflash", "/root/models/dflash2_q4.q4iq",
                         "--max-seq", "8192", "--kv", "bf16"],
+        "METAL_IQ3":   ["--model", "./models_hf/iq3_xxs/qwen4_iq.q4iq",
+                        "--ple-gguf", "./models_hf/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+                        "--dflash", "./models_hf/iq3_xxs/dflash2_q4.q4iq",
+                        "--expert-profile", "./profiles/expert_profile_q4ep.bin",
+                        "--max-seq", "8192", "--kv", "int8"],
         "REF":       ["--dense-bf16", "--jmeans-lmhead"],
         "FLAGSHIP":  ["--jmeans-lmhead"],
         "FAST4":     ["--nvfp4-lmhead", "--shared-fp8"],
