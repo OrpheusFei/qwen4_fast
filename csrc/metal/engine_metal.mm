@@ -195,6 +195,7 @@ struct Qwen4MetalEngine {
     int pf_chunk = 64;
     int max_verify_T = 16;
     int df_vocab_limit = VOCAB_SIZE;
+    int cold_lru_slots_opt = 0; // 0 = auto
     bool has_dflash = false;
     bool has_cvec = false;
     bool need_cold_stream = false;
@@ -774,13 +775,14 @@ struct Qwen4MetalEngine {
                 exp_stage = dummy_buf;
             } else {
                 need_cold_stream = true;
-                // Reserve 384 slots (~425 MiB) for dynamic cold-expert LRU cache (>=256 so full layer fits!)
-                stage_slots = 384;
+                // Dynamic cold-expert LRU cache (pre-warmed with Q4EP hot ranks so it adapts to active prompt domain!)
+                int max_safe_slots = (int)std::min<size_t>(
+                    (avail_for_exp * 8 / 10) / stage_stride,
+                    ((size_t)(max_buf_bytes * 7 / 8)) / stage_stride
+                );
+                int req_slots = (cold_lru_slots_opt > 0) ? cold_lru_slots_opt : 1536;
+                stage_slots = std::max(256, std::min(req_slots, max_safe_slots));
                 stage_bytes = (size_t)stage_slots * stage_stride;
-                if (stage_bytes * 2 > avail_for_exp) {
-                    stage_slots = 256;
-                    stage_bytes = (size_t)stage_slots * stage_stride;
-                }
                 exp_stage = alloc_shared(stage_bytes);
                 cold_cache.init(model_path, reinterpret_cast<uint8_t*>(exp_stage.contents), stage_stride, stage_slots);
                 avail_for_exp = (avail_for_exp > stage_bytes) ? (avail_for_exp - stage_bytes) : 0;
@@ -791,46 +793,63 @@ struct Qwen4MetalEngine {
             size_t slab_sizes[3] = {0, 0, 0};
             std::vector<int> exp_slab_id(NUM_LAYERS * NUM_EXPERTS, -1);
             std::vector<uint64_t> exp_slab_off(NUM_LAYERS * NUM_EXPERTS, 0);
+            std::vector<int> exp_lru_slot(NUM_LAYERS * NUM_EXPERTS, -1);
 
             int cur_slab = 0;
             size_t static_exp_bytes = 0;
             static_experts = 0;
+            int prewarm_lru = 0;
             for (const auto& le : order) {
-                size_t bsz = align256(layers[le.first].blob_bytes);
-                if (static_exp_bytes + bsz > avail_for_exp) break;
-                if (slab_sizes[cur_slab] + bsz > max_slab_bytes) {
-                    if (cur_slab + 1 >= 3) break;
-                    cur_slab++;
-                }
                 int key = le.first * NUM_EXPERTS + le.second;
-                exp_slab_id[key] = cur_slab;
-                exp_slab_off[key] = slab_sizes[cur_slab];
-                slab_sizes[cur_slab] += bsz;
-                static_exp_bytes += bsz;
-                cold_cache.is_static[le.first][le.second] = true;
-                static_experts++;
+                size_t bsz = align256(layers[le.first].blob_bytes);
+                if (static_exp_bytes + bsz <= avail_for_exp) {
+                    if (slab_sizes[cur_slab] + bsz > max_slab_bytes) {
+                        if (cur_slab + 1 < 3) cur_slab++;
+                        else goto try_prewarm;
+                    }
+                    exp_slab_id[key] = cur_slab;
+                    exp_slab_off[key] = slab_sizes[cur_slab];
+                    slab_sizes[cur_slab] += bsz;
+                    static_exp_bytes += bsz;
+                    cold_cache.is_static[le.first][le.second] = true;
+                    static_experts++;
+                    continue;
+                }
+                try_prewarm:
+                if (need_cold_stream && prewarm_lru < stage_slots) {
+                    exp_lru_slot[key] = prewarm_lru;
+                    cold_cache.slot_key[prewarm_lru] = key;
+                    cold_cache.slot_lru[prewarm_lru] = 1;
+                    cold_cache.slot_of[key] = prewarm_lru;
+                    prewarm_lru++;
+                }
             }
+            if (prewarm_lru > 0) cold_cache.tick = 2;
 
             double te = now_sec();
             for (int s = 0; s < 3; ++s) {
                 exp_slabs[s] = (slab_sizes[s] > 0) ? alloc_shared(slab_sizes[s]) : dummy_buf;
             }
 
-            // Stream static hot experts from disk into wired Metal slabs layer by layer!
+            // Stream static hot experts + pre-warmed LRU experts from disk into wired Metal slabs layer by layer!
             std::vector<uint8_t> layer_buf;
             for (int l = 0; l < NUM_LAYERS; ++l) {
                 layers[l].exp_locs = alloc_shared(NUM_EXPERTS * sizeof(ColdExpertCache::ExpLoc));
                 auto* locs = reinterpret_cast<ColdExpertCache::ExpLoc*>(layers[l].exp_locs.contents);
                 std::memset(locs, 0, NUM_EXPERTS * sizeof(ColdExpertCache::ExpLoc));
 
-                // Check if any / all experts in layer l are static
-                bool any_static = false, all_st = true;
+                // Check if any / all experts in layer l are static (or pre-warmed in LRU)
+                bool any_load = false, all_st = true;
                 for (int e = 0; e < NUM_EXPERTS; ++e) {
-                    if (exp_slab_id[l * NUM_EXPERTS + e] >= 0) any_static = true;
-                    else all_st = false;
+                    int key = l * NUM_EXPERTS + e;
+                    if (exp_slab_id[key] >= 0) any_load = true;
+                    else {
+                        all_st = false;
+                        if (exp_lru_slot[key] >= 0) any_load = true;
+                    }
                 }
                 layers[l].all_static = all_st;
-                if (any_static) {
+                if (any_load) {
                     std::string bname = "L" + std::to_string(l) + ".moe.blobs";
                     const auto& e_ent = mf.entry(bname);
                     if (layer_buf.size() < e_ent.nbytes) layer_buf.resize(e_ent.nbytes);
@@ -844,6 +863,13 @@ struct Qwen4MetalEngine {
                             std::memcpy(reinterpret_cast<uint8_t*>(exp_slabs[sid].contents) + off,
                                         layer_buf.data() + (size_t)e * bsz, bsz);
                             locs[e].slab = (uint32_t)sid;
+                            locs[e].offset = off;
+                        } else if (exp_lru_slot[key] >= 0) {
+                            int slot = exp_lru_slot[key];
+                            uint64_t off = (uint64_t)slot * stage_stride;
+                            std::memcpy(reinterpret_cast<uint8_t*>(exp_stage.contents) + off,
+                                        layer_buf.data() + (size_t)e * bsz, bsz);
+                            locs[e].slab = 3;
                             locs[e].offset = off;
                         }
                     }
@@ -2093,7 +2119,7 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
-    int max_seq = 16384, max_new = 128, kv_mode = -1, reserve_mb = 1024, force_vram = 0, df_vocab = VOCAB_SIZE;
+    int max_seq = 16384, max_new = 128, kv_mode = -1, reserve_mb = 1024, force_vram = 0, df_vocab = VOCAB_SIZE, cold_lru_slots = 0;
     float cvec_scale = 1.0f;
     bool profile_step = false;
 
@@ -2120,6 +2146,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-new")         max_new      = std::stoi(next());
         else if (a == "--vram-reserve-mb") reserve_mb   = std::stoi(next());
         else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
+        else if (a == "--cold-lru-slots")  cold_lru_slots = std::stoi(next());
         else if (a == "--kv") {
             std::string km = next();
             if      (km == "bf16") kv_mode = 0;
@@ -2131,6 +2158,7 @@ int main(int argc, char** argv) {
 
     Qwen4MetalEngine eng;
     eng.df_vocab_limit = df_vocab;
+    eng.cold_lru_slots_opt = cold_lru_slots;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, reserve_mb, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
