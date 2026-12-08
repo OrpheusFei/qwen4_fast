@@ -10,6 +10,7 @@
 // - Full CUDA Graph capture for B=1 decode, B=8 target verify, and DFlash2 drafting
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cstdio>
@@ -4184,7 +4185,80 @@ struct Qwen4Engine {
         }
         fflush(stdout);
     }
+
+    void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
 };
+
+__global__ void __launch_bounds__(128) k_dump_lm_logits_bf16_to_fp16(
+    const __nv_bfloat16* __restrict__ X,  // [C, HIDDEN_SIZE]
+    const __nv_bfloat16* __restrict__ W,  // [VOCAB_SIZE, HIDDEN_SIZE]
+    __half* __restrict__ out,             // [C, VOCAB_SIZE]
+    int C
+) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int b = blockIdx.y;
+    if (row >= VOCAB_SIZE || b >= C) return;
+    int lane = threadIdx.x & 31;
+    const uint4* xp = reinterpret_cast<const uint4*>(X + (size_t)b * HIDDEN_SIZE);
+    const uint4* wp = reinterpret_cast<const uint4*>(W + (size_t)row * HIDDEN_SIZE);
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int k = lane; k < HIDDEN_SIZE / 8; k += 32) {
+        uint4 xv = xp[k];
+        uint4 wv = wp[k];
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __bfloat1622float2(x2[j]);
+            float2 fw = __bfloat1622float2(w2[j]);
+            acc = fmaf(fx.x, fw.x, acc);
+            acc = fmaf(fx.y, fw.y, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) out[(size_t)b * VOCAB_SIZE + row] = __float2half_rn(acc);
+}
+
+void Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
+    constexpr int CHUNK = 64;
+    uint32_t total_toks = 0;
+    for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
+    FILE* fout = fopen(out_path.c_str(), "wb");
+    if (!fout) { fprintf(stderr, "Cannot open %s for writing\n", out_path.c_str()); std::exit(1); }
+    uint32_t hdr[4] = {0x474C3451u, total_toks, (uint32_t)VOCAB_SIZE, 16u}; // "Q4LG", N, V, FP16
+    fwrite(hdr, sizeof(uint32_t), 4, fout);
+
+    __half* d_logits_f16 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_logits_f16, (size_t)CHUNK * VOCAB_SIZE * sizeof(__half)));
+    std::vector<uint16_t> h_f16((size_t)CHUNK * VOCAB_SIZE);
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (const auto& pr : prompts) {
+        reset_state();
+        int N = (int)pr.size();
+        for (int pos = 0; pos < N; pos += CHUNK) {
+            int C = std::min(CHUNK, N - pos);
+            int64_t ple_a = (pos >= 2) ? pr[pos - 2] : PLE_EOS_TOKEN_ID;
+            int64_t ple_b = (pos >= 1) ? pr[pos - 1] : PLE_EOS_TOKEN_ID;
+            forward_prefill_chunk(pr.data() + pos, C, pos, ple_a, ple_b, false, false);
+            run_pf_hc_mix(hc_mixer, C, false, false, false);
+            k_dump_lm_logits_bf16_to_fp16<<<dim3((VOCAB_SIZE + 3) / 4, C), 128, 0, stream>>>(
+                d_pf_x_in, lm_head, d_logits_f16, C
+            );
+            size_t tot = (size_t)C * VOCAB_SIZE;
+            CUDA_CHECK(cudaMemcpyAsync(h_f16.data(), d_logits_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            fwrite(h_f16.data(), sizeof(uint16_t), tot, fout);
+        }
+    }
+    fclose(fout);
+    CUDA_CHECK(cudaFree(d_logits_f16));
+    double sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+    printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", total_toks, VOCAB_SIZE, out_path.c_str(), sec);
+    fflush(stdout);
+}
 
 // ============================================================================
 // CLI Entrypoint: takes comma-separated prompt token IDs, runs nospec or dflash2
@@ -4228,6 +4302,7 @@ int main(int argc, char** argv) {
     bool l2pin               = false;
     bool do_profile          = false;
     bool serve_stdin         = false;
+    std::string dump_logits  = "";
     int  max_seq             = 262144;
     int  kv_mode             = -1;
     bool qsa_sparse          = true;
@@ -4297,6 +4372,7 @@ int main(int argc, char** argv) {
         else if (a == "--l2pin") l2pin = true;
         else if (a == "--profile") do_profile = true;
         else if (a == "--serve-stdin") serve_stdin = true;
+        else if (a == "--dump-logits" && i + 1 < argc) dump_logits = argv[++i];
     }
 
     auto parse_ids = [](const std::string& s) {
@@ -4367,6 +4443,11 @@ int main(int argc, char** argv) {
 
     if (do_profile) {
         eng.run_profile();
+        return 0;
+    }
+
+    if (!dump_logits.empty()) {
+        eng.dump_logits(prompts, dump_logits);
         return 0;
     }
 

@@ -1590,6 +1590,7 @@ struct Qwen4IQEngine {
 
     // Defined right below in global scope (tiny 20-line kernel)
     void launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, int lm_B);
+    void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
     void launch_acc_exp_hist(int layer, int B);
     void enable_expert_profiler() {
         if (!d_exp_hist) {
@@ -2109,6 +2110,57 @@ void Qwen4IQEngine::launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, i
     k_lm_head_argmax_stage2_iq<<<lm_B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_out_ids, lm_parts);
 }
 
+__global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
+    const float* __restrict__ src, __half* __restrict__ dst, size_t n
+) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
+    constexpr int CHUNK = 8;
+    uint32_t total_toks = 0;
+    for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
+    FILE* fout = fopen(out_path.c_str(), "wb");
+    if (!fout) { fprintf(stderr, "Cannot open %s for writing\n", out_path.c_str()); std::exit(1); }
+    uint32_t hdr[4] = {0x474C3451u, total_toks, (uint32_t)VOCAB_SIZE, 16u}; // "Q4LG", N, V, FP16
+    fwrite(hdr, sizeof(uint32_t), 4, fout);
+
+    float* d_logits_f32 = nullptr;
+    __half* d_logits_f16 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_logits_f32, (size_t)CHUNK * VOCAB_SIZE * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_logits_f16, (size_t)CHUNK * VOCAB_SIZE * sizeof(__half)));
+    std::vector<uint16_t> h_f16((size_t)CHUNK * VOCAB_SIZE);
+
+    double t0 = now_sec();
+    for (const auto& pr : prompts) {
+        reset_state();
+        int N = (int)pr.size();
+        for (int p = 0; p < N; p += CHUNK) {
+            int C = std::min(CHUNK, N - p);
+            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, pr.data() + p, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
+            bool sparse = (p + C > 2051);
+            forward_target_body(C, false, sparse, d_pos, p, false);
+            matmul_iq(w_out_hc_down, d_normed, nullptr, d_hc_down_inj_f32, C, true, false, true);
+            k_out_hc_silu_256<<<C, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
+            matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, C, false, false, true);
+            k_hc_mix_finalize_q8<<<C, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, d_q8_2048);
+            matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_logits_f32, C, true, false, true);
+            size_t tot = (size_t)C * VOCAB_SIZE;
+            k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_logits_f32, d_logits_f16, tot);
+            CUDA_CHECK(cudaMemcpyAsync(h_f16.data(), d_logits_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            fwrite(h_f16.data(), sizeof(uint16_t), tot, fout);
+        }
+    }
+    fclose(fout);
+    CUDA_CHECK(cudaFree(d_logits_f32));
+    CUDA_CHECK(cudaFree(d_logits_f16));
+    printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", total_toks, VOCAB_SIZE, out_path.c_str(), now_sec() - t0);
+    fflush(stdout);
+}
+
 // ============================================================================
 // CLI Driver
 // ============================================================================
@@ -2129,6 +2181,7 @@ int main(int argc, char** argv) {
     std::string cvec_path    = "";
     std::string exp_prof     = "";
     std::string dump_prof    = "";
+    std::string dump_logits  = "";
     std::string mode         = "both";
     std::string ids_str      = "151644,872,198,9707,151645,198,151644,77091,198";
     std::string ids_list_str = "";
@@ -2152,6 +2205,7 @@ int main(int argc, char** argv) {
         else if (a == "--cvec-scale")      cvec_scale   = std::stof(next());
         else if (a == "--expert-profile")  exp_prof     = next();
         else if (a == "--dump-expert-profile") dump_prof = next();
+        else if (a == "--dump-logits")         dump_logits = next();
         else if (a == "--profile-step")    profile_step = true;
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--embed-uva")       embed_uva    = true;
@@ -2184,6 +2238,22 @@ int main(int argc, char** argv) {
     if (profile_step) eng.profile_step_latency();
 
     auto stop_ids = parse_i64_csv(stop_str);
+
+    if (!dump_logits.empty()) {
+        std::vector<std::vector<int64_t>> kprompts;
+        if (!ids_file.empty()) {
+            std::ifstream ifs(ids_file);
+            if (!ifs) { fprintf(stderr, "Cannot open ids-file %s\n", ids_file.c_str()); return 1; }
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (!line.empty()) kprompts.push_back(parse_i64_csv(line));
+            }
+        } else {
+            kprompts.push_back(parse_i64_csv(ids_str));
+        }
+        eng.dump_logits(kprompts, dump_logits);
+        return 0;
+    }
 
     if (serve_stdin) {
         std::vector<int64_t> w_ids = {9707, 1879};
