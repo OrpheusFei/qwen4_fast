@@ -445,7 +445,7 @@ export default function App() {
                   <span className="bench-card-tag">--fp6</span>
                 </div>
                 <div className="bench-card-meta">
-                  <span className="mono">167/198</span> (<span className="mono">163/178 = 91.6%</span> non-truncated) @ <span className="mono">411 tok/s</span> avg / <span className="mono">533 tok/s</span> median · Qwen4 sampled (<span className="mono">1.0/0.95/20</span>)
+                  <span className="mono">167/198</span> (<span className="mono">163/178 = 91.6%</span> non-truncated) @ <span className="mono">411 tok/s</span> avg / <span className="mono">533</span> med · Qwen4 BF16 ref: <span className="mono">86.9%</span> (64K avg@4)
                 </div>
               </div>
               <div className="bench-card">
@@ -515,10 +515,25 @@ export default function App() {
                   </thead>
                   <tbody>
                     <tr>
+                      <td className="dev mono">Qwen4-35B-A3B BF16 (Official ref)</td>
+                      <td className="num mono">
+                        <span className="v">86.9%</span>
+                        <span className="u">64K avg@4</span>
+                      </td>
+                      <td className="num mono muted"><NA /></td>
+                      <td className="num mono muted"><NA /></td>
+                      <td className="num mono" aria-describedby="fn-he">
+                        <span className="v">92.7%<sup className="dagger">†</sup></span>
+                        <span className="u">Wave 21</span>
+                      </td>
+                      <td className="num mono">99.0%</td>
+                      <td className="num mono">PASS</td>
+                    </tr>
+                    <tr>
                       <td className="dev mono">NVFP4+MXFP6 (--fp6 · 32 GB)</td>
                       <td className="num mono hi">
                         <span className="v">84.3%*</span>
-                        <span className="u">411 t/s (533 med)</span>
+                        <span className="u">32K · 411 t/s</span>
                       </td>
                       <td className="num mono hi">
                         <span className="v">48.0%</span>
@@ -529,8 +544,8 @@ export default function App() {
                         <span className="u">569 t/s</span>
                       </td>
                       <td className="num mono hi" aria-describedby="fn-he">
-                        {canonicalFp6He}
-                        <sup className="dagger">†</sup>
+                        <span className="v">{canonicalFp6He}<sup className="dagger">†</sup></span>
+                        <span className="u">94.5% W21</span>
                       </td>
                       <td className="num mono hi">98.5%</td>
                       <td className="num mono hi" title="Verified 2K–1M tokens">PASS</td>
