@@ -4,7 +4,7 @@
 
 ### Qwen4-35B-A3B, compiled for your machine.
 
-One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality and already set up in OpenCode.
+One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality.
 
 [![Release](https://img.shields.io/github/v/release/chenwainuo/qwen4_fast?label=release&color=0ea5e9)](https://github.com/chenwainuo/qwen4_fast/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](LICENSE)

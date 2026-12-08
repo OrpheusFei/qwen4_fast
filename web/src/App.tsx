@@ -737,7 +737,7 @@ export default function App() {
         <section className="hero">
           <h1>Qwen4-35B-A3B, compiled for your machine.</h1>
           <p className="hero-lead">
-            One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality and already set up in OpenCode.
+            One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality.
           </p>
 
           <div className="os-switch" role="group" aria-label="Operating system">
