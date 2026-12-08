@@ -129,6 +129,7 @@ export default function App() {
   }, []);
 
   const [category, setCategory] = useState<CategoryKey>(availableCategories[0] ?? 'consumer');
+  const [demoTab, setDemoTab] = useState<'fp6' | 'iq3' | 'ui'>('fp6');
   const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
     typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
   );
@@ -480,6 +481,76 @@ export default function App() {
               })}
             </div>
           </div>
+        </section>
+
+        <section className="demo-section" aria-labelledby="demo-heading">
+          <div className="section-bar">
+            <h2 id="demo-heading" className="section-title">
+              See it run
+            </h2>
+            <div className="cat-switch" role="tablist" aria-label="Live demos">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={demoTab === 'fp6'}
+                className={`cat-tab ${demoTab === 'fp6' ? 'active' : ''}`}
+                onClick={() => setDemoTab('fp6')}
+              >
+                RTX 5090 (1.0×)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={demoTab === 'iq3'}
+                className={`cat-tab ${demoTab === 'iq3' ? 'active' : ''}`}
+                onClick={() => setDemoTab('iq3')}
+              >
+                RTX 3090 (1.0×)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={demoTab === 'ui'}
+                className={`cat-tab ${demoTab === 'ui' ? 'active' : ''}`}
+                onClick={() => setDemoTab('ui')}
+              >
+                Local Chat UI
+              </button>
+            </div>
+          </div>
+
+          <div className="demo-frame">
+            {demoTab === 'fp6' && (
+              <img
+                src="/demos/pelican_bike_fp6_think_demo.gif"
+                alt="RTX 5090 --fp6 Thinking-ON 1.0x real-time SVG generation at 768 tok/s"
+                loading="lazy"
+              />
+            )}
+            {demoTab === 'iq3' && (
+              <img
+                src="/demos/pelican_beach_animated_rtx3090.gif"
+                alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
+                loading="lazy"
+              />
+            )}
+            {demoTab === 'ui' && (
+              <img
+                src="/demos/local_chat_ui.png"
+                alt="Built-in offline browser chat UI served at http://127.0.0.1:8080"
+                loading="lazy"
+              />
+            )}
+          </div>
+
+          <p className="cmd-caption">
+            {demoTab === 'fp6' &&
+              'Unedited 1.0× real-time capture on 1× RTX 5090 (--fp6, exact BF16 lm_head, lossless BF16 KV): 9,379 tokens in 12.2 s at 768 tok/s.'}
+            {demoTab === 'iq3' &&
+              'Unedited 1.0× real-time capture on 1× RTX 3090 (GSQ-RCO-IQ3_XXS, 15.95 GiB VRAM, Thinking ON): 7,214 tokens outputting an 11 KB animated SVG with 14 animations at 244 tok/s.'}
+            {demoTab === 'ui' &&
+              'Zero-dependency browser chat UI included out of the box at http://127.0.0.1:8080 when running deploy.sh --serve or deploy.ps1 (same server also exposes /v1 for OpenCode).'}
+          </p>
         </section>
       </main>
 

@@ -645,6 +645,26 @@ details[open] > .specs-summary::before {
   color: var(--text-secondary);
 }
 
+/* Demo showcase */
+.demo-section {
+  border-top: 1px solid var(--border);
+  padding: 56px 0 64px;
+}
+
+.demo-frame {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  line-height: 0;
+}
+
+.demo-frame img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
 /* Footer */
 .footer {
   border-top: 1px solid var(--border);
