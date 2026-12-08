@@ -534,8 +534,9 @@ export default function App() {
             <span className="mono">{data.llamacppBuild}</span>,{' '}
             <span className="mono">GSQ-RCO-IQ3_XXS</span>,{' '}
             <span className="mono">-ngl 99</span> on ≥16 GB / <span className="mono">-ngl 30</span>{' '}
-            on 12 GB). Speed ratios reference Claude Sonnet 4.5 API median (~80 tok/s); coding tiers
-            reflect HumanEval-164 vs Claude 3.5 Sonnet (92.0%) and Haiku (88.1%).
+            on 12 GB). Speed ratios reference Sonnet 4.5 API median (~80 tok/s); quality tier
+            references Artificial Analysis v5 (Qwen4-35B-A3B = 25 vs Haiku 4.5 = 7–11, below
+            Haiku 5.5 = 36–37) plus each card&apos;s measured HumanEval-164 pass@1.
           </p>
 
           <div className="footer-links">

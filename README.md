@@ -15,42 +15,42 @@ Directly measured on real hardware (`temp=0`, deterministic greedy, single-strea
 
 | GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | Bench ~ |
 |---|---|---|---:|---:|---:|---:|---:|---|---|
-| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | 18,321 | **6.5×** | 19× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.2% HE) |
-| **RTX 5090** (`--fp6`) | 32 GB | `MXFP6` | 346 | **1,371** | 1,633 | 16,901 | **6.0×** | 17× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.9% HE) |
-| **RTX 4090** | 24 GB | `IQ3_XXS` | 178 | **780** | 1,230 | 12,069 | **5.2×** | 9.7× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.2% HE) |
-| **RTX 5080** | 16 GB | `IQ3_XXS` | 156 | **653** | 826 | 7,403 | **4.0×** | 8.2× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.9% HE) |
-| **RTX 5070 Ti** | 16 GB | `IQ3_XXS` | 152 | **617** | 770 | 6,725 | **4.1×** | 7.7× Sonnet 4.5 | ~Claude 3.5 Sonnet (92.1% HE) |
-| **RTX 4080** | 16 GB | `IQ3_XXS` | 151 | **615** | 780 | 6,974 | **5.5×\*** | 7.7× Sonnet 4.5 | >Claude 3.5 Haiku (89.6% HE) |
-| **RTX 4070 Ti SUPER** | 16 GB | `IQ3_XXS` | 147 | **587** | 742 | 6,119 | **4.3×** | 7.3× Sonnet 4.5 | >Claude 3.5 Haiku (89.6% HE) |
-| **RTX 3090** | 24 GB | `IQ3_XXS` | 162 | **564** | 1,042 | 5,444 | **4.3×** | 7.0× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.9% HE) |
-| **RTX 5060 Ti** | 16 GB | `IQ3_XXS` | 106 | **402** | 490 | 3,543 | **4.2×** | 5.0× Sonnet 4.5 | >Claude 3.5 Haiku (89.0% HE) |
-| **RTX 3080 Ti** | 12 GB | `IQ3_XXS` | 114 | **307** | 364 | 1,421 | **30.7×** | 3.8× Sonnet 4.5 | ~Claude 3.5 Sonnet (91.5% HE) |
-| **RTX 4070 Ti** | 12 GB | `IQ3_XXS` | 64 | **285** | 352 | 1,072 | **3.5× PF\*** | 3.6× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.9% HE) |
-| **RTX 5070** | 12 GB | `IQ3_XXS` | 65 | **221** | 274 | 1,219 | **7.0×** | 2.8× Sonnet 4.5 | ~Claude 3.5 Sonnet (92.7% HE) |
-| **RTX 3060** | 12 GB | `IQ3_XXS` | 55 | **178** | 203 | 811 | **155×\*** | 2.2× Sonnet 4.5 | ~Claude 3.5 Sonnet (91.5% HE) |
+| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | 18,321 | **6.5×** | 19× Sonnet 4.5 | >Haiku 4.5 (90.2% HE) |
+| **RTX 5090** (`--fp6`) | 32 GB | `MXFP6` | 346 | **1,371** | 1,633 | 16,901 | **6.0×** | 17× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **RTX 4090** | 24 GB | `IQ3_XXS` | 178 | **780** | 1,230 | 12,069 | **5.2×** | 9.7× Sonnet 4.5 | >Haiku 4.5 (90.2% HE) |
+| **RTX 5080** | 16 GB | `IQ3_XXS` | 156 | **653** | 826 | 7,403 | **4.0×** | 8.2× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **RTX 5070 Ti** | 16 GB | `IQ3_XXS` | 152 | **617** | 770 | 6,725 | **4.1×** | 7.7× Sonnet 4.5 | >Haiku 4.5 (92.1% HE) |
+| **RTX 4080** | 16 GB | `IQ3_XXS` | 151 | **615** | 780 | 6,974 | **5.5×\*** | 7.7× Sonnet 4.5 | >Haiku 4.5 (89.6% HE) |
+| **RTX 4070 Ti SUPER** | 16 GB | `IQ3_XXS` | 147 | **587** | 742 | 6,119 | **4.3×** | 7.3× Sonnet 4.5 | >Haiku 4.5 (89.6% HE) |
+| **RTX 3090** | 24 GB | `IQ3_XXS` | 162 | **564** | 1,042 | 5,444 | **4.3×** | 7.0× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **RTX 5060 Ti** | 16 GB | `IQ3_XXS` | 106 | **402** | 490 | 3,543 | **4.2×** | 5.0× Sonnet 4.5 | >Haiku 4.5 (89.0% HE) |
+| **RTX 3080 Ti** | 12 GB | `IQ3_XXS` | 114 | **307** | 364 | 1,421 | **30.7×** | 3.8× Sonnet 4.5 | >Haiku 4.5 (91.5% HE) |
+| **RTX 4070 Ti** | 12 GB | `IQ3_XXS` | 64 | **285** | 352 | 1,072 | **3.5× PF\*** | 3.6× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **RTX 5070** | 12 GB | `IQ3_XXS` | 65 | **221** | 274 | 1,219 | **7.0×** | 2.8× Sonnet 4.5 | >Haiku 4.5 (92.7% HE) |
+| **RTX 3060** | 12 GB | `IQ3_XXS` | 55 | **178** | 203 | 811 | **155×\*** | 2.2× Sonnet 4.5 | >Haiku 4.5 (91.5% HE) |
 
 ## Workstation & Datacenter GPUs (4 Real Cards · `tok/s`)
 
 | GPU | VRAM | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | Speed ~ | Bench ~ |
 |---|---|---|---:|---:|---:|---:|---:|---|---|
-| **RTX PRO 4500 Blackwell** (`--fp4`) | 32 GB | `NVFP4` | 247 | **906** | 1,051 | 9,022 | **5.8×** | 11× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.2% HE) |
-| **RTX PRO 4500 Blackwell** (`--fp6`) | 32 GB | `MXFP6` | 217 | **838** | 1,000 | 8,239 | **5.4×** | 10× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.9% HE) |
-| **NVIDIA L40S** | 48 GB | `IQ3_XXS` | 150 | **655** | 1,085 | 11,646 | **4.5×** | 8.2× Sonnet 4.5 | ~Claude 3.5 Sonnet (90.9% HE) |
-| **RTX A6000** | 48 GB | `IQ3_XXS` | 134 | **528** | 629 | 5,360 | **4.4×** | 6.6× Sonnet 4.5 | ~Claude 3.5 Sonnet (91.5% HE) |
-| **RTX 2000 Ada** (70W) | 16 GB | `IQ3_XXS` | 70 | **137** | 221 | 579 | — | 1.7× Sonnet 4.5 | >Claude 3.5 Haiku (IQ3) |
+| **RTX PRO 4500 Blackwell** (`--fp4`) | 32 GB | `NVFP4` | 247 | **906** | 1,051 | 9,022 | **5.8×** | 11× Sonnet 4.5 | >Haiku 4.5 (90.2% HE) |
+| **RTX PRO 4500 Blackwell** (`--fp6`) | 32 GB | `MXFP6` | 217 | **838** | 1,000 | 8,239 | **5.4×** | 10× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **NVIDIA L40S** | 48 GB | `IQ3_XXS` | 150 | **655** | 1,085 | 11,646 | **4.5×** | 8.2× Sonnet 4.5 | >Haiku 4.5 (90.9% HE) |
+| **RTX A6000** | 48 GB | `IQ3_XXS` | 134 | **528** | 629 | 5,360 | **4.4×** | 6.6× Sonnet 4.5 | >Haiku 4.5 (91.5% HE) |
+| **RTX 2000 Ada** (70W) | 16 GB | `IQ3_XXS` | 70 | **137** | 221 | 579 | — | 1.7× Sonnet 4.5 | >Haiku 4.5 (IQ3) |
 
 ## Apple Silicon (Native Metal 3.1 · `tok/s`)
 
 | Chip | Unified RAM | Quant | Raw `T=1` | Avg Out (`HE-164`) | Peak | Prefill (`pp8192`) | vs `llama.cpp` | Speed ~ | Bench ~ |
 |---|---|---|---:|---:|---:|---:|---:|---|---|
-| **Apple M2 Pro** (`qwen4_fast_metal`) | 16 GB (`10.3 GiB` wired) | `IQ3_XXS` | 17.6 | **56.6** | 69.8 | 209.9 | **4.3×** *(6.8× Metal)* | 0.7× Sonnet 4.5 | ~Claude 3.5 Sonnet (91.5% HE) |
+| **Apple M2 Pro** (`qwen4_fast_metal`) | 16 GB (`10.3 GiB` wired) | `IQ3_XXS` | 17.6 | **56.6** | 69.8 | 209.9 | **4.3×** *(6.8× Metal)* | 0.7× Sonnet 4.5 | >Haiku 4.5 (91.5% HE) |
 
 *Head-to-head vs upstream `llama.cpp` (`9ccc71b`, `-DGGML_METAL=ON`) on the exact same 16 GB M2 Pro (`200 GB/s`): default Metal (`-ngl 99`) **OOM crashes**, partial Metal (`-ngl 34/30`) thrashes at `1.1–2.6 tok/s`, best Metal (`-ngl 99 -fitt 1024`) gets `8.38 tok/s` (`59.5` `pp2048` → **`6.8×` decode / `3.5×` prefill**), and best overall (`-ngl 0` CPU/AMX) gets `13.03 tok/s` (`65.9` `pp2048` → **`4.3×` decode / `3.1×–3.3×` prefill**). `qwen4_fast_metal` Wave 12 hits **HumanEval-164 `150/164 (91.46%)` at `56.6 tok/s`** (`34/34` prompts / `5,125/5,125` tokens `0-Diff`) in `10.29 GiB` wired RAM (`96.8%–98.8%` RAM hit, zero swap thrashing). Full report & raw logs in [`benchmarks/apple_silicon/m2pro_16gb/REPORT.md`](benchmarks/apple_silicon/m2pro_16gb/REPORT.md).*
 
 **Methodology & Transparency Notes:**
 - **Hardware disclosure:** On all GPUs ≥16 GB, **100% (`10,240/10,240`) of MoE experts** stay in VRAM (`14.2–17.6 GiB` for `IQ3_XXS`, `27.9–28.5 GiB` for `NVFP4`/`MXFP6`). On 12 GB cards, the top **77–78% hottest experts** stay in `11.2 GiB` VRAM via `profiles/expert_profile_q4ep.bin` with the cold tail in zero-copy UVA host RAM. On *every* GPU, Qwen4's **PLE n-gram table** (`20.5 GB` FP8 on 32 GB Blackwell, `10.7 GiB` `IQ4_NL` on `IQ3_XXS`) sits in pinned host RAM over zero-copy UVA PCIe.
 - **Host caveats (`*`):** On 12 GB cards, stock `llama.cpp` OOMs at `-ngl 99` and `-ngl 34`, forcing `-ngl 30` (10 CPU layers), which depends heavily on host CPU speed (`31.4 tok/s` on RTX 5070's i5-14500HX vs `10.0` on 3080 Ti, `1.15` on 3060's Xeon E5-2696 v3, and `<0.6` timeout on 4070 Ti's Xeon E5-2673 v4 — `3.5×` shown for 4070 Ti is `pp2048` prefill). The Vast.ai RTX 4080 host had a bandwidth-limited PCIe slot (`~190 MB/s` DMA) that slowed `llama.cpp` (`112.1 tg` / `549 pp`), while `qwen4_fast` stayed at `615` avg / `6,974` PF with 100% experts in VRAM.
-- **Versioned Claude API comparisons (`Speed ~` / `Bench ~`):** `Speed ~` divides measured `Avg Out` (`HumanEval-164` DFlash2 avg) by **Claude Sonnet 4.5** single-stream API median speed (`~80 tok/s`). `Bench ~` compares each card's measured `HumanEval-164` score (`89.0%–92.7%`) against **Claude 3.5 Sonnet** (`92.0%` HumanEval) and **Claude 3.5 Haiku** (`88.1%` HumanEval) — intentionally distinct from newer 2026 **Claude Haiku 5.5** (`AA Intelligence Index v5: 36–37`) and **Claude Sonnet 5.5** (`54–55`), as `Qwen4-35B-A3B` scores `25` on AA v5 (strong coding/math at `89%–93%` HE-164 and `98%` GSM8K, below flagship 5.5 reasoning tiers). The `89.0%–92.7%` range across `IQ3_XXS` GPUs reflects minor `T=0` FP reduction-order variance (`±2–3` tasks of 164), not quant differences.
+- **Versioned Claude API comparisons (`Speed ~` / `Bench ~`):** `Speed ~` divides measured `Avg Out` (`HumanEval-164` DFlash2 avg) by **Sonnet 4.5** single-stream API median speed (`~80 tok/s`). `Bench ~` reflects **Artificial Analysis Intelligence Index v5** (`Qwen4-35B-A3B` = `25`, `GPQA Diamond 86.9%`, `89%–95%` HumanEval-164, `98%` GSM8K) — ahead of **Haiku 4.5** (`AA v5: 7–11`, `GPQA 65%–73%`) and below 2026 **Haiku 5.5** (`36–37`) and **Sonnet 5.5** (`54–55`). Each card also lists its directly measured `HumanEval-164` `pass@1` (`89.0%–92.7%` across `IQ3_XXS`, reflecting minor `T=0` FP reduction-order variance).
 - **Why `NVFP4` / `IQ3_XXS`? (Engine supports up to `Q8_0`):** Full BF16 (`~70 GB`) does not fit on any consumer GPU. On 32 GB Blackwell, default `--fp6` keeps `MXFP6` attention + `MXFP8` shared weights + exact BF16 `lm_head` (`94.5%` HE / `98.5%` GSM8K — matches unquantized BF16) with up to **`1M` context**. On 12–16 GB cards, `GSQ-RCO-IQ3_XXS` is mixed-precision (`Q6_K` `lm_head`, `91%–93%` HE / `98%` GSM8K, up to **`256K` ctx** on 12–16 GB and **`1M` ctx** on 24–48 GB) so all `10,240` experts fit 100% in 16 GB VRAM and stay apples-to-apples across GPUs. `qwen4_fast_iq` also natively supports **`IQ4_XS`, `Q4_K`, `Q6_K`, and `Q8_0`** GGUFs via `tools/pack_gguf_iq.py` on 24–48 GB GPUs.
 
 <details>
