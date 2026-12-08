@@ -76,30 +76,30 @@ setup_python_env() {
   fi
   # Reuse repo .venv if already populated, else create ~/.qwen4_fast/venv
   local venv_dir="${HOME}/.qwen4_fast/venv"
-  if [[ -x "./.venv/bin/python" ]] && "./.venv/bin/python" -c "import tokenizers, jinja2" 2>/dev/null; then
+  if [[ -x "./.venv/bin/python" ]] && "./.venv/bin/python" -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>/dev/null; then
     PY_BIN="./.venv/bin/python"
     return 0
   fi
-  if [[ -x "${venv_dir}/bin/python" ]] && "${venv_dir}/bin/python" -c "import tokenizers, jinja2" 2>/dev/null; then
+  if [[ -x "${venv_dir}/bin/python" ]] && "${venv_dir}/bin/python" -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>/dev/null; then
     PY_BIN="${venv_dir}/bin/python"
     return 0
   fi
-  # If system python already has both packages, use it directly with zero pip wait
-  if "${sys_py}" -c "import tokenizers, jinja2" 2>/dev/null; then
+  # If system python already has all packages, use it directly with zero pip wait
+  if "${sys_py}" -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>/dev/null; then
     PY_BIN="${sys_py}"
     return 0
   fi
   mkdir -p "${HOME}/.qwen4_fast"
   if "${sys_py}" -m venv "${venv_dir}" 2>/dev/null && [[ -x "${venv_dir}/bin/python" ]]; then
     PY_BIN="${venv_dir}/bin/python"
-    echo "  Installing lightweight tokenizer deps into ${venv_dir} (no PyTorch)..."
-    "${PY_BIN}" -m pip install -q --prefer-binary tokenizers jinja2
+    echo "  Installing lightweight tokenizer + fast Xet download deps into ${venv_dir} (no PyTorch)..."
+    "${PY_BIN}" -m pip install -q --prefer-binary tokenizers jinja2 huggingface_hub hf-xet
   else
     PY_BIN="${sys_py}"
-    echo "  Installing lightweight tokenizer deps (no PyTorch)..."
-    "${PY_BIN}" -m pip install -q --prefer-binary --user tokenizers jinja2 2>/dev/null || \
-      "${PY_BIN}" -m pip install -q --prefer-binary --break-system-packages tokenizers jinja2 2>/dev/null || \
-      "${PY_BIN}" -m pip install -q --prefer-binary tokenizers jinja2
+    echo "  Installing lightweight tokenizer + fast Xet download deps (no PyTorch)..."
+    "${PY_BIN}" -m pip install -q --prefer-binary --user tokenizers jinja2 huggingface_hub hf-xet 2>/dev/null || \
+      "${PY_BIN}" -m pip install -q --prefer-binary --break-system-packages tokenizers jinja2 huggingface_hub hf-xet 2>/dev/null || \
+      "${PY_BIN}" -m pip install -q --prefer-binary tokenizers jinja2 huggingface_hub hf-xet
   fi
 }
 

@@ -144,10 +144,10 @@ Assert-Ok "Interactive setup"
 # 5. Install lightweight tokenizer deps + prebuilt Windows engine binary
 Write-Host ""
 Write-Host "[2/4] Setting up lightweight tokenizer packages & Windows engine ($BinName)..."
-& $Py -c "import tokenizers, jinja2" 2>$null
+& $Py -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    & $Py -m pip install -q --prefer-binary tokenizers jinja2
-    Assert-Ok "Installing tokenizers & jinja2"
+    & $Py -m pip install -q --prefer-binary tokenizers jinja2 huggingface_hub hf-xet
+    Assert-Ok "Installing tokenizers, jinja2 & hf-xet"
 }
 
 $BinPath = Join-Path $InstallDir $BinName

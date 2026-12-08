@@ -290,7 +290,7 @@ class AggregateProgress:
         pct = min(100.0, 100.0 * self.done_bytes / self.total_bytes)
         bps = self._speed_bps(now)
         rem = max(0, self.total_bytes - self.done_bytes)
-        warmup_ok = (now - self.t_start) >= 1.0 or self.session_bytes >= 1 * MIB
+        warmup_ok = (now - self.t_start) >= 2.0 and self.session_bytes >= 2 * MIB
         eta_str = _fmt_eta(rem / bps) if (warmup_ok and bps > 1024 and rem > 0) else ("00m 00s" if rem == 0 else "--:--")
         bar_w = 18
         filled = int(bar_w * pct / 100.0)
@@ -400,13 +400,128 @@ def _download_single_stream(
             time.sleep(min(8.0, 1.5 * (2 ** attempt)))
 
 
+def _has_hf_xet() -> bool:
+    """Return True when huggingface_hub + hf_xet are available for direct S3/CAS chunked transfer."""
+    ep = _hf_base().lower()
+    if "huggingface.co" not in ep:
+        return False
+    try:
+        import huggingface_hub  # noqa: F401
+        import hf_xet  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _download_via_hf_xet(
+    repo_id: str,
+    rname: str,
+    expected_size: int,
+    models_dir: Path,
+    progress: AggregateProgress,
+) -> bool:
+    """Download a large file via huggingface_hub + hf_xet while feeding AggregateProgress cleanly."""
+    try:
+        import logging as _logging
+        _logging.getLogger("huggingface_hub").setLevel(_logging.ERROR)
+        try:
+            from huggingface_hub.utils import logging as hf_logging
+            hf_logging.set_verbosity_error()
+        except Exception:
+            pass
+        from huggingface_hub import hf_hub_download
+    except Exception:
+        return False
+
+    reported = [0]
+    xfer = [0]
+    recon = [0]
+    cap = max(1, expected_size)
+
+    def _advance(is_transfer: bool, inc: int) -> None:
+        if inc <= 0:
+            return
+        if is_transfer:
+            xfer[0] += inc
+        else:
+            recon[0] += inc
+        target = min(cap, max(xfer[0], recon[0]))
+        delta = target - reported[0]
+        if delta > 0:
+            reported[0] += delta
+            progress.add(delta)
+
+    class _AggregateTqdmShim:
+        """Minimal tqdm shim routing Xet transfer + reconstruction updates into AggregateProgress."""
+
+        def __init__(self, *args, **kwargs):
+            self.n = 0
+            self.total = kwargs.get("total") or expected_size
+            self.disable = False
+
+        def update(self, n=1):
+            try:
+                inc = int(n)
+            except Exception:
+                inc = 0
+            self.n += inc
+            _advance(False, inc)
+
+        def update_transfer(self, n=1):
+            try:
+                inc = int(n)
+            except Exception:
+                inc = 0
+            _advance(True, inc)
+
+        def set_postfix_str(self, *_a, **_kw):
+            pass
+
+        def set_transfer_postfix_str(self, *_a, **_kw):
+            pass
+
+        def set_description(self, *_a, **_kw):
+            pass
+
+        def refresh(self, *_a, **_kw):
+            pass
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.close()
+            return False
+
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    try:
+        hf_hub_download(
+            repo_id=repo_id,
+            filename=rname,
+            local_dir=str(models_dir),
+            token=tok.strip() if tok else False,
+            tqdm_class=_AggregateTqdmShim,
+        )
+    except Exception:
+        if reported[0] > 0:
+            progress.add(-reported[0])
+        raise
+    if expected_size > reported[0]:
+        progress.add(expected_size - reported[0])
+    return True
+
+
 def download_file_resumable(
     repo_id: str,
     rname: str,
     expected_size: int,
     dest_path: Path,
     progress: AggregateProgress,
-    workers: int = 4,
+    workers: int = 8,
+    models_dir: Optional[Path] = None,
 ) -> None:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.exists() and (expected_size == 0 or dest_path.stat().st_size == expected_size):
@@ -416,7 +531,25 @@ def download_file_resumable(
     part_path = dest_path.with_name(dest_path.name + ".part")
     state_path = dest_path.with_name(dest_path.name + ".part.json")
 
-    # Use 4 parallel range streams for fresh large files (> 64 MiB) when not resuming a single-stream .part
+    # Fast path: use huggingface_hub + hf_xet direct S3/CAS chunked transfer for large files (>= 16 MiB)
+    # when not resuming an existing stdlib .part file (5x-30x faster than cas-bridge HTTP Range).
+    if (
+        models_dir is not None
+        and expected_size >= 16 * MIB
+        and not part_path.exists()
+        and _has_hf_xet()
+    ):
+        try:
+            if _download_via_hf_xet(repo_id, rname, expected_size, models_dir, progress):
+                if dest_path.exists() and (expected_size == 0 or dest_path.stat().st_size == expected_size):
+                    return
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            # Fall through seamlessly to stdlib resumable HTTP Range downloader
+            pass
+
+    # Use parallel range streams for fresh large files (> 64 MiB) when not resuming a single-stream .part
     use_parallel = (workers > 1) and (expected_size >= 64 * MIB) and not (part_path.exists() and not state_path.exists())
     if use_parallel:
         # Check if server supports Range + preallocate / resume per-chunk state
@@ -513,7 +646,7 @@ def main() -> None:
     ap.add_argument("--repo", default=os.environ.get("QWEN4_HF_REPO", DEFAULT_REPO))
     ap.add_argument("--track", choices=["nvfp4", "iq3_xxs"], required=True)
     ap.add_argument("--models-dir", default=None, help="Override models directory (default: auto-reuse or ~/.qwen4_fast/models)")
-    ap.add_argument("--workers", type=int, default=4, help="Parallel byte-range streams for large files (default: 4)")
+    ap.add_argument("--workers", type=int, default=8, help="Parallel byte-range streams for fallback HTTP downloads (default: 8)")
     ap.add_argument("--resolve-only", action="store_true", help="Print resolved models_dir and cache status JSON, then exit")
     ap.add_argument("--apple-silicon", action="store_true", help="Running on Apple Silicon unified memory")
     args = ap.parse_args()
@@ -602,7 +735,9 @@ def main() -> None:
     try:
         for i, (rname, sz) in enumerate(to_fetch, start=completed_count + 1):
             prog.set_file(i, rname)
-            download_file_resumable(args.repo, rname, sz, models_dir / rname, prog, workers=args.workers)
+            download_file_resumable(
+                args.repo, rname, sz, models_dir / rname, prog, workers=args.workers, models_dir=models_dir
+            )
         prog.finish()
     except KeyboardInterrupt:
         print(
