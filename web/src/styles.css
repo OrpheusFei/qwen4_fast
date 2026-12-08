@@ -91,8 +91,147 @@ button {
   transition: color 0.15s ease;
 }
 
-.topnav a:hover {
+.topnav a:hover,
+.topnav button:hover {
   color: var(--text);
+}
+
+.nav-tab {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.nav-tab.active {
+  color: var(--text);
+  font-weight: 500;
+}
+
+/* Benchmarks tab */
+.bench-page {
+  padding: 48px 0 64px;
+}
+
+.bench-head {
+  margin-bottom: 36px;
+}
+
+.bench-head h1 {
+  margin: 0;
+  font-size: clamp(1.6rem, 3.6vw, 2.1rem);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+
+.bench-head p {
+  margin: 12px 0 0;
+  color: var(--text-secondary);
+  max-width: 660px;
+}
+
+.bench-block {
+  margin-bottom: 44px;
+}
+
+.bench-block h2 {
+  margin: 0 0 8px;
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.bench-sub {
+  margin: 0 0 16px;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.bench-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.bench-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.bench-card-label {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.bench-card-val {
+  font-size: 1.55rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.bench-card-val .accent {
+  color: var(--accent);
+}
+
+.bench-card-meta {
+  margin-top: 6px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.bench-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.bench-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+
+.bench-table th,
+.bench-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.bench-table tr:last-child td {
+  border-bottom: none;
+}
+
+.bench-table th {
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.bench-table .num {
+  text-align: right;
+}
+
+.bench-table .hi {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.bench-table .muted {
+  color: var(--text-muted);
 }
 
 /* Hero */

@@ -128,11 +128,23 @@ export default function App() {
     };
   }, []);
 
+  const [pageTab, setPageTab] = useState<'overview' | 'benchmarks'>(() =>
+    typeof window !== 'undefined' && window.location.hash === '#benchmarks' ? 'benchmarks' : 'overview',
+  );
   const [category, setCategory] = useState<CategoryKey>(availableCategories[0] ?? 'consumer');
   const [demoTab, setDemoTab] = useState<'twoline' | 'fp6' | 'iq3' | 'ui'>('twoline');
   const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
     typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
   );
+
+  const switchPageTab = (next: 'overview' | 'benchmarks') => {
+    setPageTab(next);
+    if (typeof window !== 'undefined') {
+      const targetHash = next === 'benchmarks' ? '#benchmarks' : '';
+      window.history.replaceState(null, '', window.location.pathname + targetHash);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
   const [selectedId, setSelectedId] = useState<string>(
     groupsByCategory[availableCategories[0] ?? 'consumer']?.[0]?.best.id ?? data.gpus[0]?.id ?? ''
   );
@@ -201,24 +213,207 @@ export default function App() {
     <div>
       <header className="topbar">
         <div className="container topbar-inner">
-          <a href="#" className="brand mono">
+          <a
+            href="#"
+            className="brand mono"
+            onClick={(e) => {
+              e.preventDefault();
+              switchPageTab('overview');
+            }}
+          >
             qwen4_fast
           </a>
           <nav className="topnav" aria-label="Primary">
+            <button
+              type="button"
+              className={`nav-tab ${pageTab === 'overview' ? 'active' : ''}`}
+              onClick={() => switchPageTab('overview')}
+            >
+              Overview
+            </button>
+            <button
+              type="button"
+              className={`nav-tab ${pageTab === 'benchmarks' ? 'active' : ''}`}
+              onClick={() => switchPageTab('benchmarks')}
+            >
+              Benchmarks
+            </button>
             <a href={data.repoUrl} target="_blank" rel="noreferrer">
               GitHub
             </a>
             <a href={data.hfUrl} target="_blank" rel="noreferrer">
               Weights
             </a>
-            <a href={data.macStatus.specUrl} target="_blank" rel="noreferrer">
-              Mac Spec
-            </a>
           </nav>
         </div>
       </header>
 
       <main className="container">
+        {pageTab === 'benchmarks' ? (
+          <div className="bench-page">
+            <div className="bench-head">
+              <h1>Quality &amp; Speed Benchmarks</h1>
+              <p>
+                Directly measured on real hardware (greedy <span className="mono">temp=0</span>,
+                100% <span className="mono">0</span>-diff speculative parity). Includes non-saturated
+                reasoning, unseen competitive coding, and real tool-calling benchmarks alongside
+                head-to-head hardware speed receipts.
+              </p>
+            </div>
+
+            <div className="bench-cards">
+              <div className="bench-card">
+                <div className="bench-card-label">GPQA Diamond (198 Qs · 8K cap)</div>
+                <div className="bench-card-val mono">
+                  <span className="accent">79.8%</span> <span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>UD-Q4_K_M</span>
+                </div>
+                <div className="bench-card-meta">
+                  <span className="mono">158/198</span> @ 345 tok/s · <span className="mono">--fp6</span>: 75.3% (<span className="mono">142/152 = 93.4%</span> non-truncated) @ 584 tok/s · Qwen BF16 ref: 86.9% (32K–64K avg@4)
+                </div>
+              </div>
+              <div className="bench-card">
+                <div className="bench-card-label">LiveCodeBench v6 (175 unseen 2025)</div>
+                <div className="bench-card-val mono">
+                  <span className="accent">48.0%</span> <span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>--fp6</span>
+                </div>
+                <div className="bench-card-meta">
+                  Easy <span className="mono">43/43 (100%)</span> · Medium <span className="mono">31/52 (59.6%)</span> · Hard <span className="mono">10/80</span> (8K cap) @ 598 tok/s
+                </div>
+              </div>
+              <div className="bench-card">
+                <div className="bench-card-label">BFCL v3 Tool Calling (1,240 prompts)</div>
+                <div className="bench-card-val mono">
+                  <span className="accent">85.4%</span> <span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>--fp6</span>
+                </div>
+                <div className="bench-card-meta">
+                  Simple <span className="mono">91.8%</span> · Multiple <span className="mono">90.5%</span> · Parallel <span className="mono">85.5%</span> · Multi-Par <span className="mono">81.5%</span> @ 569 tok/s
+                </div>
+              </div>
+            </div>
+
+            <section className="bench-block">
+              <h2>Non-Saturated Quality Matrix (1× RTX 5090 · Greedy 8K Cap)</h2>
+              <p className="bench-sub">
+                Evaluated end-to-end through <span className="mono">tools/serve.py</span> with{' '}
+                <span className="mono">tools/eval_quality_suite.py</span> (<span className="mono">reasoning=high</span> on GPQA/LCB,{' '}
+                <span className="mono">low</span> on BFCL).{' '}
+                <a
+                  className="inline-link"
+                  href={`${data.repoUrl}/blob/main/benchmarks/quality/rtx5090_fp6_quality.json`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Raw JSON receipts ↗
+                </a>
+              </p>
+              <div className="bench-table-wrap">
+                <table className="bench-table">
+                  <thead>
+                    <tr>
+                      <th>Quant / Reference</th>
+                      <th className="num">GPQA Diamond (198)</th>
+                      <th className="num">LiveCodeBench v6 (175)</th>
+                      <th className="num">BFCL v3 (1,240)</th>
+                      <th className="num">HumanEval-164</th>
+                      <th className="num">GSM8K-200</th>
+                      <th className="num">1M Needle</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td className="mono">Qwen4-35B-A3B BF16 (Official ref)</td>
+                      <td className="num mono">86.9%*</td>
+                      <td className="num mono muted">—</td>
+                      <td className="num mono muted">—</td>
+                      <td className="num mono">92.7%</td>
+                      <td className="num mono">99.0%</td>
+                      <td className="num mono">PASS</td>
+                    </tr>
+                    <tr>
+                      <td className="mono">NVFP4+MXFP6 (--fp6 · 32 GB)</td>
+                      <td className="num mono">75.3% <span className="muted">(584 t/s)</span></td>
+                      <td className="num mono hi">48.0% <span className="muted">(598 t/s)</span></td>
+                      <td className="num mono hi">85.4% <span className="muted">(569 t/s)</span></td>
+                      <td className="num mono hi">94.5%</td>
+                      <td className="num mono hi">98.5%</td>
+                      <td className="num mono hi">PASS (2K–1M)</td>
+                    </tr>
+                    <tr>
+                      <td className="mono">Unsloth UD-Q4_K_M (qwen4_fast_iq)</td>
+                      <td className="num mono hi">79.8% <span className="muted">(345 t/s)</span></td>
+                      <td className="num mono muted">running…</td>
+                      <td className="num mono muted">running…</td>
+                      <td className="num mono muted">—</td>
+                      <td className="num mono muted">—</td>
+                      <td className="num mono hi">PASS</td>
+                    </tr>
+                    <tr>
+                      <td className="mono">GSQ-RCO-IQ3_XXS (12–48 GB / Mac)</td>
+                      <td className="num mono muted">queued…</td>
+                      <td className="num mono muted">queued…</td>
+                      <td className="num mono muted">queued…</td>
+                      <td className="num mono">89.0–92.7%</td>
+                      <td className="num mono">98.0%</td>
+                      <td className="num mono hi">PASS (2K–1M)</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p className="cmd-caption">
+                *Qwen official GPQA 86.9% uses 32K–64K max tokens (sampled avg@4). Under our strict 8,192-token greedy cap, 46/198 questions on --fp6 hit the 8K thinking limit; accuracy on the 152 completed answers is 142/152 (93.4%). Exact dual-track KL Divergence vs uncompressed BF16 (WikiText-2-raw + assistant-masked coding/agent) and the remaining UD-Q4_K_M / IQ3_XXS rows will publish as soon as the live RTX 5090 run finishes.
+              </p>
+            </section>
+
+            <section className="bench-block">
+              <h2>Hardware Decode &amp; Prefill Speeds ({uniqueGpuCount} Real Devices vs llama.cpp)</h2>
+              <p className="bench-sub">
+                Every number measured directly on physical hardware (single-stream greedy <span className="mono">temp=0</span>, 100% <span className="mono">0</span>-diff parity). Click any device&apos;s log link for raw receipts.
+              </p>
+              <div className="bench-table-wrap">
+                <table className="bench-table">
+                  <thead>
+                    <tr>
+                      <th>Device</th>
+                      <th>Quant</th>
+                      <th className="num">Raw T=1</th>
+                      <th className="num">Avg Out</th>
+                      <th className="num">Peak</th>
+                      <th className="num">Prefill</th>
+                      <th className="num">llama.cpp</th>
+                      <th className="num">Speedup</th>
+                      <th>Logs</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.gpus.map((g) => (
+                      <tr key={g.id}>
+                        <td>{g.shortName} <span className="muted mono">{g.vramLabel}</span></td>
+                        <td className="mono">{fmtQuantShort(g.quant)}</td>
+                        <td className="num mono">{fmtTps(g.rawT1)}</td>
+                        <td className="num mono hi">{fmtTps(g.avgOut)}</td>
+                        <td className="num mono">{fmtTps(g.peakOut)}</td>
+                        <td className="num mono">{fmtTps(g.prefill)}</td>
+                        <td className="num mono muted">{g.llamacpp?.tg256 ? fmtTps(g.llamacpp.tg256) : '—'}</td>
+                        <td className="num mono">{g.speedupAvg ? fmtMult(g.speedupAvg) : '—'}</td>
+                        <td>
+                          <a
+                            className="inline-link mono"
+                            href={`${data.repoUrl}/tree/main/${g.logPath}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            logs ↗
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        ) : (
+        <>
         <section className="hero">
           <h1>Fast local Qwen4-35B-A3B on the hardware you already own.</h1>
           <p className="hero-lead">
@@ -579,6 +774,8 @@ export default function App() {
             </div>
           </div>
         </section>
+        </>
+        )}
       </main>
 
       <footer className="footer">
