@@ -13,6 +13,7 @@ Supports:
   - POST /v1/chat/completions (streaming SSE + non-streaming JSON)
   - POST /v1/messages (Anthropic Messages API, streaming + non-streaming)
   - POST /v1/responses (OpenAI Responses API, streaming + non-streaming)
+  - POST /v1/search (optional privacy-first web search for the chat UI; stdlib DuckDuckGo HTML, opt-in only)
   - Qwen4 <think>...</think> -> OpenAI `reasoning_content` / Anthropic `thinking`
   - Qwen4 <tool_call><function=...><parameter=...> -> OpenAI `tool_calls` (multi-turn safe)
 """
@@ -30,7 +31,11 @@ import sys
 import threading
 import time
 import uuid
+import urllib.error
+import urllib.parse
+import urllib.request
 import webbrowser
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -907,6 +912,179 @@ def load_qwen4_tokenizer(tok_dir: Path) -> Any:
         return LightweightQwen4Tokenizer(tok_dir)
 
 
+
+# ---------------------------------------------------------------------------
+# Optional web search (POST /v1/search) — Python stdlib only, opt-in from the UI.
+# The query is sent to DuckDuckGo's HTML endpoint only when the user explicitly
+# toggles Web Search on in the chat UI. No cookies, no API keys, no tracking params.
+# ---------------------------------------------------------------------------
+
+SEARCH_ENDPOINTS = (
+    "https://html.duckduckgo.com/html/",
+    "https://lite.duckduckgo.com/lite/",
+)
+SEARCH_TIMEOUT_SEC = 8.0
+SEARCH_MAX_QUERY_CHARS = 500
+SEARCH_MAX_RESULTS = 10
+SEARCH_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) qwen4_fast-local-search/1.0"
+
+
+def _ddg_unwrap_url(href: str) -> str:
+    """Resolve DuckDuckGo redirect links (//duckduckgo.com/l/?uddg=...) to the real target URL."""
+    href = (href or "").strip()
+    if not href:
+        return ""
+    if href.startswith("//"):
+        href = "https:" + href
+    elif href.startswith("/"):
+        href = "https://duckduckgo.com" + href
+    try:
+        u = urllib.parse.urlparse(href)
+    except ValueError:
+        return ""
+    if u.hostname and u.hostname.endswith("duckduckgo.com") and u.path.startswith("/l/"):
+        target = urllib.parse.parse_qs(u.query).get("uddg", [""])[0]
+        href = target or ""
+        try:
+            u = urllib.parse.urlparse(href)
+        except ValueError:
+            return ""
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return ""
+    if u.hostname.endswith("duckduckgo.com") and ("y.js" in u.path or "ad_domain" in u.query):
+        return ""  # sponsored result
+    return href
+
+
+class _DDGResultParser(HTMLParser):
+    """Extract (title, url, snippet) from DuckDuckGo HTML *or* Lite result pages."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: List[Dict[str, str]] = []
+        self._cur: Optional[Dict[str, str]] = None
+        self._capture: Optional[str] = None  # "title" | "snippet"
+        self._capture_tag = ""
+        self._depth = 0
+        self._buf: List[str] = []
+
+    @staticmethod
+    def _classes(attrs: List[Tuple[str, Optional[str]]]) -> List[str]:
+        for k, v in attrs:
+            if k == "class" and v:
+                return v.split()
+        return []
+
+    def _start_capture(self, kind: str, tag: str) -> None:
+        self._capture = kind
+        self._capture_tag = tag
+        self._depth = 1
+        self._buf = []
+
+    def _end_capture(self) -> None:
+        text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+        if self._cur is not None and self._capture:
+            if self._capture == "title":
+                self._cur["title"] = text
+            elif not self._cur.get("snippet"):
+                self._cur["snippet"] = text
+        self._capture = None
+        self._buf = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if self._capture:
+            if tag == self._capture_tag:
+                self._depth += 1
+            return
+        cls = self._classes(attrs)
+        if tag == "a" and ("result__a" in cls or "result-link" in cls):
+            href = dict(attrs).get("href") or ""
+            url = _ddg_unwrap_url(href)
+            if url:
+                self._flush()
+                self._cur = {"title": "", "url": url, "snippet": ""}
+                self._start_capture("title", tag)
+            return
+        if self._cur is not None and ("result__snippet" in cls or "result-snippet" in cls):
+            self._start_capture("snippet", tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._capture and tag == self._capture_tag:
+            self._depth -= 1
+            if self._depth <= 0:
+                self._end_capture()
+
+    def handle_data(self, data: str) -> None:
+        if self._capture:
+            self._buf.append(data)
+
+    def _flush(self) -> None:
+        if self._cur and self._cur.get("url") and self._cur.get("title"):
+            if all(r["url"] != self._cur["url"] for r in self.results):
+                self.results.append(self._cur)
+        self._cur = None
+
+    def close(self) -> None:
+        super().close()
+        if self._capture:
+            self._end_capture()
+        self._flush()
+
+
+def parse_ddg_results(html_text: str, max_results: int = 5) -> List[Dict[str, str]]:
+    parser = _DDGResultParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        pass
+    out: List[Dict[str, str]] = []
+    for r in parser.results:
+        out.append({
+            "title": r["title"][:300],
+            "url": r["url"][:2000],
+            "snippet": (r.get("snippet") or "")[:600],
+        })
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def web_search_ddg(query: str, max_results: int = 5, timeout: float = SEARCH_TIMEOUT_SEC) -> Dict[str, Any]:
+    """Query DuckDuckGo HTML (falling back to Lite). Never raises; returns {query, results[, error]}."""
+    query = re.sub(r"\s+", " ", query or "").strip()[:SEARCH_MAX_QUERY_CHARS]
+    max_results = max(1, min(SEARCH_MAX_RESULTS, int(max_results or 5)))
+    if not query:
+        return {"query": "", "results": [], "error": "empty query"}
+    last_err = ""
+    deadline = time.monotonic() + timeout
+    for endpoint in SEARCH_ENDPOINTS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            break
+        data = urllib.parse.urlencode({"q": query, "kl": "wt-wt"}).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=data, method="POST", headers={
+            "User-Agent": SEARCH_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.8",
+            "Content-Type": "application/x-www-form-urlencoded",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
+                raw = resp.read(2_000_000)
+                charset = resp.headers.get_content_charset() or "utf-8"
+            results = parse_ddg_results(raw.decode(charset, errors="replace"), max_results)
+            if results:
+                return {"query": query, "results": results}
+            last_err = "no results"
+        except urllib.error.HTTPError as e:
+            last_err = f"search provider returned HTTP {e.code}"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            reason = getattr(e, "reason", e)
+            last_err = f"search unavailable (offline?): {reason}"
+    return {"query": query, "results": [], "error": last_err or "search timed out"}
+
+
 def make_handler(ctx: ServerContext):
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1022,6 +1200,7 @@ def make_handler(ctx: ServerContext):
                     "backend": ctx.backend_desc,
                     "mode": getattr(ctx.worker, "default_mode", "hybrid"),
                     "sampling_enabled": bool(getattr(ctx.worker, "sampling_enabled", False)),
+                    "features": ["search"],
                     "pid": os.getpid(),
                 })
                 return
@@ -1056,6 +1235,9 @@ def make_handler(ctx: ServerContext):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path in ("/v1/search", "/search"):
+                self._handle_search()
+                return
             if path not in (
                 "/v1/chat/completions", "/chat/completions",
                 "/v1/messages", "/messages",
@@ -1144,6 +1326,33 @@ def make_handler(ctx: ServerContext):
                     sampling=sampling,
                     req_mode=req_mode,
                 )
+
+        def _handle_search(self) -> None:
+            """POST /v1/search {"query": str, "max_results": int} -> {"query", "results": [{title,url,snippet}]}."""
+            if not self._check_auth():
+                return
+            try:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen < 0 or clen > 64 * 1024:
+                    raise ValueError("body too large")
+                body = json.loads(self.rfile.read(clen).decode("utf-8") or "{}")
+                if not isinstance(body, dict):
+                    raise ValueError("body must be a JSON object")
+            except Exception as e:
+                self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
+                return
+            query = body.get("query")
+            if not isinstance(query, str) or not query.strip():
+                self._send_json(400, {"error": {"message": "`query` must be a non-empty string", "type": "invalid_request_error"}})
+                return
+            try:
+                max_results = int(body.get("max_results", 5))
+            except (TypeError, ValueError):
+                max_results = 5
+            result = web_search_ddg(query, max_results=max_results)
+            sys.stderr.write(f"[search] results={len(result.get('results', []))}"
+                             f"{' error=' + result['error'] if result.get('error') else ''}\n")
+            self._send_json(200, result)
 
         def _send_sse_event(self, event_name: str, obj: Dict[str, Any]) -> bool:
             chunk = f"event: {event_name}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
