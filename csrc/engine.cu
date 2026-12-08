@@ -3527,7 +3527,7 @@ struct Qwen4Engine {
         };
 
         auto profile_B = [&](auto tag_B, int B, const char* label) {
-            constexpr int BT = decltype(tag_B)::value;
+            using TagB = decltype(tag_B);
             const auto& gdn_l = layers[0];
             const auto& qsa_l = layers[3];
             set_pos_async(64);
@@ -3541,7 +3541,7 @@ struct Qwen4Engine {
             CUDA_CHECK(cudaMemcpy(&num_act, &d_wl->num_active, sizeof(int), cudaMemcpyDeviceToHost));
 
             double t_hc1 = time_fn([&]() {
-                run_hc_mix<BT>(gdn_l.ahc, B, true, attn_mode != 2, false);
+                run_hc_mix<TagB::value>(gdn_l.ahc, B, true, attn_mode != 2, false);
                 k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
                     d_hyper, d_out_part8, nullptr, nullptr, gdn_l.mhc.norm, d_hyper_norm,
                     hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr, d_hc_inj_w
@@ -3637,7 +3637,7 @@ struct Qwen4Engine {
             });
             double t_qsa_attn = time_fn([&]() {
                 dispatch_qsa_kvappend(0, d_qkvz, qsa_l.attn_q_norm, qsa_l.attn_k_norm, d_q_rot, d_attn_gate, d_pos, -1, B);
-                dispatch_qsa_splitkv<BT>(0, B, d_pos, false);
+                dispatch_qsa_splitkv<TagB::value>(0, B, d_pos, false);
             });
             double t_moe_route = time_fn([&]() {
                 launch_pdl(use_pdl, k_tc_bf16_router_lastblk, dim3(NUM_EXPERTS / 16, 8), dim3(128), 0, stream,
@@ -3783,12 +3783,12 @@ struct Qwen4Engine {
             // TRUE COLD 40-LAYER COMPONENT PROFILER (cycles all 40 layers' real weights -> ZERO L2 cheating!)
             double c_hc = time_fn([&]() {
                 for (int l = 0; l < NUM_LAYERS; ++l) {
-                    run_hc_mix<BT>(layers[l].ahc, B, true, attn_mode != 2, false);
+                    run_hc_mix<TagB::value>(layers[l].ahc, B, true, attn_mode != 2, false);
                     k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
                         d_hyper, d_out_part8, nullptr, nullptr, layers[l].mhc.norm, d_hyper_norm,
                         hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr, d_hc_inj_w
                     );
-                    run_hc_mix<BT>(layers[l].mhc, B, true, shared_mode != 0, !moe_w4a4);
+                    run_hc_mix<TagB::value>(layers[l].mhc, B, true, shared_mode != 0, !moe_w4a4);
                     k_hc_combine_part_and_norm<<<dim3(B, 4), 256, 0, stream>>>(
                         d_hyper, d_out_part8, nullptr, nullptr, layers[l].ahc.norm, d_hyper_norm,
                         hc_use_fp8 ? d_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_hyper_mxfp8_s : nullptr, d_hc_inj_w
