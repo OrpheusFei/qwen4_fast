@@ -6,10 +6,12 @@ After `deploy.sh` / `deploy.ps1` installs & verifies the local Qwen4-35B-A3B eng
 this wizard lets developers:
   1. Choose how to start coding:
        [1] Browser Chat UI  (built-in at http://127.0.0.1:8080, zero extra installs)
-       [2] OpenCode         (terminal agent -> auto-scaffolds opencode.json)
-       [3] Pi               (@earendil-works/pi-coding-agent -> updates ~/.pi/agent/models.json)
-       [4] OpenClaude       (@twigpine/openclaude -> auto-wires OPENAI_BASE_URL + .env.qwen4_fast)
-       [5] API server only  (OpenAI /v1 for Cursor, Cline, Aider, Codex CLI, scripts)
+       [2] Claude Code      (official `claude` via native Anthropic /v1/messages)
+       [3] Codex CLI        (official `codex` via native OpenAI /v1/responses + ~/.codex/config.toml)
+       [4] OpenCode         (terminal agent -> auto-scaffolds opencode.json)
+       [5] Pi               (@earendil-works/pi-coding-agent -> updates ~/.pi/agent/models.json)
+       [6] Hermes           (NousResearch Hermes Agent -> updates ~/.hermes/config.yaml)
+       [7] Cline / OpenClaude / API  (OpenAI /v1 + Anthropic /v1/messages ready)
   2. Pick a new project folder name (creates ../<project>, git init, AGENTS.md, harness config)
   3. Launch `tools/serve.py` cleanly in the background and drop straight into the chosen harness!
 
@@ -148,6 +150,65 @@ def scaffold_project_files(project_dir: Path, harness: str, base_url: str, ctx_w
         models_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
         created.append(str(models_path))
 
+    elif harness == "claude":
+        env_path = project_dir / ".env.qwen4_fast"
+        env_path.write_text(
+            f"ANTHROPIC_BASE_URL={base_url[:-3] if base_url.endswith('/v1') else base_url}\n"
+            "ANTHROPIC_AUTH_TOKEN=local\n"
+            f"ANTHROPIC_MODEL={MODEL_ID}\n",
+            encoding="utf-8",
+        )
+        created.append(".env.qwen4_fast")
+
+    elif harness == "codex":
+        codex_dir = Path.home() / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = codex_dir / "config.toml"
+        block = (
+            "\n# Added by qwen4_fast scaffold\n"
+            "[model_providers.qwen4_fast]\n"
+            'name = "qwen4_fast (Local Qwen4-35B-A3B)"\n'
+            f'base_url = "{base_url}"\n'
+            'wire_api = "responses"\n'
+            'env_key = "OPENAI_API_KEY"\n'
+        )
+        if cfg_path.exists():
+            txt = cfg_path.read_text(encoding="utf-8")
+            if "[model_providers.qwen4_fast]" not in txt:
+                cfg_path.write_text(txt.rstrip() + "\n" + block, encoding="utf-8")
+        else:
+            cfg_path.write_text(
+                f'model = "{MODEL_ID}"\nmodel_provider = "qwen4_fast"\n' + block,
+                encoding="utf-8",
+            )
+        created.append(str(cfg_path))
+
+    elif harness == "hermes":
+        h_dir = Path.home() / ".hermes"
+        h_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = h_dir / "config.yaml"
+        if not cfg_path.exists():
+            cfg_path.write_text(
+                f'model:\n  provider: "openai"\n  default: "{MODEL_ID}"\n'
+                f'providers:\n  openai:\n    base_url: "{base_url}"\n    api_key: "local"\n',
+                encoding="utf-8",
+            )
+            created.append(str(cfg_path))
+
+    elif harness == "cline":
+        vs_dir = project_dir / ".vscode"
+        vs_dir.mkdir(parents=True, exist_ok=True)
+        cline_note = project_dir / "CLINE_SETUP.txt"
+        cline_note.write_text(
+            "Connect Cline (VS Code) to local qwen4_fast:\n"
+            "  API Provider : OpenAI Compatible\n"
+            f"  Base URL     : {base_url}\n"
+            "  API Key      : local\n"
+            f"  Model ID     : {MODEL_ID}\n",
+            encoding="utf-8",
+        )
+        created.append("CLINE_SETUP.txt")
+
     elif harness == "openclaude":
         env_path = project_dir / ".env.qwen4_fast"
         env_path.write_text(
@@ -165,22 +226,30 @@ def scaffold_project_files(project_dir: Path, harness: str, base_url: str, ctx_w
 def ensure_harness_binary(harness: str, allow_install: bool) -> Optional[str]:
     """Locate harness CLI on PATH, optionally offering one-click install if missing."""
     bin_map = {
+        "claude": "claude",
+        "codex": "codex",
         "opencode": "opencode",
         "pi": "pi",
+        "hermes": "hermes",
         "openclaude": "openclaude",
     }
+    if harness not in bin_map:
+        return None
     exe = bin_map[harness]
     found = shutil.which(exe)
     if found:
         return found
 
     install_cmds = {
+        "claude": ["npm", "install", "-g", "@anthropic-ai/claude-code"],
+        "codex": ["npm", "install", "-g", "@openai/codex"],
         "opencode": (
             ["npm", "install", "-g", "opencode-ai"]
             if shutil.which("npm")
             else ["bash", "-lc", "curl -fsSL https://opencode.ai/install | bash"]
         ),
         "pi": ["npm", "install", "-g", "--ignore-scripts", "@earendil-works/pi-coding-agent"],
+        "hermes": ["pip", "install", "-U", "hermes-agent"],
         "openclaude": ["npm", "install", "-g", "@twigpine/openclaude@latest"],
     }
     cmd = install_cmds[harness]
@@ -236,7 +305,7 @@ def main():
     ap.add_argument("--fp4", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--harness", choices=["auto", "browser", "opencode", "pi", "openclaude", "api"], default="auto")
+    ap.add_argument("--harness", choices=["auto", "browser", "claude", "codex", "opencode", "pi", "hermes", "cline", "openclaude", "api"], default="auto")
     ap.add_argument("--project", default=None, help="Project folder name to create and open")
     ap.add_argument("--dry-run", action="store_true", help="Scaffold project & configs without launching server/harness")
     args = ap.parse_args()
@@ -265,12 +334,17 @@ def main():
     if harness == "auto":
         print("\n=== Start coding with local Qwen4-35B-A3B ===", flush=True)
         print(f"  [1] Browser Chat UI  (built-in, zero installs -> {ui_url})")
-        print("  [2] OpenCode         (terminal coding agent -> auto-writes opencode.json)")
-        print("  [3] Pi               (minimal coding agent -> updates ~/.pi/agent/models.json)")
-        print("  [4] OpenClaude       (Claude Code UX on local /v1 -> auto-sets env)")
-        print(f"  [5] API server only  (OpenAI /v1 at {base_url} for Cursor/Cline/Aider)")
-        choice = _ask("\nChoose harness [1-5] (default: 1): ", default="1")
-        choice_map = {"1": "browser", "2": "opencode", "3": "pi", "4": "openclaude", "5": "api"}
+        print("  [2] Claude Code      (official `claude` -> native Anthropic /v1/messages)")
+        print("  [3] Codex CLI        (official `codex` -> native OpenAI /v1/responses)")
+        print("  [4] OpenCode         (terminal agent -> auto-writes opencode.json)")
+        print("  [5] Pi               (minimal agent -> updates ~/.pi/agent/models.json)")
+        print("  [6] Hermes           (Hermes agent -> updates ~/.hermes/config.yaml)")
+        print("  [7] Cline / OpenClaude / API  (VS Code Cline or any OpenAI client -> /v1)")
+        choice = _ask("\nChoose client [1-7] (default: 1): ", default="1")
+        choice_map = {
+            "1": "browser", "2": "claude", "3": "codex", "4": "opencode",
+            "5": "pi", "6": "hermes", "7": "cline",
+        }
         harness = choice_map.get(choice, "browser")
 
     if harness in ("browser", "api"):
@@ -346,7 +420,18 @@ def main():
 
     env = os.environ.copy()
     launch_cmd = [harness_bin]
-    if harness == "openclaude":
+    if harness == "claude":
+        env["ANTHROPIC_BASE_URL"] = ui_url
+        env["ANTHROPIC_AUTH_TOKEN"] = "local"
+        env["ANTHROPIC_MODEL"] = MODEL_ID
+        launch_cmd = [harness_bin, "--model", MODEL_ID]
+    elif harness == "codex":
+        env["OPENAI_API_KEY"] = "local"
+        launch_cmd = [harness_bin, "-c", 'model_provider="qwen4_fast"', "-m", MODEL_ID]
+    elif harness == "hermes":
+        env["OPENAI_BASE_URL"] = base_url
+        env["OPENAI_API_KEY"] = "local"
+    elif harness == "openclaude":
         env["CLAUDE_CODE_USE_OPENAI"] = "1"
         env["OPENAI_BASE_URL"] = base_url
         env["OPENAI_API_KEY"] = "local"

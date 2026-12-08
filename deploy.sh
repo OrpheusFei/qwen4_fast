@@ -68,8 +68,16 @@ snapshot_download(
 print(f"Weights ready in {out_dir}/iq3_xxs", flush=True)
 PY
 
-  echo "[3/4] Compiling native arm64 Metal 3.1 engine (qwen4_fast_metal)..."
-  make -f Makefile.metal
+  echo "[3/4] Installing native arm64 Metal 3.1 engine (qwen4_fast_metal)..."
+  if command -v clang++ >/dev/null 2>&1; then
+    make -f Makefile.metal
+  elif [[ ! -x ./qwen4_fast_metal ]]; then
+    echo "  Xcode Metal compiler not found — fetching prebuilt macOS arm64 binary from GitHub Releases..."
+    curl -fsSL "https://github.com/chenwainuo/qwen4_fast/releases/latest/download/qwen4_fast-macos-arm64.tar.gz" | tar -xzf - || {
+      echo "ERROR: Install Xcode Command Line Tools (`xcode-select --install`) or wait for GitHub Release build." >&2
+      exit 1
+    }
+  fi
 
   if (( MEM_GB >= 32 )); then
     KV_MODE="bf16"

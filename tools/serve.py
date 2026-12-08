@@ -665,7 +665,11 @@ def make_handler(ctx: ServerContext):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path not in ("/v1/chat/completions", "/chat/completions"):
+            if path not in (
+                "/v1/chat/completions", "/chat/completions",
+                "/v1/messages", "/messages",
+                "/v1/responses", "/responses",
+            ):
                 self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
                 return
 
@@ -675,6 +679,13 @@ def make_handler(ctx: ServerContext):
                 body = json.loads(raw_body.decode("utf-8"))
             except Exception as e:
                 self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
+                return
+
+            if path in ("/v1/messages", "/messages"):
+                self._handle_anthropic_messages(body)
+                return
+            if path in ("/v1/responses", "/responses"):
+                self._handle_openai_responses(body)
                 return
 
             messages = body.get("messages")
@@ -719,6 +730,511 @@ def make_handler(ctx: ServerContext):
                     req_id, created, model_name, prompt_ids, prompt_tok_count,
                     max_tokens, starts_in_think, tools, stop_strings,
                 )
+
+        def _send_sse_event(self, event_name: str, obj: Dict[str, Any]) -> bool:
+            chunk = f"event: {event_name}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError):
+                return False
+
+        def _handle_anthropic_messages(self, body: Dict[str, Any]) -> None:
+            """Native Anthropic /v1/messages endpoint for official Claude Code (`claude`)."""
+            raw_msgs = body.get("messages")
+            if not isinstance(raw_msgs, list) or not raw_msgs:
+                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages must be a non-empty list"}})
+                return
+
+            oa_msgs: List[Dict[str, Any]] = []
+            sys_val = body.get("system")
+            if isinstance(sys_val, str) and sys_val:
+                oa_msgs.append({"role": "system", "content": sys_val})
+            elif isinstance(sys_val, list):
+                sys_txt = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
+                if sys_txt:
+                    oa_msgs.append({"role": "system", "content": sys_txt})
+
+            for m in raw_msgs:
+                role = m.get("role", "user")
+                content = m.get("content", "")
+                if isinstance(content, str):
+                    oa_msgs.append({"role": role, "content": content})
+                    continue
+                if not isinstance(content, list):
+                    oa_msgs.append({"role": role, "content": str(content)})
+                    continue
+                text_parts: List[str] = []
+                tool_calls: List[Dict[str, Any]] = []
+                tool_results: List[Dict[str, Any]] = []
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "text":
+                        text_parts.append(blk.get("text", ""))
+                    elif btype == "tool_use":
+                        tool_calls.append({
+                            "id": blk.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                            "type": "function",
+                            "function": {
+                                "name": blk.get("name", ""),
+                                "arguments": json.dumps(blk.get("input", {}), ensure_ascii=False),
+                            },
+                        })
+                    elif btype == "tool_result":
+                        rc = blk.get("content", "")
+                        if isinstance(rc, list):
+                            rc = "\n".join(x.get("text", "") for x in rc if isinstance(x, dict) and x.get("type") == "text")
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": blk.get("tool_use_id", ""),
+                            "content": str(rc),
+                        })
+                if role == "assistant":
+                    msg_obj: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
+                    if tool_calls:
+                        msg_obj["tool_calls"] = tool_calls
+                    oa_msgs.append(msg_obj)
+                else:
+                    for tr in tool_results:
+                        oa_msgs.append(tr)
+                    if text_parts:
+                        oa_msgs.append({"role": "user", "content": "\n".join(text_parts)})
+
+            oa_tools: Optional[List[Dict[str, Any]]] = None
+            if isinstance(body.get("tools"), list) and body["tools"]:
+                oa_tools = []
+                for t in body["tools"]:
+                    if isinstance(t, dict) and t.get("name"):
+                        oa_tools.append({
+                            "type": "function",
+                            "function": {
+                                "name": t["name"],
+                                "description": t.get("description", ""),
+                                "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                            },
+                        })
+
+            fake_oa_body: Dict[str, Any] = {}
+            th = body.get("thinking")
+            if isinstance(th, dict) and th.get("type") == "disabled":
+                fake_oa_body["reasoning_effort"] = "off"
+            elif isinstance(th, dict) and th.get("type") == "enabled":
+                fake_oa_body["reasoning_effort"] = "high"
+
+            model_name = body.get("model") or ctx.model_id
+            stream = bool(body.get("stream", False))
+            max_tokens = max(1, int(body.get("max_tokens") or ctx.default_max_tokens))
+
+            try:
+                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
+            except Exception as e:
+                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+
+            msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            in_toks = len(prompt_ids)
+
+            if not stream:
+                in_think = starts_in_think
+                in_tool = False
+                think_ids: List[int] = []
+                content_ids: List[int] = []
+                tool_blocks: List[List[int]] = []
+                cur_tool: List[int] = []
+                hit_eos = False
+                stats: Dict[str, Any] = {"completion_tokens": 0}
+                try:
+                    for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids):
+                        if ev_type == "done":
+                            stats = payload
+                            break
+                        for tid in payload:
+                            if tid in ctx.stop_ids:
+                                hit_eos = True
+                                continue
+                            if in_tool:
+                                if tid == ctx.id_tc_end:
+                                    tool_blocks.append(list(cur_tool)); cur_tool.clear(); in_tool = False
+                                else:
+                                    cur_tool.append(tid)
+                                continue
+                            if tid == ctx.id_think_start:
+                                in_think = True; continue
+                            if tid == ctx.id_think_end and in_think:
+                                in_think = False; continue
+                            if tid == ctx.id_tc_start:
+                                in_tool = True; cur_tool.clear(); continue
+                            (think_ids if in_think else content_ids).append(tid)
+                except Exception as e:
+                    self._send_json(500, {"type": "error", "error": {"type": "api_error", "message": str(e)}})
+                    return
+                if cur_tool:
+                    tool_blocks.append(cur_tool)
+                blocks: List[Dict[str, Any]] = []
+                if think_ids:
+                    blocks.append({"type": "thinking", "thinking": ctx.tokenizer.decode(think_ids, skip_special_tokens=False)})
+                txt = ctx.tokenizer.decode(content_ids, skip_special_tokens=False).lstrip("\n") if think_ids else ctx.tokenizer.decode(content_ids, skip_special_tokens=False)
+                if txt:
+                    blocks.append({"type": "text", "text": txt})
+                has_tools = False
+                for tb in tool_blocks:
+                    parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tb, skip_special_tokens=False), oa_tools)
+                    if parsed:
+                        has_tools = True
+                        try:
+                            arg_obj = json.loads(parsed["function"]["arguments"])
+                        except Exception:
+                            arg_obj = {}
+                        blocks.append({"type": "tool_use", "id": parsed["id"], "name": parsed["function"]["name"], "input": arg_obj})
+                if not blocks:
+                    blocks.append({"type": "text", "text": ""})
+                out_toks = stats.get("completion_tokens", 0)
+                stop_reason = "tool_use" if has_tools else ("end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens")
+                self._send_json(200, {
+                    "id": msg_id, "type": "message", "role": "assistant", "model": model_name,
+                    "content": blocks, "stop_reason": stop_reason, "stop_sequence": None,
+                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks},
+                })
+                return
+
+            # Anthropic SSE Streaming
+            self.send_response(200)
+            self._send_cors()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+            alive = self._send_sse_event("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id, "type": "message", "role": "assistant", "model": model_name,
+                    "content": [], "stop_reason": None, "stop_sequence": None,
+                    "usage": {"input_tokens": in_toks, "output_tokens": 0},
+                },
+            })
+            blk_idx = -1
+            cur_blk_type: Optional[str] = None
+            in_think = starts_in_think
+            in_tool = False
+            just_left_think = False
+            think_dec = IncrementalDecoder(ctx.tokenizer)
+            content_dec = IncrementalDecoder(ctx.tokenizer)
+            tool_ids: List[int] = []
+            has_tools = False
+            hit_eos = False
+            stats = {"completion_tokens": 0}
+
+            def close_block():
+                nonlocal cur_blk_type, alive
+                if cur_blk_type is not None and alive:
+                    alive = self._send_sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                cur_blk_type = None
+
+            def ensure_block(btype: str):
+                nonlocal blk_idx, cur_blk_type, alive
+                if cur_blk_type == btype:
+                    return
+                close_block()
+                blk_idx += 1
+                cur_blk_type = btype
+                if alive:
+                    init_blk = {"type": "thinking", "thinking": ""} if btype == "thinking" else {"type": "text", "text": ""}
+                    alive = self._send_sse_event("content_block_start", {"type": "content_block_start", "index": blk_idx, "content_block": init_blk})
+
+            def emit_tool(parsed: Dict[str, Any]):
+                nonlocal blk_idx, has_tools, alive
+                close_block()
+                has_tools = True
+                blk_idx += 1
+                if not alive:
+                    return
+                alive = self._send_sse_event("content_block_start", {
+                    "type": "content_block_start", "index": blk_idx,
+                    "content_block": {"type": "tool_use", "id": parsed["id"], "name": parsed["function"]["name"], "input": {}},
+                })
+                if alive:
+                    alive = self._send_sse_event("content_block_delta", {
+                        "type": "content_block_delta", "index": blk_idx,
+                        "delta": {"type": "input_json_delta", "partial_json": parsed["function"]["arguments"]},
+                    })
+                if alive:
+                    alive = self._send_sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+
+            try:
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids):
+                    if ev_type == "done":
+                        stats = payload; break
+                    for tid in payload:
+                        if tid in ctx.stop_ids:
+                            hit_eos = True; continue
+                        if in_tool:
+                            if tid == ctx.id_tc_end:
+                                parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
+                                tool_ids.clear(); in_tool = False
+                                if parsed:
+                                    emit_tool(parsed)
+                            else:
+                                tool_ids.append(tid)
+                            continue
+                        if tid == ctx.id_think_start:
+                            in_think = True; continue
+                        if tid == ctx.id_think_end and in_think:
+                            rem = think_dec.flush()
+                            if rem and alive:
+                                ensure_block("thinking")
+                                alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": rem}})
+                            think_dec.reset(); in_think = False; just_left_think = True
+                            close_block(); continue
+                        if tid == ctx.id_tc_start:
+                            rem = content_dec.flush()
+                            if rem and alive:
+                                ensure_block("text")
+                                alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
+                            content_dec.reset(); close_block(); in_tool = True; tool_ids.clear(); continue
+                        if in_think:
+                            piece = think_dec.push(tid)
+                            if piece and alive:
+                                ensure_block("thinking")
+                                alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": piece}})
+                        else:
+                            piece = content_dec.push(tid)
+                            if just_left_think and piece:
+                                piece = piece.lstrip("\n")
+                                if piece:
+                                    just_left_think = False
+                            if piece and alive:
+                                ensure_block("text")
+                                alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": piece}})
+                if in_think:
+                    rem = think_dec.flush()
+                    if rem and alive:
+                        ensure_block("thinking")
+                        alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": rem}})
+                elif in_tool and tool_ids:
+                    parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
+                    if parsed:
+                        emit_tool(parsed)
+                else:
+                    rem = content_dec.flush()
+                    if rem and alive:
+                        ensure_block("text")
+                        alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
+                close_block()
+                out_toks = stats.get("completion_tokens", 0)
+                stop_reason = "tool_use" if has_tools else ("end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens")
+                if alive:
+                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": out_toks}})
+                    self._send_sse_event("message_stop", {"type": "message_stop"})
+            except Exception as e:
+                sys.stderr.write(f"[error] anthropic stream failed: {e}\n")
+
+        def _handle_openai_responses(self, body: Dict[str, Any]) -> None:
+            """Native OpenAI /v1/responses endpoint for official Codex CLI (`codex`)."""
+            oa_msgs: List[Dict[str, Any]] = []
+            if body.get("instructions"):
+                oa_msgs.append({"role": "system", "content": str(body["instructions"])})
+            inp = body.get("input", "")
+            if isinstance(inp, str):
+                oa_msgs.append({"role": "user", "content": inp})
+            elif isinstance(inp, list):
+                for item in inp:
+                    if not isinstance(item, dict):
+                        continue
+                    itype = item.get("type", "message")
+                    if itype == "function_call":
+                        oa_msgs.append({
+                            "role": "assistant", "content": "",
+                            "tool_calls": [{
+                                "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                                "type": "function",
+                                "function": {"name": item.get("name", ""), "arguments": item.get("arguments", "{}")},
+                            }],
+                        })
+                    elif itype == "function_call_output":
+                        oa_msgs.append({
+                            "role": "tool",
+                            "tool_call_id": item.get("call_id", ""),
+                            "content": str(item.get("output", "")),
+                        })
+                    else:
+                        role = item.get("role", "user")
+                        c = item.get("content", "")
+                        if isinstance(c, list):
+                            c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and "text" in x)
+                        oa_msgs.append({"role": role, "content": str(c)})
+            if not oa_msgs:
+                self._send_json(400, {"error": {"message": "`input` is empty", "type": "invalid_request_error"}})
+                return
+
+            oa_tools: Optional[List[Dict[str, Any]]] = None
+            if isinstance(body.get("tools"), list) and body["tools"]:
+                oa_tools = []
+                for t in body["tools"]:
+                    if isinstance(t, dict) and t.get("type") == "function":
+                        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+                        if fn.get("name"):
+                            oa_tools.append({
+                                "type": "function",
+                                "function": {
+                                    "name": fn["name"],
+                                    "description": fn.get("description", ""),
+                                    "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                                },
+                            })
+
+            model_name = body.get("model") or ctx.model_id
+            stream = bool(body.get("stream", False))
+            max_tokens = max(1, int(body.get("max_output_tokens") or ctx.default_max_tokens))
+            try:
+                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, body)
+            except Exception as e:
+                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                return
+
+            resp_id = f"resp_{uuid.uuid4().hex[:24]}"
+            msg_item_id = f"msg_{uuid.uuid4().hex[:20]}"
+            in_toks = len(prompt_ids)
+            created = int(time.time())
+
+            if not stream:
+                in_think = starts_in_think; in_tool = False
+                content_ids: List[int] = []; tool_blocks: List[List[int]] = []; cur_tool: List[int] = []
+                stats: Dict[str, Any] = {"completion_tokens": 0}
+                for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids):
+                    if ev_type == "done":
+                        stats = payload; break
+                    for tid in payload:
+                        if tid in ctx.stop_ids: continue
+                        if in_tool:
+                            if tid == ctx.id_tc_end:
+                                tool_blocks.append(list(cur_tool)); cur_tool.clear(); in_tool = False
+                            else:
+                                cur_tool.append(tid)
+                            continue
+                        if tid == ctx.id_think_start: in_think = True; continue
+                        if tid == ctx.id_think_end and in_think: in_think = False; continue
+                        if tid == ctx.id_tc_start: in_tool = True; cur_tool.clear(); continue
+                        if not in_think: content_ids.append(tid)
+                if cur_tool: tool_blocks.append(cur_tool)
+                out_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False).lstrip("\n")
+                output_items: List[Dict[str, Any]] = []
+                if out_text or not tool_blocks:
+                    output_items.append({
+                        "id": msg_item_id, "type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": out_text, "annotations": []}],
+                    })
+                for tb in tool_blocks:
+                    parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tb, skip_special_tokens=False), oa_tools)
+                    if parsed:
+                        output_items.append({
+                            "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
+                            "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
+                        })
+                out_toks = stats.get("completion_tokens", 0)
+                self._send_json(200, {
+                    "id": resp_id, "object": "response", "created_at": created, "status": "completed",
+                    "model": model_name, "output": output_items, "output_text": out_text,
+                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                })
+                return
+
+            # Responses SSE Streaming
+            self.send_response(200)
+            self._send_cors()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+            alive = self._send_sse_event("response.created", {
+                "type": "response.created",
+                "response": {"id": resp_id, "object": "response", "created_at": created, "status": "in_progress", "model": model_name, "output": []},
+            })
+            in_think = starts_in_think; in_tool = False; just_left_think = False
+            content_dec = IncrementalDecoder(ctx.tokenizer)
+            tool_ids: List[int] = []
+            output_items: List[Dict[str, Any]] = []
+            acc_text = ""
+            msg_started = False
+            stats = {"completion_tokens": 0}
+
+            def ensure_msg_started():
+                nonlocal msg_started, alive
+                if not msg_started and alive:
+                    msg_started = True
+                    alive = self._send_sse_event("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": 0,
+                        "item": {"id": msg_item_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []},
+                    })
+
+            for ev_type, payload in ctx.worker.stream_tokens(prompt_ids, max_tokens, ctx.stop_ids):
+                if ev_type == "done":
+                    stats = payload; break
+                for tid in payload:
+                    if tid in ctx.stop_ids: continue
+                    if in_tool:
+                        if tid == ctx.id_tc_end:
+                            parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
+                            tool_ids.clear(); in_tool = False
+                            if parsed:
+                                fc_item = {
+                                    "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
+                                    "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
+                                }
+                                out_idx = len(output_items) + (1 if msg_started else 0)
+                                output_items.append(fc_item)
+                                if alive:
+                                    alive = self._send_sse_event("response.output_item.added", {"type": "response.output_item.added", "output_index": out_idx, "item": fc_item})
+                                    alive = self._send_sse_event("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": fc_item["id"], "output_index": out_idx, "arguments": fc_item["arguments"]})
+                                    alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": out_idx, "item": fc_item})
+                        else:
+                            tool_ids.append(tid)
+                        continue
+                    if tid == ctx.id_think_start: in_think = True; continue
+                    if tid == ctx.id_think_end and in_think: in_think = False; just_left_think = True; continue
+                    if tid == ctx.id_tc_start:
+                        rem = content_dec.flush()
+                        if rem and alive:
+                            ensure_msg_started(); acc_text += rem
+                            alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": rem})
+                        content_dec.reset(); in_tool = True; tool_ids.clear(); continue
+                    if not in_think:
+                        piece = content_dec.push(tid)
+                        if just_left_think and piece:
+                            piece = piece.lstrip("\n")
+                            if piece: just_left_think = False
+                        if piece and alive:
+                            ensure_msg_started(); acc_text += piece
+                            alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": piece})
+
+            rem = content_dec.flush()
+            if rem and alive:
+                ensure_msg_started(); acc_text += rem
+                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": rem})
+            final_items: List[Dict[str, Any]] = []
+            if msg_started:
+                msg_done = {"id": msg_item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": acc_text, "annotations": []}]}
+                final_items.append(msg_done)
+                if alive:
+                    alive = self._send_sse_event("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "text": acc_text})
+                    alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": msg_done})
+            final_items.extend(output_items)
+            out_toks = stats.get("completion_tokens", 0)
+            if alive:
+                self._send_sse_event("response.completed", {
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id, "object": "response", "created_at": created, "status": "completed",
+                        "model": model_name, "output": final_items, "output_text": acc_text,
+                        "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                    },
+                })
 
         def _send_sse(self, obj: Dict[str, Any]) -> bool:
             chunk = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")

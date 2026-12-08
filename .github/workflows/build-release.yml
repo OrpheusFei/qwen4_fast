@@ -21,13 +21,15 @@ jobs:
           cuda: '12.8.0'
           sub-packages: '["cuda-nvcc", "cuda-cudart-dev", "libcublas-dev", "cuda-cccl"]'
 
-      - name: Compile multi-arch qwen4_fast_iq (sm_86 + sm_89 + sm_120) and Blackwell qwen4_fast (sm_120a)
+      - name: Compile multi-arch qwen4_fast_iq (sm_80 + sm_86 + sm_89 + sm_90 + sm_120) and Blackwell qwen4_fast (sm_120a)
         run: |
           export PATH="/usr/local/cuda/bin:${PATH}"
           nvcc --version
           nvcc -O3 -std=c++17 --use_fast_math \
+            -gencode arch=compute_80,code=sm_80 \
             -gencode arch=compute_86,code=sm_86 \
             -gencode arch=compute_89,code=sm_89 \
+            -gencode arch=compute_90,code=sm_90 \
             -gencode arch=compute_120,code=sm_120 \
             csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
           nvcc -O3 -std=c++17 --use_fast_math \
@@ -84,9 +86,24 @@ jobs:
           name: windows-x86_64
           path: qwen4_fast-windows-x86_64.zip
 
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile native arm64 Metal 3.1 binary (qwen4_fast_metal)
+        run: |
+          make -f Makefile.metal
+          tar -czf qwen4_fast-macos-arm64.tar.gz qwen4_fast_metal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: qwen4_fast-macos-arm64.tar.gz
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -99,3 +116,4 @@ jobs:
           files: |
             artifacts/linux-x86_64/qwen4_fast-linux-x86_64.tar.gz
             artifacts/windows-x86_64/qwen4_fast-windows-x86_64.zip
+            artifacts/macos-arm64/qwen4_fast-macos-arm64.tar.gz
