@@ -232,13 +232,17 @@ $SmNum   = "$CcMajor$CcMinor"
 
 Write-Host "  Device : $GpuName ($VramMb MiB VRAM, sm_$SmNum)" -ForegroundColor Cyan
 if ($VramMb -lt 11000) {
-    throw "Qwen4-35B-A3B requires at least 12 GB VRAM (detected $VramMb MiB on $GpuName)."
+    throw "Qwen4-35B-A3B requires at least 12 GB NVIDIA VRAM (detected $VramMb MiB on $GpuName). 8 GB GPUs force >50% of MoE experts to stream over PCIe from system RAM and are not a fast tier."
 }
 
 if ($CcMajor -ge 12 -and $VramMb -ge 28000) {
     $Track = "nvfp4"
     $BinName = "qwen4_fast.exe"
     $ExtraServeArgs = "--track nvfp4 --fp6"
+} elseif ($VramMb -ge 22000) {
+    $Track = "ud_iq4_xs"
+    $BinName = "qwen4_fast_iq.exe"
+    $ExtraServeArgs = "--track ud_iq4_xs"
 } else {
     $Track = "iq3_xxs"
     $BinName = "qwen4_fast_iq.exe"

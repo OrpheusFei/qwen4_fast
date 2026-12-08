@@ -1636,6 +1636,10 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
         w_track = "nvfp4"
         ext = ".exe" if os.name == "nt" else ""
         expected_bins = [repo_root / f"qwen4_fast{ext}", repo_root / f"qwen4_fast_iq{ext}"]
+    elif saved_track == "ud_iq4_xs" or (saved_track == "auto" and gpu.get("kind") == "cuda" and gpu.get("vram_total_mb", 0) >= 22000):
+        w_track = "ud_iq4_xs"
+        ext = ".exe" if os.name == "nt" else ""
+        expected_bins = [repo_root / f"qwen4_fast_iq{ext}", repo_root / f"qwen4_fast{ext}"]
     else:
         w_track = "iq3_xxs"
         ext = ".exe" if os.name == "nt" else ""
@@ -2094,7 +2098,7 @@ def main() -> None:
         ),
     )
     ap.add_argument("--models-dir", default=None, help="Path to models directory (auto-detects ~/.qwen4_fast/models or ./models)")
-    ap.add_argument("--track", choices=["auto", "nvfp4", "iq3_xxs", "metal"], default="auto")
+    ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto")
     ap.add_argument("--fp6", action="store_true")
     ap.add_argument("--fp4", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
@@ -2155,7 +2159,7 @@ def main() -> None:
         try:
             sys.path.insert(0, str(repo_root / "tools"))
             import download_weights as dw
-            t = "iq3_xxs" if args.track in ("metal", "iq3_xxs", "auto") else "nvfp4"
+            t = args.track if args.track in ("nvfp4", "ud_iq4_xs", "iq3_xxs") else "iq3_xxs"
             p, _ = dw.resolve_models_dir(None, t, repo_root)
             models_dir = str(p)
         except Exception:

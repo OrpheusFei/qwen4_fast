@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 ### Why `qwen4_fast`?
 
 - **100% Bit-Exact `0`-Diff Speculation:** Native 5-layer `DFlash2` block-diffusion drafting + `SamLookup` Suffix Automaton burst editing (`14.07×` edit accept on Mac, up to `52.8×` on CUDA), plus mathematically exact speculative sampling (`temperature`, `top_p`, `top_k`, `seed`).
-- **One Repo, Every Consumer Tier:** Blackwell `NVFP4+MXFP6` with bit-exact BF16 `lm_head` (`32 GB`), zero-spill multi-arch `sm_80..120` GGUF/IQ (`12–48 GB`, up to `Q8_0`), and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
+- **One Repo, Every Consumer Tier:** Blackwell `NVFP4+MXFP6` with bit-exact BF16 `lm_head` (`32 GB`), **4-bit `Unsloth UD-IQ4_XS`** default on `24–48 GB` cards (`100%` experts in 24 GB VRAM, `95.1%` HE-164 @ `560 tok/s` on RTX 3090), zero-spill calibrated `GSQ-RCO-IQ3_XXS` on `12–16 GB` GPUs, and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
 - **Up to `1M` Context on a Single Card:** Native **QSA Top-2048 Sparse Attention** keeps `30/40` Gated DeltaNet layers fixed-state in FP32 and compresses the `10` KV layers (`BF16` / `FP8` / `INT8` / `INT4`) with 100% 50%-depth Needle-in-a-Haystack retrieval.
 - **Built for Daily Local Coding:** `<1s` warm background daemon, localhost-only by default, persistent Bearer auth + Tailscale QR for mobile PWA, and non-destructive setup for OpenCode, Claude Code, Codex CLI, Pi, Hermes, and Cline.
 
@@ -84,6 +84,7 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 | **RTX 5070 Ti** | 16 GB | `IQ3_XXS` | 152 | **617** | 770 | 6,725 | **4.1×** | 92.1% |
 | **RTX 4080** | 16 GB | `IQ3_XXS` | 151 | **615** | 780 | 6,974 | **5.5×\*** | 89.6% |
 | **RTX 3090** | 24 GB | `IQ3_XXS` | 162 | **564** | 1,042 | 5,444 | **4.3×** | 90.9% |
+| **RTX 3090** *(4-bit default)* | 24 GB | `UD-IQ4_XS` | 153 | **560** | 667 | 2,872 | **4.3×** | **95.1%** |
 | **RTX 5060 Ti** | 16 GB | `IQ3_XXS` | 106 | **402** | 490 | 3,543 | **4.2×** | 89.0% |
 | **RTX 3080 Ti** | 12 GB | `IQ3_XXS` | 114 | **307** | 364 | 1,421 | **30.7×** | 91.5% |
 | **RTX 5070** | 12 GB | `IQ3_XXS` | 65 | **221** | 274 | 1,219 | **7.0×** | 92.7% |
@@ -136,7 +137,7 @@ qwen4 connect <tool> --write --check   # preview without --write; verify live en
 | **Codex CLI** | `/v1/responses` | Non-clobbering `[profiles.qwen4_fast]` in `~/.codex/config.toml` |
 | **Pi** | `/v1/chat/completions` | `~/.pi/agent/models.json` (`qwen4_fast` provider) |
 | **Hermes** | `/v1/chat/completions` | `~/.hermes/config.yaml` (`model:` block, `.bak` backup) |
-| **Cline / Cursor / Any Client** | `/v1` or `/v1/messages` | Base URL `http://127.0.0.1:8080/v1`, key `local`, model `qwen4-35b-a3b` |
+| **Cline / Cherry Studio / Open WebUI / Chatbox** | `/v1` or `/v1/messages` | Base URL `http://127.0.0.1:8080/v1`, key `local`, model `qwen4-35b-a3b` |
 
 <details>
 <summary><b>Auto-Generated <code>opencode.json</code> &amp; Mobile PWA Example</b></summary>
@@ -155,7 +156,7 @@ qwen4 connect <tool> --write --check   # preview without --write; verify live en
           "name": "Qwen4-35B-A3B (qwen4_fast)",
           "reasoning": true,
           "tool_call": true,
-          "limit": { "context": 65536, "output": 16384 }
+          "limit": { "context": 65536, "output": 32768 }
         }
       }
     }
@@ -171,15 +172,17 @@ Run `qwen4 --phone` for an authenticated Tailscale/LAN URL + terminal QR code (A
 
 ## Hardware
 
-All pre-packed weights (`nvfp4/`, `iq3_xxs/`, `tokenizer-compat/`) live in one Apache-2.0 repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)**. `qwen4_fast_iq` also natively supports higher-precision GGUFs (**`IQ4_XS`, `Q4_K`, `Q6_K`, `Q8_0`**) via `tools/pack_gguf_iq.py`.
+All pre-packed weights (`nvfp4/`, `ud_iq4_xs/`, `iq3_xxs/`, `tokenizer-compat/`) live in one Apache-2.0 repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)**. On 24–48 GB cards, `qwen4_fast_iq` defaults to **4-bit `Unsloth UD-IQ4_XS`** (Apache-2.0 static weights packed losslessly into `.q4iq` running 100% on our native CUDA kernels — zero Unsloth runtime) and also supports `Q4_K`, `Q6_K`, and `Q8_0` via `tools/pack_gguf_iq.py`.
 
 | Memory Tier | Example Hardware | Track & Engine | Disk | Default KV & Max Context |
 |---|---|---|---:|---|
 | **32 GB+ Blackwell** | RTX 5090, RTX PRO 4500 | `nvfp4/` (`qwen4_fast`) | ~45 GB | `--fp6` *(or `--fp4`)* · `64K` BF16 / `512K` FP8 / **`1M`** INT4 |
-| **24–48 GB NVIDIA** | RTX 3090, 4090, A6000, L40S | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `64K` BF16 / `512K` INT8 / **`1M`** INT4 · 100% experts in VRAM |
+| **24–48 GB NVIDIA** | RTX 3090, 4090, A6000, L40S | `ud_iq4_xs/` (`qwen4_fast_iq`, 4-bit default) | ~32 GB | `64K` INT8 (24 GB: `22.0 GiB`, 100% VRAM) / BF16 (48 GB) · `--track iq3_xxs` opt. |
 | **16 GB NVIDIA** | RTX 5080, 5070 Ti, 4080, 4070 Ti S, 5060 Ti, 2000 Ada | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `64K` INT8 / **`256K`** INT4 · 100% experts in VRAM (`14.3 GiB`) |
 | **12 GB NVIDIA** | RTX 3060, 3080 Ti, 4070 Ti, 5070 *(32 GB RAM rec.)* | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `64K` INT8 / **`256K`** INT4 · 77% hot experts in VRAM (`11.6 GiB`) |
 | **Apple Silicon 16 GB+** | M2 Pro 16 GB → M4 Ultra (`Metal 3.1`) | `iq3_xxs/` (`qwen4_fast_metal`) | ~27 GB | `16K` INT8 (16 GB) / `64K` INT8–BF16 (24 GB+) · NVMe PLE + LRU |
+
+> **Honest note on 8 GB GPUs:** `Qwen4-35B-A3B` packs `14–19 GiB` of MoE weights plus a `10.73 GiB` PLE n-gram table. On 8 GB VRAM, over half the experts must stream over PCIe from CPU RAM, cutting speeds dramatically — we recommend **12 GB+ NVIDIA VRAM (+ 32 GB host RAM)** or **16 GB+ Apple Silicon** for fast local decode.
 
 ---
 

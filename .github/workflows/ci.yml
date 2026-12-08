@@ -79,6 +79,7 @@ jobs:
           assert dw._fmt_eta(65) == "01m 05s"
           assert dw._fmt_eta(3665) == "1h 01m 05s"
           assert "nvfp4/qwen4_gpu.q4b" in dw._track_core_markers("nvfp4")
+          assert "ud_iq4_xs/qwen4_ud_iq4xs.q4iq" in dw._track_core_markers("ud_iq4_xs")
           assert "iq3_xxs/qwen4_iq.q4iq" in dw._track_core_markers("iq3_xxs")
 
           with tempfile.TemporaryDirectory() as td:

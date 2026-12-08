@@ -64,6 +64,13 @@ def _default_shared_models_dir() -> Path:
 def _track_core_markers(track: str) -> List[str]:
     if track == "nvfp4":
         return ["nvfp4/qwen4_gpu.q4b", "nvfp4/dflash2.q4b", "tokenizer-compat/tokenizer.json"]
+    if track == "ud_iq4_xs":
+        return [
+            "ud_iq4_xs/qwen4_ud_iq4xs.q4iq",
+            "iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+            "iq3_xxs/dflash2_q4.q4iq",
+            "tokenizer-compat/tokenizer.json",
+        ]
     return [
         "iq3_xxs/qwen4_iq.q4iq",
         "iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
@@ -210,7 +217,15 @@ def _hf_base() -> str:
 
 def fetch_remote_file_list(repo_id: str, track: str) -> List[Tuple[str, int]]:
     """Query Hugging Face tree/model API for exact relative paths and byte sizes."""
-    patterns = [f"{track}/*", "tokenizer-compat/*"]
+    if track == "ud_iq4_xs":
+        patterns = [
+            "ud_iq4_xs/*",
+            "iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+            "iq3_xxs/dflash2_q4.q4iq",
+            "tokenizer-compat/*",
+        ]
+    else:
+        patterns = [f"{track}/*", "tokenizer-compat/*"]
     hf_base = _hf_base()
     api_url = f"{hf_base}/api/models/{repo_id}?blobs=true"
     req = urllib.request.Request(api_url, headers=_hf_headers())
@@ -644,7 +659,7 @@ def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description="Shared-cache aggregate-ETA weight downloader for qwen4_fast")
     ap.add_argument("--repo", default=os.environ.get("QWEN4_HF_REPO", DEFAULT_REPO))
-    ap.add_argument("--track", choices=["nvfp4", "iq3_xxs"], required=True)
+    ap.add_argument("--track", choices=["nvfp4", "ud_iq4_xs", "iq3_xxs"], required=True)
     ap.add_argument("--models-dir", default=None, help="Override models directory (default: auto-reuse or ~/.qwen4_fast/models)")
     ap.add_argument("--workers", type=int, default=8, help="Parallel byte-range streams for fallback HTTP downloads (default: 8)")
     ap.add_argument("--resolve-only", action="store_true", help="Print resolved models_dir and cache status JSON, then exit")

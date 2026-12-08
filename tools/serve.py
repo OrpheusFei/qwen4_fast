@@ -263,15 +263,20 @@ def build_default_engine_cmd(
 
     if track == "auto":
         nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
+        ud_iq4_weights = models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"
         iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
         if cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
             track = "nvfp4"
+        elif vram_mb >= 22000 and iq_bin.exists() and ud_iq4_weights.exists():
+            track = "ud_iq4_xs"
         elif iq_bin.exists() and iq_weights.exists():
             track = "iq3_xxs"
+        elif iq_bin.exists() and ud_iq4_weights.exists():
+            track = "ud_iq4_xs"
         elif nvfp4_bin.exists() and nvfp4_weights.exists():
             track = "nvfp4"
         else:
-            track = "iq3_xxs"
+            track = "ud_iq4_xs" if vram_mb >= 22000 else "iq3_xxs"
 
     if track == "nvfp4":
         binary = nvfp4_bin
@@ -295,17 +300,26 @@ def build_default_engine_cmd(
     binary = iq_bin
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
+    is_ud_iq4 = (track == "ud_iq4_xs")
     seq = max_seq or 65536
     if kv_mode:
         kv = kv_mode
+    elif is_ud_iq4:
+        # 4-bit UD-IQ4_XS fits 100% of 10,240 experts in 24 GB VRAM (22.01 / 23.58 GiB) with INT8 KV!
+        kv = "bf16" if vram_mb >= 32000 else "int8"
     elif vram_mb >= 22000:
         kv = "bf16"
     else:
         kv = "int8"
 
+    model_path = (
+        models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"
+        if is_ud_iq4
+        else models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
+    )
     cmd = [
         str(binary),
-        "--model", str(models_dir / "iq3_xxs" / "qwen4_iq.q4iq"),
+        "--model", str(model_path),
         "--ple-gguf", str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
         "--dflash", str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
         "--max-seq", str(seq),
@@ -313,7 +327,7 @@ def build_default_engine_cmd(
         "--serve-stdin",
     ]
     prof = expert_profile
-    if not prof and 0 < vram_mb < 15000:
+    if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
         cand_b = models_dir / "iq3_xxs" / "expert_profile_q4ep.bin"
         if cand_a.exists():
@@ -322,7 +336,7 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
-    desc = f"iq3_xxs (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+    desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     return cmd, desc
 
 
@@ -2373,7 +2387,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
-    ap.add_argument("--track", choices=["auto", "nvfp4", "iq3_xxs", "metal"], default="auto", help="Weight track")
+    ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto", help="Weight track")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
@@ -2398,15 +2412,27 @@ def main() -> None:
     if args.models_dir:
         models_dir = Path(os.path.expanduser(args.models_dir)).resolve()
     else:
-        cand_track = "iq3_xxs" if args.track in ("metal", "iq3_xxs") else ("nvfp4" if args.track == "nvfp4" else "iq3_xxs")
-        if args.track == "auto" and sys.platform != "darwin":
-            _, vm, cm = detect_nvidia_gpu()
-            if cm >= 12 and vm >= 28000:
-                cand_track = "nvfp4"
+        if args.track in ("nvfp4", "ud_iq4_xs", "iq3_xxs"):
+            cand_tracks = [args.track]
+        elif args.track == "metal":
+            cand_tracks = ["iq3_xxs"]
+        else:
+            cand_tracks = ["iq3_xxs"]
+            if sys.platform != "darwin":
+                _, vm, cm = detect_nvidia_gpu()
+                if cm >= 12 and vm >= 28000:
+                    cand_tracks = ["nvfp4", "ud_iq4_xs", "iq3_xxs"]
+                elif vm >= 22000:
+                    cand_tracks = ["ud_iq4_xs", "iq3_xxs"]
         models_dir = (repo_root / "models").resolve()
-        for c in (Path.home() / ".qwen4_fast" / "models", repo_root / "models", Path.home() / "qwen4_fast" / "models"):
-            if (c / cand_track).exists() and (c / "tokenizer-compat" / "tokenizer.json").exists():
-                models_dir = c.resolve()
+        found = False
+        for ct in cand_tracks:
+            for c in (Path.home() / ".qwen4_fast" / "models", repo_root / "models", Path.home() / "qwen4_fast" / "models"):
+                if (c / ct).exists() and (c / "tokenizer-compat" / "tokenizer.json").exists():
+                    models_dir = c.resolve()
+                    found = True
+                    break
+            if found:
                 break
 
     tok_dir = Path(args.tokenizer) if args.tokenizer else (models_dir / "tokenizer-compat")
@@ -2437,7 +2463,8 @@ def main() -> None:
             pass
     eff_track = args.track
     if eff_track == "auto":
-        eff_track = "metal" if "metal" in backend_desc.lower() else ("nvfp4" if "nvfp4" in backend_desc.lower() else "iq3_xxs")
+        bd = backend_desc.lower()
+        eff_track = "metal" if "metal" in bd else ("nvfp4" if "nvfp4" in bd else ("ud_iq4_xs" if "ud_iq4_xs" in bd else "iq3_xxs"))
 
     # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
     class _ReuseHTTPServer(ThreadingHTTPServer):

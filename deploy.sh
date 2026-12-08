@@ -65,7 +65,7 @@ Usage: bash deploy.sh [options]
   --project <name>        Create/open project folder (sibling ../<name> or absolute path)
   --phone / --lan         Enable Tailscale/LAN phone access with Bearer token + terminal QR code
   --models-dir <dir>      Override shared weight cache (default: auto-reuse or ~/.qwen4_fast/models)
-  --track <t>             auto|nvfp4|iq3_xxs
+  --track <t>             auto|nvfp4|ud_iq4_xs|iq3_xxs
   --fp6 | --fp4           Blackwell precision preset (default: --fp6)
   --bench                 Run full 0-diff parity + step profile benchmark
   --skip-run              Install binary & weights only
@@ -398,12 +398,15 @@ PY
   fi
   echo "  Device : ${GPU_NAME} (${VRAM_MB} MiB VRAM · sm_${SM_NUM})"
   if (( VRAM_MB < 11000 )); then
-    echo "ERROR: Qwen4-35B-A3B requires at least 12 GB VRAM (detected ${VRAM_MB} MiB on ${GPU_NAME})." >&2
+    echo "ERROR: Qwen4-35B-A3B requires at least 12 GB NVIDIA VRAM (detected ${VRAM_MB} MiB on ${GPU_NAME})." >&2
+    echo "       8 GB GPUs force >50% of MoE experts to stream over PCIe from system RAM and are not a fast tier." >&2
     exit 1
   fi
   if [[ "$TRACK" == "auto" ]]; then
     if (( CC_MAJOR >= 12 && VRAM_MB >= 28000 )); then
       TRACK="nvfp4"
+    elif (( VRAM_MB >= 22000 )); then
+      TRACK="ud_iq4_xs"
     else
       TRACK="iq3_xxs"
     fi
@@ -650,18 +653,28 @@ if (( SKIP_RUN == 0 || RUN_BENCH == 1 )); then
       --ple-dir "${MODELS_DIR}/nvfp4/ple_fp8"
   else
     EXTRA_ARGS=()
-    if (( VRAM_MB >= 22000 )); then
-      KV_MODE="bf16"
-    elif (( VRAM_MB >= 15000 )); then
-      KV_MODE="int8"
+    if [[ "${TRACK}" == "ud_iq4_xs" ]]; then
+      MODEL_FILE="${MODELS_DIR}/ud_iq4_xs/qwen4_ud_iq4xs.q4iq"
+      if (( VRAM_MB >= 32000 )); then
+        KV_MODE="bf16"
+      else
+        KV_MODE="int8"
+      fi
     else
-      KV_MODE="int8"
-      EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
-      echo "  12 GB tier detected: enabling hot-VRAM expert profile (11.63 GiB VRAM)."
+      MODEL_FILE="${MODELS_DIR}/iq3_xxs/qwen4_iq.q4iq"
+      if (( VRAM_MB >= 22000 )); then
+        KV_MODE="bf16"
+      elif (( VRAM_MB >= 15000 )); then
+        KV_MODE="int8"
+      else
+        KV_MODE="int8"
+        EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
+        echo "  12 GB tier detected: enabling hot-VRAM expert profile (11.63 GiB VRAM)."
+      fi
     fi
     "${PY_BIN}" tools/bench_iq_3090_4070.py \
       --bin ./qwen4_fast_iq \
-      --model "${MODELS_DIR}/iq3_xxs/qwen4_iq.q4iq" \
+      --model "${MODEL_FILE}" \
       --ple-gguf "${MODELS_DIR}/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
       --dflash "${MODELS_DIR}/iq3_xxs/dflash2_q4.q4iq" \
       --tokenizer "${MODELS_DIR}/tokenizer-compat" \
