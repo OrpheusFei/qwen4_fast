@@ -1089,6 +1089,7 @@ def make_handler(ctx: ServerContext):
                 })
                 return
 
+            max_tokens = min(max_tokens, max(1, ctx.max_seq - prompt_tok_count - 16))
             sampling = ctx.extract_sampling(body, starts_in_think=starts_in_think)
             req_mode = ctx.extract_mode(body)
             if stream:
@@ -2133,7 +2134,7 @@ def main() -> None:
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
-    ap.add_argument("--max-tokens", type=int, default=16384, help="Default max_tokens when omitted by client")
+    ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
     ap.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Served OpenAI model ID")
     ap.add_argument("--api-key", default=os.environ.get("QWEN4_API_KEY", ""), help="Optional Bearer token enforced on non-loopback requests")
     ap.add_argument("--auto-port", action="store_true", help="Auto-pick next free port if --port is occupied")
