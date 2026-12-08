@@ -55,12 +55,13 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 </p>
 
 <p align="center">
-  <img src="assets/qwen4_fast_chat_ui_demo.gif" alt="qwen4_fast Built-in Local Browser Chat UI — 1.0x real-time on 1x RTX 3090 (275.3 tok/s)" width="100%" />
+  <img src="assets/qwen4_fast_opencode_demo.gif" alt="1-Line Install to Live OpenCode on 1x RTX 3090 (5,155 tok @ 274.4 tok/s, 4.04x accept)" width="100%" />
 </p>
 
 <details>
-<summary><b>More 1.0× real-time demos (Chat UI HD video, RTX 3090 animated SVG &amp; RTX 5090 <code>--fp6</code> thinking)</b></summary>
+<summary><b>More 1.0× real-time demos (Local Chat UI, HD OpenCode video, RTX 3090 SVG &amp; RTX 5090 <code>--fp6</code> thinking)</b></summary>
 
+- **1-Line Install → Live OpenCode (`1× RTX 3090`, `5,155` tok @ `274.4 tok/s`, `4.04×` accept):** [`assets/qwen4_fast_opencode_demo.mp4`](assets/qwen4_fast_opencode_demo.mp4) · [`assets/qwen4_fast_opencode_demo.gif`](assets/qwen4_fast_opencode_demo.gif)
 - **Built-in Local Chat UI (`1× RTX 3090`, `275.3 tok/s`, `3.77×` accept, `225 ms` TTFT):** [`assets/qwen4_fast_chat_ui_demo.mp4`](assets/qwen4_fast_chat_ui_demo.mp4) · [`assets/qwen4_fast_chat_ui_demo.gif`](assets/qwen4_fast_chat_ui_demo.gif)
 - **RTX 3090 (`24 GB`, `IQ3_XXS`, Thinking ON, `243.9 tok/s`, `7,214` tok):** [`assets/pelican_beach_animated_rtx3090.gif`](assets/pelican_beach_animated_rtx3090.gif)
 - **RTX 5090 (`32 GB`, `--fp6 --kv bf16`, Thinking ON, `767.5 tok/s`, `9,379` tok):** [`assets/pelican_bike_fp6_think_demo.gif`](assets/pelican_bike_fp6_think_demo.gif)
