@@ -3528,6 +3528,7 @@ struct Qwen4Engine {
 
         auto profile_B = [&](auto tag_B, int B, const char* label) {
             using TagB = decltype(tag_B);
+            constexpr int BT = TagB::value;
             const auto& gdn_l = layers[0];
             const auto& qsa_l = layers[3];
             set_pos_async(64);

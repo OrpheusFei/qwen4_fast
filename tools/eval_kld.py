@@ -16,7 +16,7 @@ import math
 import struct
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import numpy as np
 
@@ -119,34 +119,72 @@ def cmd_build_corpus(args):
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
-    # Also append real GPQA + LCB prompts for broad coverage (~2,500-4,000 tokens total!)
-    seqs = list(CORPUS_SEQS)
-    if args.extra_datasets:
-        from huggingface_hub import hf_hub_download
-        import pyarrow.parquet as pq
-        gp = hf_hub_download("fingertap/GPQA-Diamond", "test/gpqa_diamond.parquet", repo_type="dataset")
-        tbl = pq.read_table(gp)
-        for i in range(4):
-            seqs.append((f"gpqa_{i}", f"<|im_start|>user\n{tbl['question'][i].as_py()}<|im_end|>\n<|im_start|>assistant\n"))
-        lp = hf_hub_download("livecodebench/code_generation_lite", "test6.jsonl", repo_type="dataset")
-        with open(lp, encoding="utf-8") as f:
-            for i in range(4):
-                row = json.loads(f.readline())
-                seqs.append((f"lcb_{row['question_id']}", f"<|im_start|>user\n{row['question_content'][:1800]}<|im_end|>\n<|im_start|>assistant\n"))
+    im_start_id = tok.convert_tokens_to_ids("<|im_start|>")
+    im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
+    asst_ids = tok.encode("assistant", add_special_tokens=False)
+    asst_tok_id = asst_ids[0] if asst_ids else 74455
 
+    # Track A: Assistant-response-only spans from multi-domain coding/agent/CUDA/science chats
+    # (masks OUT user/system prompt tokens where post-trained chat models had 0 SFT/RL loss!)
+    meta = []
     out_ids = Path(args.out_ids)
     out_meta = Path(args.out_ids).with_suffix(".meta.json")
     out_ids.parent.mkdir(parents=True, exist_ok=True)
-    meta = []
     total = 0
+
     with open(out_ids, "w", encoding="utf-8") as f:
-        for name, text in seqs:
+        for name, text in CORPUS_SEQS:
             ids = tok.encode(text, add_special_tokens=False)
+            # Mark positions i where ids[i] predicts ids[i+1] inside an assistant turn
+            eval_pos = []
+            in_asst = False
+            for i in range(len(ids) - 1):
+                if i >= 2 and ids[i - 2] == im_start_id and ids[i - 1] == asst_tok_id:
+                    in_asst = True
+                if ids[i] == im_end_id:
+                    in_asst = False
+                if in_asst:
+                    eval_pos.append(i)
             f.write(",".join(str(x) for x in ids) + "\n")
-            meta.append({"name": name, "n_tokens": len(ids), "ids": ids})
+            meta.append({
+                "name": name,
+                "track": "assistant_chat",
+                "n_tokens": len(ids),
+                "ids": ids,
+                "eval_positions": eval_pos,
+            })
             total += len(ids)
+
+        # Track B: Standard WikiText-2-raw test chunks (8 x 512 = 4,096 tokens, llama.cpp/Unsloth parity!)
+        if args.wikitext2:
+            from huggingface_hub import hf_hub_download
+            import pyarrow.parquet as pq
+            wp = hf_hub_download(
+                "Salesforce/wikitext",
+                "wikitext-2-raw-v1/test-00000-of-00001.parquet",
+                repo_type="dataset",
+            )
+            tbl = pq.read_table(wp)
+            text_all = "\n".join(p for p in tbl["text"].to_pylist() if p and p.strip())
+            wt_ids = tok.encode(text_all, add_special_tokens=False)
+            chunk_len = 512
+            n_chunks = min(args.wt_chunks, len(wt_ids) // chunk_len)
+            for ci in range(n_chunks):
+                chunk = wt_ids[ci * chunk_len : (ci + 1) * chunk_len]
+                f.write(",".join(str(x) for x in chunk) + "\n")
+                meta.append({
+                    "name": f"wikitext2_{ci}",
+                    "track": "wikitext2_raw",
+                    "n_tokens": len(chunk),
+                    "ids": chunk,
+                    "eval_positions": list(range(len(chunk) - 1)),
+                })
+                total += len(chunk)
+
     out_meta.write_text(json.dumps({"total_tokens": total, "sequences": meta}, indent=2) + "\n")
-    print(f"Built KLD corpus: {len(meta)} sequences, {total} total tokens -> {out_ids}")
+    asst_n = sum(len(s["eval_positions"]) for s in meta if s["track"] == "assistant_chat")
+    wt_n = sum(len(s["eval_positions"]) for s in meta if s["track"] == "wikitext2_raw")
+    print(f"Built KLD corpus: {len(meta)} seqs, {total} tokens (assistant_chat={asst_n}, wikitext2_raw={wt_n}) -> {out_ids}")
 
 
 def cmd_dump_bf16_ref(args):
@@ -201,26 +239,7 @@ def _read_q4lg_header(path: Path):
     return n_tok, vocab
 
 
-def cmd_compare(args):
-    meta = json.loads(Path(args.meta).read_text())
-    seqs = meta["sequences"]
-    ref_p = Path(args.ref)
-    n_ref, v_ref = _read_q4lg_header(ref_p)
-    ref_mm = np.memmap(ref_p, dtype=np.float16, mode="r", offset=16, shape=(n_ref, v_ref))
-
-    # Build target-token index array (predict token t+1 from position t within each sequence)
-    valid_pos: List[int] = []
-    target_tok: List[int] = []
-    off = 0
-    for s in seqs:
-        ids = s["ids"]
-        for i in range(len(ids) - 1):
-            valid_pos.append(off + i)
-            target_tok.append(ids[i + 1])
-        off += len(ids)
-    valid_pos_arr = np.array(valid_pos, dtype=np.int64)
-    target_tok_arr = np.array(target_tok, dtype=np.int64)
-
+def _eval_track(ref_mm, cand_mms, valid_pos_arr, target_tok_arr, track_name: str):
     # Compute BF16 reference perplexity once
     ref_nll = []
     for start in range(0, len(valid_pos_arr), 64):
@@ -232,16 +251,10 @@ def cmd_compare(args):
         log_p = p_logits - p_lse
         ref_nll.append(-log_p[np.arange(len(idx)), tgt])
     ref_ppl = float(np.exp(np.mean(np.concatenate(ref_nll))))
-    print(f"Reference BF16 ({ref_p.name}): {len(valid_pos_arr)} next-token positions | PPL = {ref_ppl:.4f}\n", flush=True)
+    print(f"\n=== Track: {track_name} ({len(valid_pos_arr)} evaluated positions | BF16 PPL = {ref_ppl:.4f}) ===", flush=True)
 
-    results = {"ref_path": str(ref_p), "n_positions": int(len(valid_pos_arr)), "ref_ppl": round(ref_ppl, 4), "quants": []}
-    for spec in args.cand:
-        label, path_str = spec.split("=", 1) if "=" in spec else (Path(spec).stem, spec)
-        cand_p = Path(path_str)
-        n_c, v_c = _read_q4lg_header(cand_p)
-        assert n_c == n_ref and v_c == v_ref, f"Shape mismatch {label}: ({n_c},{v_c}) vs ({n_ref},{v_ref})"
-        cand_mm = np.memmap(cand_p, dtype=np.float16, mode="r", offset=16, shape=(n_c, v_c))
-
+    out = {"track": track_name, "n_positions": int(len(valid_pos_arr)), "ref_ppl": round(ref_ppl, 4), "quants": []}
+    for label, cand_mm in cand_mms:
         kls = []
         nlls = []
         top1_eq = 0
@@ -259,7 +272,6 @@ def cmd_compare(args):
             q_max = q_l.max(axis=-1, keepdims=True)
             log_q = q_l - (q_max + np.log(np.exp(q_l - q_max).sum(axis=-1, keepdims=True)))
 
-            # Exact full-vocab KL(P_bf16 || P_quant) = sum_v P(v) * (log P(v) - log Q(v))
             kl_batch = np.maximum(0.0, np.sum(p_prob * (log_p - log_q), axis=-1))
             kls.append(kl_batch)
             nlls.append(-log_q[np.arange(len(idx)), tgt])
@@ -282,14 +294,60 @@ def cmd_compare(args):
             "top1_match_pct": round(100.0 * top1_eq / len(valid_pos_arr), 2),
             "top5_match_pct": round(100.0 * top5_eq / len(valid_pos_arr), 2),
         }
-        results["quants"].append(rec)
+        out["quants"].append(rec)
         print(
-            f"  {label:24s} | mean KLD = {rec['mean_kld']:.5f} (p99={rec['p99_kld']:.4f}) "
+            f"  {label:24s} | mean KLD = {rec['mean_kld']:.5f} (med={rec['median_kld']:.5f}, p99={rec['p99_kld']:.4f}) "
             f"| PPL = {rec['ppl']:.4f} ({rec['delta_ppl']:+.4f}) "
             f"| Top1 = {rec['top1_match_pct']:.2f}% | Top5 = {rec['top5_match_pct']:.2f}%",
             flush=True,
         )
+    return out
 
+
+def cmd_compare(args):
+    meta = json.loads(Path(args.meta).read_text())
+    seqs = meta["sequences"]
+    ref_p = Path(args.ref)
+    n_ref, v_ref = _read_q4lg_header(ref_p)
+    ref_mm = np.memmap(ref_p, dtype=np.float16, mode="r", offset=16, shape=(n_ref, v_ref))
+
+    cand_mms = []
+    for spec in args.cand:
+        label, path_str = spec.split("=", 1) if "=" in spec else (Path(spec).stem, spec)
+        cand_p = Path(path_str)
+        n_c, v_c = _read_q4lg_header(cand_p)
+        assert n_c == n_ref and v_c == v_ref, f"Shape mismatch {label}: ({n_c},{v_c}) vs ({n_ref},{v_ref})"
+        cand_mms.append((label, np.memmap(cand_p, dtype=np.float16, mode="r", offset=16, shape=(n_c, v_c))))
+
+    # Group evaluated next-token positions by track (plus overall masked)
+    by_track: Dict[str, Tuple[List[int], List[int]]] = {}
+    all_pos: List[int] = []
+    all_tgt: List[int] = []
+    off = 0
+    for s in seqs:
+        ids = s["ids"]
+        track = s.get("track", "all")
+        ep = s.get("eval_positions", list(range(len(ids) - 1)))
+        tp, tt = by_track.setdefault(track, ([], []))
+        for i in ep:
+            tp.append(off + i)
+            tt.append(ids[i + 1])
+            all_pos.append(off + i)
+            all_tgt.append(ids[i + 1])
+        off += len(ids)
+
+    tracks_out = {}
+    for tname, (tp, tt) in by_track.items():
+        if tp:
+            tracks_out[tname] = _eval_track(ref_mm, cand_mms, np.array(tp, np.int64), np.array(tt, np.int64), tname)
+    combined = _eval_track(ref_mm, cand_mms, np.array(all_pos, np.int64), np.array(all_tgt, np.int64), "combined_masked")
+
+    results = {
+        "ref_model": "Qwen/Qwen4-35B-A3B (uncompressed BF16)",
+        "vocab_size": int(v_ref),
+        "tracks": tracks_out,
+        "combined": combined,
+    }
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -304,7 +362,8 @@ def main():
     b = sub.add_parser("build-corpus")
     b.add_argument("--tokenizer", required=True)
     b.add_argument("--out-ids", required=True)
-    b.add_argument("--extra-datasets", action="store_true")
+    b.add_argument("--wikitext2", action="store_true")
+    b.add_argument("--wt-chunks", type=int, default=8)
 
     d = sub.add_parser("dump-bf16-ref")
     d.add_argument("--model", default="Qwen/Qwen4-35B-A3B")
