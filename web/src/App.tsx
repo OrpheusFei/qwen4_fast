@@ -1,14 +1,31 @@
-import React, { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import rawData from './data/benchmarks.json';
 import { BenchmarkDataset, GpuBenchmark } from './types';
 
 const data = rawData as BenchmarkDataset;
 
-type FilterKey = 'all' | 'consumer' | '12gb' | '16gb' | '24gb+' | 'workstation' | 'apple_silicon';
-type SortKey = 'avgOut' | 'peakOut' | 'rawT1' | 'prefill' | 'speedupAvg' | 'vramGb';
+type CategoryKey = GpuBenchmark['category'];
 
-function fmt(n: number | null | undefined): string {
+interface GpuGroup {
+  shortName: string;
+  category: CategoryKey;
+  vramLabel: string;
+  variants: GpuBenchmark[];
+  best: GpuBenchmark;
+}
+
+const CATEGORY_LABELS: Record<CategoryKey, string> = {
+  consumer: 'Home',
+  workstation: 'Workstation',
+  apple_silicon: 'Apple Silicon',
+};
+
+const CATEGORY_ORDER: CategoryKey[] = ['consumer', 'workstation', 'apple_silicon'];
+
+function fmtTps(n: number | null | undefined): string {
   if (n === null || n === undefined) return '—';
+  if (n < 5) return n.toFixed(2);
+  if (n < 10) return n.toFixed(1);
   return Math.round(n).toLocaleString('en-US');
 }
 
@@ -17,129 +34,137 @@ function fmtMult(n: number | null | undefined): string {
   return `${n.toFixed(1)}×`;
 }
 
-function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+function fmtExperts(raw: string): string {
+  if (raw === '100% VRAM') return '100% experts in VRAM';
+  if (raw.includes('VRAM') && !raw.toLowerCase().includes('expert')) {
+    return raw.replace('VRAM', 'experts in VRAM');
+  }
+  return raw;
+}
+
+function fmtSpeedRef(raw: string): string {
+  return raw.includes('Claude') ? raw : raw.replace('Sonnet', 'Claude Sonnet');
+}
+
+function fmtQuantShort(raw: string): string {
+  return raw.split(' ')[0];
+}
+
+function fmtMaxCtxShort(gpu: GpuBenchmark): string {
+  return gpu.vramGb >= 24 ? 'Up to 1M ctx' : 'Up to 256K ctx';
+}
+
+function fmtMaxCtxDetail(gpu: GpuBenchmark): string {
+  if (gpu.track === 'nvfp4') return '1M (64K BF16 · 512K FP8 · 1M INT4)';
+  if (gpu.vramGb >= 24) return '1M (64K BF16 · 1M INT4)';
+  return 'Up to 256K';
+}
+
+function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    navigator.clipboard?.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
+
   return (
     <button
-      className="copy-btn"
-      onClick={() => {
-        navigator.clipboard?.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1600);
-      }}
+      type="button"
+      className={`copy-btn ${copied ? 'copied' : ''}`}
+      onClick={handleCopy}
     >
-      {copied ? 'Copied' : label}
+      {copied ? 'Copied' : 'Copy'}
     </button>
   );
 }
 
-function BarPair({
-  title,
-  note,
-  oursVal,
-  baseVal,
-  baseLabel,
-  unit = 'tok/s',
-}: {
-  title: string;
-  note: string;
-  oursVal: number;
-  baseVal: number | null;
-  baseLabel: string;
-  unit?: string;
-}) {
-  const maxVal = Math.max(oursVal, baseVal ?? 0, 1);
-  const oursPct = Math.max(4, Math.min(100, (oursVal / maxVal) * 100));
-  const basePct = baseVal !== null ? Math.max(3, Math.min(100, (baseVal / maxVal) * 100)) : 0;
-  const mult = baseVal && baseVal > 0 ? oursVal / baseVal : null;
-
-  return (
-    <div>
-      <div className="bar-group-head">
-        <span className="bar-group-title">{title}</span>
-        <span className="bar-group-note">
-          {note}
-          {mult ? ` · ${mult.toFixed(1)}× vs llama.cpp` : ''}
-        </span>
-      </div>
-      <div className="bar-row">
-        <span className="bar-engine ours">qwen4_fast</span>
-        <div className="bar-track">
-          <div className="bar-fill ours" style={{ width: `${oursPct}%` }} />
-        </div>
-        <span className="bar-num ours mono">
-          {fmt(oursVal)} {unit}
-        </span>
-      </div>
-      {baseVal !== null && (
-        <div className="bar-row">
-          <span className="bar-engine">{baseLabel}</span>
-          <div className="bar-track">
-            <div className="bar-fill base" style={{ width: `${basePct}%` }} />
-          </div>
-          <span className="bar-num base mono">
-            {fmt(baseVal)} {unit}
-          </span>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export default function App() {
-  const [filter, setFilter] = useState<FilterKey>('all');
-  const [sortKey, setSortKey] = useState<SortKey>('avgOut');
-  const [sortAsc, setSortAsc] = useState(false);
-  const [selectedId, setSelectedId] = useState<string>(data.gpus[0]?.id ?? '');
+  const spotlightRef = useRef<HTMLDivElement>(null);
 
-  const filteredGpus = useMemo(() => {
-    const list = data.gpus.filter((g) => {
-      if (filter === 'all') return true;
-      if (filter === 'consumer') return g.category === 'consumer';
-      if (filter === 'workstation') return g.category === 'workstation';
-      if (filter === 'apple_silicon') return g.category === 'apple_silicon';
-      if (filter === '12gb') return g.vramTier === '12gb';
-      if (filter === '16gb') return g.vramTier === '16gb';
-      if (filter === '24gb+') return g.vramTier === '24gb' || g.vramTier === '32gb+';
-      return true;
-    });
-    return [...list].sort((a, b) => {
-      const av = (a[sortKey] ?? -1) as number;
-      const bv = (b[sortKey] ?? -1) as number;
-      return sortAsc ? av - bv : bv - av;
-    });
-  }, [filter, sortKey, sortAsc]);
+  const { groupsByCategory, availableCategories, uniqueGpuCount, maxAvgOut } = useMemo(() => {
+    const byCat: Record<CategoryKey, GpuGroup[]> = {
+      consumer: [],
+      workstation: [],
+      apple_silicon: [],
+    };
 
-  const selected: GpuBenchmark = useMemo(() => {
-    return (
-      filteredGpus.find((g) => g.id === selectedId) ??
-      data.gpus.find((g) => g.id === selectedId) ??
-      filteredGpus[0] ??
-      data.gpus[0]
-    );
-  }, [filteredGpus, selectedId]);
+    for (const cat of CATEGORY_ORDER) {
+      const catItems = data.gpus.filter((g) => g.category === cat);
+      const map = new Map<string, GpuBenchmark[]>();
+      for (const item of catItems) {
+        const list = map.get(item.shortName) ?? [];
+        list.push(item);
+        map.set(item.shortName, list);
+      }
 
-  const stats = useMemo(() => {
-    const uniqueHw = new Set(data.gpus.map((g) => g.shortName)).size;
-    const topAvg = Math.max(...data.gpus.map((g) => g.avgOut));
-    const topPeak = Math.max(...data.gpus.map((g) => g.peakOut));
-    const fullGpuMults = data.gpus
-      .filter((g) => g.llamacpp?.ngl === 99 && g.speedupAvg !== null && g.id !== 'rtx4080')
-      .map((g) => g.speedupAvg as number);
-    const minFull = fullGpuMults.length ? Math.min(...fullGpuMults) : 4.0;
-    const maxFull = fullGpuMults.length ? Math.max(...fullGpuMults) : 6.5;
-    return { uniqueHw, topAvg, topPeak, minFull, maxFull };
+      const groups: GpuGroup[] = Array.from(map.entries()).map(([shortName, variants]) => {
+        const sorted = [...variants].sort((a, b) => b.avgOut - a.avgOut);
+        return {
+          shortName,
+          category: cat,
+          vramLabel: sorted[0].vramLabel,
+          variants: sorted,
+          best: sorted[0],
+        };
+      });
+
+      groups.sort((a, b) => b.best.avgOut - a.best.avgOut);
+      byCat[cat] = groups;
+    }
+
+    const categories = CATEGORY_ORDER.filter((cat) => byCat[cat].length > 0);
+    const totalUnique = categories.reduce((sum, cat) => sum + byCat[cat].length, 0);
+    const topAvg = Math.max(...data.gpus.map((g) => g.avgOut), 1);
+
+    return {
+      groupsByCategory: byCat,
+      availableCategories: categories,
+      uniqueGpuCount: totalUnique,
+      maxAvgOut: topAvg,
+    };
   }, []);
 
-  const handleSort = (key: SortKey) => {
-    if (sortKey === key) setSortAsc(!sortAsc);
-    else {
-      setSortKey(key);
-      setSortAsc(false);
+  const [category, setCategory] = useState<CategoryKey>(availableCategories[0] ?? 'consumer');
+  const [selectedId, setSelectedId] = useState<string>(
+    groupsByCategory[availableCategories[0] ?? 'consumer']?.[0]?.best.id ?? data.gpus[0]?.id ?? ''
+  );
+
+  const activeGroups = groupsByCategory[category] ?? [];
+
+  const selectedGroup: GpuGroup | undefined = useMemo(() => {
+    return (
+      activeGroups.find((grp) => grp.variants.some((v) => v.id === selectedId)) ?? activeGroups[0]
+    );
+  }, [activeGroups, selectedId]);
+
+  const selected: GpuBenchmark | undefined = useMemo(() => {
+    if (!selectedGroup) return data.gpus[0];
+    return selectedGroup.variants.find((v) => v.id === selectedId) ?? selectedGroup.best;
+  }, [selectedGroup, selectedId]);
+
+  const handleCategoryChange = (next: CategoryKey) => {
+    setCategory(next);
+    const first = groupsByCategory[next]?.[0]?.best;
+    if (first) setSelectedId(first.id);
+  };
+
+  const handleSelectGroup = (group: GpuGroup) => {
+    if (!group.variants.some((v) => v.id === selected?.id)) {
+      setSelectedId(group.best.id);
+    }
+    const el = spotlightRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 16) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     }
   };
 
-  const quickstartCmd = `git clone ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh`;
+  const installCmd = `git clone ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh`;
+
   const opencodeSnippet = `{
   "$schema": "https://opencode.ai/config.json",
   "provider": {
@@ -154,372 +179,352 @@ export default function App() {
   }
 }`;
 
+  const h2hMax = selected
+    ? Math.max(selected.avgOut, selected.llamacpp?.tg256 ?? 0, 1)
+    : 1;
+
   return (
     <div>
-      <header className="nav">
-        <div className="container nav-inner">
-          <div className="brand">
-            <span className="brand-dot" />
-            <span className="mono">qwen4_fast</span>
-            <span className="pill emerald">Apache-2.0</span>
-            <span className="pill">0-Diff Verified</span>
-          </div>
-          <div className="nav-links">
-            <a className="btn" href={data.repoUrl} target="_blank" rel="noreferrer">
+      <header className="topbar">
+        <div className="container topbar-inner">
+          <a href="#" className="brand mono">
+            qwen4_fast
+          </a>
+          <nav className="topnav" aria-label="Primary">
+            <a href={data.repoUrl} target="_blank" rel="noreferrer">
               GitHub
             </a>
-            <a className="btn primary" href={data.hfUrl} target="_blank" rel="noreferrer">
-              Hugging Face Weights
+            <a href={data.hfUrl} target="_blank" rel="noreferrer">
+              Weights
             </a>
-          </div>
+            <a href={data.macStatus.specUrl} target="_blank" rel="noreferrer">
+              Mac Spec
+            </a>
+          </nav>
         </div>
       </header>
 
       <main className="container">
-        {/* Hero */}
         <section className="hero">
-          <div className="hero-top">
-            <span className="pill emerald">Zero-Python C++17 / CUDA</span>
-            <span className="pill">Qwen4-35B-A3B + DFlash2</span>
-            <span className="pill">Single-HF 2-Line Deploy</span>
-          </div>
           <h1>
-            Run Qwen4-35B-A3B <span className="accent">4×–30× faster</span> on the GPU you already own.
+            Qwen4-35B-A3B on your GPU,{' '}
+            <span style={{ whiteSpace: 'nowrap' }}>4×–30×</span> faster than llama.cpp.
           </h1>
-          <p className="hero-sub">
-            Native CUDA inference engine with 100% bit-exact speculative decoding (0-diff vs greedy T=1).
-            Benchmarked head-to-head against stock upstream <span className="mono">llama.cpp</span> across{' '}
-            <strong>{stats.uniqueHw} real GPUs</strong> — from a 12 GB RTX 3060 to a 32 GB RTX 5090.
+          <p className="hero-lead">
+            Native C++/CUDA engine with bit-exact speculative decoding. Tested on {uniqueGpuCount}{' '}
+            real GPUs from a 12 GB RTX 3060 to a 32 GB RTX 5090.
           </p>
 
-          <div className="code-box" style={{ maxWidth: 680 }}>
-            <div className="code-head">
-              <span>2-Line Reproducible Deploy (auto-detects GPU &amp; downloads pre-packed HF weights)</span>
-              <CopyButton text={quickstartCmd} />
-            </div>
-            <pre className="code-pre">{quickstartCmd}</pre>
+          <div className="cmd-block">
+            <pre className="cmd-pre">{installCmd}</pre>
+            <CopyButton text={installCmd} />
           </div>
-
-          <div className="stats-grid">
-            <div className="stat-card">
-              <div className="stat-val mono">{stats.uniqueHw} GPUs</div>
-              <div className="stat-label">Real hardware measured (12 GB → 48 GB)</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-val emerald mono">{fmt(stats.topAvg)} tok/s</div>
-              <div className="stat-label">RTX 5090 HE-164 avg ({fmt(stats.topPeak)} peak)</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-val mono" style={{ color: 'var(--amber)' }}>
-                {stats.minFull.toFixed(1)}×–{stats.maxFull.toFixed(1)}×
-              </div>
-              <div className="stat-label">Faster vs llama.cpp (-ngl 99); 7×–30×+ on 12 GB</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-val mono">100% 0-Diff</div>
-              <div className="stat-label">Bit-exact greedy parity · 89%–93% HE-164</div>
-            </div>
-          </div>
+          <p className="cmd-caption">
+            Auto-detects VRAM, pulls pre-packed Apache-2.0 weights, builds &amp; verifies 0-diff
+            parity.
+          </p>
         </section>
 
-        {/* Interactive GPU Picker */}
-        <section className="section">
-          <div className="section-header">
-            <div>
-              <h2>Pick Your Hardware</h2>
-              <p>Click any measured GPU to inspect exact speedup vs stock llama.cpp, settings, and raw logs.</p>
-            </div>
-            <div className="tabs">
-              {(
-                [
-                  ['all', 'All'],
-                  ['consumer', 'Home GPUs'],
-                  ['12gb', '12 GB'],
-                  ['16gb', '16 GB'],
-                  ['24gb+', '24–32 GB+'],
-                  ['workstation', 'Workstation'],
-                ] as [FilterKey, string][]
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  className={`tab ${filter === k ? 'active' : ''}`}
-                  onClick={() => setFilter(k)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {selected && (
-            <div className="inspector">
-              <div className="gpu-list">
-                {filteredGpus.map((g) => (
+        <section className="gpu-section" aria-labelledby="gpu-heading">
+          <div className="section-bar">
+            <h2 id="gpu-heading" className="section-title">
+              Your GPU
+            </h2>
+            {availableCategories.length > 1 && (
+              <div className="cat-switch" role="tablist" aria-label="GPU category">
+                {availableCategories.map((cat) => (
                   <button
-                    key={g.id}
-                    className={`gpu-item ${selected.id === g.id ? 'selected' : ''}`}
-                    onClick={() => setSelectedId(g.id)}
+                    key={cat}
+                    type="button"
+                    role="tab"
+                    aria-selected={category === cat}
+                    className={`cat-tab ${category === cat ? 'active' : ''}`}
+                    onClick={() => handleCategoryChange(cat)}
                   >
-                    <div>
-                      <div className="gpu-item-name">{g.name}</div>
-                      <div className="gpu-item-sub mono">
-                        {g.vramLabel} · {g.quant}
-                      </div>
-                    </div>
-                    <div className="gpu-item-right mono">
-                      <div className="gpu-item-tps">{fmt(g.avgOut)} t/s</div>
-                      <div className="gpu-item-mult">
-                        {g.speedupAvg ? `${g.speedupAvg.toFixed(1)}×` : g.arch}
-                      </div>
-                    </div>
+                    {CATEGORY_LABELS[cat]}
+                    <span className="cat-count mono">{groupsByCategory[cat].length}</span>
                   </button>
                 ))}
               </div>
+            )}
+          </div>
 
-              <div className="detail-card">
-                <div className="detail-top">
-                  <div>
-                    <h3 className="detail-title">{selected.name}</h3>
-                    <div className="detail-meta">
-                      <span className="pill mono">{selected.vramLabel}</span>
-                      <span className="pill mono">{selected.arch}</span>
-                      <span className="pill emerald mono">{selected.quant}</span>
-                      <span className="pill mono">{selected.exactParity}</span>
-                      {selected.hePass1 && <span className="pill mono">HE-164 {selected.hePass1}</span>}
-                    </div>
+          {selected && selectedGroup && (
+            <div ref={spotlightRef} className="spotlight">
+              <div className="spotlight-head">
+                <h3 className="spotlight-name">{selected.shortName}</h3>
+                {selectedGroup.variants.length > 1 && (
+                  <div className="variant-switch" role="group" aria-label="Precision mode">
+                    {selectedGroup.variants.map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        className={`variant-btn mono ${selected.id === v.id ? 'active' : ''}`}
+                        aria-pressed={selected.id === v.id}
+                        onClick={() => setSelectedId(v.id)}
+                      >
+                        {fmtQuantShort(v.quant)}
+                      </button>
+                    ))}
                   </div>
-                  {selected.speedupAvg && (
-                    <div className="speedup-badge">
-                      <div className="big mono">{selected.speedupAvg.toFixed(1)}×</div>
-                      <div className="lbl">faster vs llama.cpp</div>
+                )}
+              </div>
+
+              <div className="spotlight-metric">
+                <span className="spotlight-tps mono">{fmtTps(selected.avgOut)}</span>
+                <span className="spotlight-unit mono">tok/s</span>
+              </div>
+
+              <p className="spotlight-sub">
+                {selected.speedupAvg !== null ? (
+                  <>
+                    <strong>{fmtMult(selected.speedupAvg)} faster</strong> than llama.cpp
+                    {' · '}
+                  </>
+                ) : selected.llamacpp && selected.speedupPrefill !== null ? (
+                  <>
+                    <strong>{fmtMult(selected.speedupPrefill)} faster prefill</strong> than
+                    llama.cpp{' · '}
+                  </>
+                ) : null}
+                {fmtSpeedRef(selected.speedSimilarTo)}
+              </p>
+
+              <div className="h2h">
+                <div className="h2h-row">
+                  <span className="h2h-label ours mono">qwen4_fast</span>
+                  <div className="h2h-track">
+                    <div
+                      className="h2h-fill ours"
+                      style={{ width: `${(selected.avgOut / h2hMax) * 100}%` }}
+                    />
+                  </div>
+                  <span className="h2h-val ours mono">{fmtTps(selected.avgOut)} tok/s</span>
+                </div>
+
+                {selected.llamacpp ? (
+                  <div className="h2h-row">
+                    <span className="h2h-label mono">
+                      llama.cpp{selected.llamacpp.ngl < 99 ? ` -ngl ${selected.llamacpp.ngl}` : ''}
+                    </span>
+                    <div className="h2h-track">
+                      {selected.llamacpp.tg256 !== null && (
+                        <div
+                          className="h2h-fill base"
+                          style={{ width: `${(selected.llamacpp.tg256 / h2hMax) * 100}%` }}
+                        />
+                      )}
+                    </div>
+                    <span
+                      className={`h2h-val mono ${selected.llamacpp.tg256 === null ? 'muted' : ''}`}
+                    >
+                      {selected.llamacpp.tg256 !== null
+                        ? `${fmtTps(selected.llamacpp.tg256)} tok/s`
+                        : '— (see note)'}
+                    </span>
+                  </div>
+                ) : (
+                  <p className="h2h-missing">No llama.cpp baseline recorded for this card.</p>
+                )}
+              </div>
+
+              <p className="spotlight-context">
+                {selected.vramLabel} · {fmtQuantShort(selected.quant)} · {fmtMaxCtxShort(selected)}{' '}
+                · {selected.benchSimilarTo} · {fmtExperts(selected.expertsResident)} ·{' '}
+                <a
+                  className="inline-link"
+                  href={`${data.repoUrl}/tree/main/${selected.logPath}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Raw logs ↗
+                </a>
+              </p>
+
+              {selected.notes && <p className="spotlight-note">{selected.notes}</p>}
+
+              <details className="specs-details">
+                <summary className="specs-summary">Technical specs</summary>
+                <dl className="specs-grid">
+                  <div className="spec-row">
+                    <dt>Raw decode (T=1)</dt>
+                    <dd className="mono">{fmtTps(selected.rawT1)} tok/s</dd>
+                  </div>
+                  <div className="spec-row">
+                    <dt>Peak output</dt>
+                    <dd className="mono">{fmtTps(selected.peakOut)} tok/s</dd>
+                  </div>
+                  <div className="spec-row">
+                    <dt>Prompt prefill</dt>
+                    <dd className="mono">{fmtTps(selected.prefill)} tok/s</dd>
+                  </div>
+                  <div className="spec-row wide">
+                    <dt>Max context</dt>
+                    <dd className="mono">{fmtMaxCtxDetail(selected)}</dd>
+                  </div>
+                  <div className="spec-row">
+                    <dt>VRAM used</dt>
+                    <dd className="mono">{selected.vramUsedGiB}</dd>
+                  </div>
+                  <div className="spec-row">
+                    <dt>Disk footprint</dt>
+                    <dd className="mono">~{selected.diskGb} GB</dd>
+                  </div>
+                  <div className="spec-row">
+                    <dt>Parity</dt>
+                    <dd className="mono">
+                      {selected.exactParity}
+                      {selected.hePass1 ? ` · HE ${selected.hePass1}` : ''}
+                    </dd>
+                  </div>
+                  <div className="spec-row">
+                    <dt>Architecture</dt>
+                    <dd className="mono">
+                      {selected.arch}
+                      {selected.powerW ? ` · ${selected.powerW}W` : ''}
+                    </dd>
+                  </div>
+                  <div className="spec-row">
+                    <dt>Settings</dt>
+                    <dd className="mono">{selected.settings}</dd>
+                  </div>
+                  {selected.llamacpp && (
+                    <div className="spec-row">
+                      <dt>llama.cpp (-ngl {selected.llamacpp.ngl})</dt>
+                      <dd className="mono">
+                        {selected.llamacpp.tg256 !== null
+                          ? `${fmtTps(selected.llamacpp.tg256)} tg`
+                          : 'tg N/A'}
+                        {selected.llamacpp.pp2048 !== null
+                          ? ` · ${fmtTps(selected.llamacpp.pp2048)} pp2K`
+                          : ''}
+                      </dd>
                     </div>
                   )}
-                </div>
-
-                <div className="bars">
-                  <BarPair
-                    title="Average Output (DFlash2)"
-                    note={selected.avgOutLabel}
-                    oursVal={selected.avgOut}
-                    baseVal={selected.llamacpp?.tg256 ?? null}
-                    baseLabel={`llama.cpp -ngl ${selected.llamacpp?.ngl ?? 99}`}
-                  />
-                  <BarPair
-                    title="Peak Output"
-                    note={selected.peakOutLabel}
-                    oursVal={selected.peakOut}
-                    baseVal={selected.llamacpp?.tg256 ?? null}
-                    baseLabel={`llama.cpp -ngl ${selected.llamacpp?.ngl ?? 99}`}
-                  />
-                  <BarPair
-                    title="Raw Decode (No Speculation, T=1)"
-                    note="Greedy T=1 baseline"
-                    oursVal={selected.rawT1}
-                    baseVal={selected.llamacpp?.tg256 ?? null}
-                    baseLabel={`llama.cpp -ngl ${selected.llamacpp?.ngl ?? 99}`}
-                  />
-                  <BarPair
-                    title="Prompt Prefill"
-                    note={selected.prefillLabel}
-                    oursVal={selected.prefill}
-                    baseVal={selected.llamacpp?.pp2048 ?? selected.llamacpp?.pp8192 ?? null}
-                    baseLabel={`llama.cpp pp`}
-                  />
-                </div>
-
-                <div className="mini-grid">
-                  <div className="mini-box">
-                    <div className="mini-k">Speed Feels Like</div>
-                    <div className="mini-v" style={{ color: 'var(--cyan)' }}>{selected.speedSimilarTo}</div>
-                  </div>
-                  <div className="mini-box">
-                    <div className="mini-k">Quality Tier</div>
-                    <div className="mini-v">{selected.benchSimilarTo}</div>
-                  </div>
-                  <div className="mini-box">
-                    <div className="mini-k">Experts / VRAM</div>
-                    <div className="mini-v mono">{selected.expertsResident} ({selected.vramUsedGiB.split('/')[0].trim()} GiB)</div>
-                  </div>
-                  <div className="mini-box">
-                    <div className="mini-k">Disk / Settings</div>
-                    <div className="mini-v mono">~{selected.diskGb} GB · {selected.settings.split('·')[0].trim()}</div>
-                  </div>
-                </div>
-
-                {selected.notes && (
-                  <p style={{ margin: '8px 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                    Note: {selected.notes}
-                  </p>
-                )}
-
-                <div className="code-box">
-                  <div className="code-head">
-                    <span>Reproduce on {selected.shortName}</span>
-                    <CopyButton text={selected.deployCmd} />
-                  </div>
-                  <pre className="code-pre">{selected.deployCmd}</pre>
-                </div>
-
-                <div className="detail-footer">
-                  <span>
-                    PLE n-gram table resides in pinned host RAM (zero-copy UVA PCIe).
-                  </span>
-                  <a
-                    className="link-emerald"
-                    href={`${data.repoUrl}/tree/main/${selected.logPath}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    View Raw Logs on GitHub →
-                  </a>
-                </div>
-              </div>
+                </dl>
+              </details>
             </div>
           )}
-        </section>
 
-        {/* Clean Single-Value Leaderboard Table */}
-        <section className="section">
-          <div className="section-header">
-            <div>
-              <h2>Full Hardware Leaderboard</h2>
-              <p>Click any column header to sort, or click any row to inspect head-to-head bars. All units tok/s.</p>
+          <div className="gpu-list-wrap">
+            <div className="gpu-list-head" aria-hidden="true">
+              <span>GPU</span>
+              <span />
+              <span className="num">Avg output</span>
+              <span className="num">vs llama.cpp</span>
             </div>
-          </div>
+            <div className="gpu-list">
+              {activeGroups.map((group) => {
+                const isSelected = group.shortName === selectedGroup?.shortName;
+                const rowItem =
+                  isSelected && selected ? selected : group.best;
+                const pct = Math.max(2, (rowItem.avgOut / maxAvgOut) * 100);
 
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>GPU</th>
-                  <th onClick={() => handleSort('vramGb')}>VRAM</th>
-                  <th>Quant</th>
-                  <th className="num" onClick={() => handleSort('rawT1')}>
-                    Raw T=1 {sortKey === 'rawT1' ? (sortAsc ? '↑' : '↓') : ''}
-                  </th>
-                  <th className="num" onClick={() => handleSort('avgOut')}>
-                    Avg Out {sortKey === 'avgOut' ? (sortAsc ? '↑' : '↓') : ''}
-                  </th>
-                  <th className="num" onClick={() => handleSort('peakOut')}>
-                    Peak Out {sortKey === 'peakOut' ? (sortAsc ? '↑' : '↓') : ''}
-                  </th>
-                  <th className="num" onClick={() => handleSort('prefill')}>
-                    Prefill {sortKey === 'prefill' ? (sortAsc ? '↑' : '↓') : ''}
-                  </th>
-                  <th className="num">llama.cpp</th>
-                  <th className="num" onClick={() => handleSort('speedupAvg')}>
-                    vs llama.cpp {sortKey === 'speedupAvg' ? (sortAsc ? '↑' : '↓') : ''}
-                  </th>
-                  <th>Speed ~</th>
-                  <th>Bench ~</th>
-                  <th>Logs</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredGpus.map((g) => (
-                  <tr
-                    key={g.id}
-                    className={selected?.id === g.id ? 'selected-row' : ''}
-                    onClick={() => setSelectedId(g.id)}
+                return (
+                  <button
+                    key={group.shortName}
+                    type="button"
+                    className={`gpu-row ${isSelected ? 'active' : ''}`}
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectGroup(group)}
                   >
-                    <td className="td-gpu">{g.name}</td>
-                    <td className="mono">{g.vramLabel}</td>
-                    <td className="mono">{g.quant}</td>
-                    <td className="num mono">{fmt(g.rawT1)}</td>
-                    <td className="num mono td-em">{fmt(g.avgOut)}</td>
-                    <td className="num mono">{fmt(g.peakOut)}</td>
-                    <td className="num mono">{fmt(g.prefill)}</td>
-                    <td className="num mono" style={{ color: 'var(--text-muted)' }}>
-                      {g.llamacpp?.tg256 ? fmt(g.llamacpp.tg256) : '—'}
-                    </td>
-                    <td className="num mono">
-                      {g.speedupAvg ? (
-                        <span className="td-mult">{fmtMult(g.speedupAvg)}</span>
-                      ) : g.speedupPrefill ? (
-                        <span className="td-mult">{g.speedupPrefill.toFixed(1)}× PF</span>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td style={{ color: 'var(--cyan)', fontWeight: 600 }}>{g.speedSimilarTo}</td>
-                    <td style={{ color: 'var(--text-muted)' }}>{g.benchSimilarTo}</td>
-                    <td>
-                      <a
-                        className="link-emerald"
-                        href={`${data.repoUrl}/tree/main/${g.logPath}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        raw
-                      </a>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
+                    <span className="gpu-row-id">
+                      <span className="gpu-row-name">{group.shortName}</span>
+                      <span className="gpu-row-vram mono">{group.vramLabel}</span>
+                    </span>
 
-        {/* OpenCode & Apple Silicon Section */}
-        <section className="section">
-          <div className="mac-card" style={{ alignItems: 'flex-start' }}>
-            <div style={{ flex: '1 1 360px' }}>
-              <div style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
-                <span className="pill emerald">OpenCode · Local API</span>
-                <span className="pill amber">Apple Silicon Metal (WIP)</span>
-                <span className="pill">Tauri Desktop (Ubuntu / Win / Mac)</span>
-              </div>
-              <h3 style={{ margin: '0 0 6px', fontSize: '1.15rem' }}>
-                Plug into OpenCode + Apple Silicon Metal Port
-              </h3>
-              <p style={{ margin: '0 0 12px', color: 'var(--text-muted)', fontSize: '0.88rem', maxWidth: 620 }}>
-                {data.macStatus.summary} Drop the config on the right into{' '}
-                <span className="mono">~/.config/opencode/opencode.json</span> once the local OpenAI server is running.
-              </p>
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                <a className="btn" href={data.macStatus.specUrl} target="_blank" rel="noreferrer">
-                  Read MAC_METAL_SPEC.md
-                </a>
-                <a className="btn" href={data.hfUrl} target="_blank" rel="noreferrer">
-                  Single HF Repo
-                </a>
-              </div>
-            </div>
-            <div className="code-box" style={{ flex: '1 1 360px', marginTop: 0 }}>
-              <div className="code-head">
-                <span>~/.config/opencode/opencode.json</span>
-                <CopyButton text={opencodeSnippet} label="Copy OpenCode Config" />
-              </div>
-              <pre className="code-pre">{opencodeSnippet}</pre>
+                    <span className="gpu-row-bar" aria-hidden="true">
+                      <span className="gpu-row-fill" style={{ width: `${pct}%`, display: 'block' }} />
+                    </span>
+
+                    <span className="gpu-row-tps mono">
+                      {fmtTps(rowItem.avgOut)} <span className="gpu-row-tps-unit">tok/s</span>
+                      {rowItem.speedupAvg !== null && (
+                        <span className="mobile-mult">{fmtMult(rowItem.speedupAvg)}</span>
+                      )}
+                    </span>
+
+                    <span className="gpu-row-mult mono">
+                      {rowItem.speedupAvg !== null ? fmtMult(rowItem.speedupAvg) : '—'}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </section>
       </main>
 
       <footer className="footer">
-        <div className="container footer-grid">
-          <div>
-            <strong style={{ color: 'var(--text)' }}>Verification &amp; Methodology</strong>
-            <p style={{ margin: '6px 0 0' }}>
-              Every number is directly measured on real hardware with greedy decoding (temp=0). Stock{' '}
-              <span className="mono">llama.cpp</span> baseline compiled from commit{' '}
-              <span className="mono">{data.llamacppBuild}</span> on the exact same GPU using{' '}
-              <span className="mono">llama-bench -fa 1 -p 2048,8192 -n 256 -r 3</span> on{' '}
-              <span className="mono">GSQ-RCO-IQ3_XXS</span> (-ngl 99 on ≥16 GB; max fitting -ngl 30 on 12 GB).
-              Speed ratios anchor to Claude Sonnet 4.5 API median (~80 tok/s); Bench tier reflects HumanEval-164
-              coding parity vs Claude 3.5 Sonnet (92.0%) / Claude 3.5 Haiku (88.1%), distinct from 2026 Claude Haiku 5.5 / Sonnet 5.5.
+        <div className="container">
+          <div className="footer-faq">
+            <p className="footer-note">
+              <strong>Why NVFP4 / IQ3_XXS?</strong> On 32 GB Blackwell, default{' '}
+              <span className="mono">--fp6</span> keeps MXFP6 attention, MXFP8 shared weights, and
+              exact BF16 <span className="mono">lm_head</span> (94.5% HE / 98.5% GSM8K — matches
+              unquantized BF16).
+            </p>
+            <p className="footer-note">
+              <span className="mono">GSQ-RCO-IQ3_XXS</span> is mixed-precision (
+              <span className="mono">Q6_K</span> <span className="mono">lm_head</span>, 91–93% HE /
+              98% GSM8K) so all 10,240 experts fit 100% in 16 GB VRAM and stay apples-to-apples
+              across 12–48 GB GPUs. <span className="mono">qwen4_fast_iq</span> also natively
+              supports <span className="mono">IQ4_XS</span>, <span className="mono">Q4_K</span>,{' '}
+              <span className="mono">Q6_K</span>, and <span className="mono">Q8_0</span> GGUFs via{' '}
+              <span className="mono">tools/pack_gguf_iq.py</span> on 24–48 GB GPUs.
             </p>
           </div>
-          <div>
-            <strong style={{ color: 'var(--text)' }}>Open Source &amp; Weights</strong>
-            <p style={{ margin: '6px 0 0' }}>
-              Engine licensed Apache-2.0. Pre-packed weights hosted in a single Hugging Face repo:{' '}
-              <a className="link-emerald" href={data.hfUrl} target="_blank" rel="noreferrer">
-                chenwainuo/Qwen4-35B-A3B-qwen4_fast
-              </a>
-              . Updated {data.generatedAt.slice(0, 10)}.
-            </p>
+
+          <p className="footer-apple">
+            <strong>Apple Silicon:</strong> {data.macStatus.summary}{' '}
+            <a
+              className="inline-link"
+              href={data.macStatus.specUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              MAC_METAL_SPEC.md ↗
+            </a>
+          </p>
+
+          <details className="opencode-details">
+            <summary className="specs-summary">OpenCode config snippet</summary>
+            <div className="opencode-body">
+              <p className="opencode-note">
+                A local OpenAI-compatible server wrapper is next on the roadmap (
+                <span className="mono">deploy.sh</span> currently runs CLI verification). Once a
+                local server is listening on port 8080, drop this into{' '}
+                <span className="mono">~/.config/opencode/opencode.json</span>:
+              </p>
+              <div className="cmd-block">
+                <pre className="cmd-pre">{opencodeSnippet}</pre>
+                <CopyButton text={opencodeSnippet} />
+              </div>
+            </div>
+          </details>
+
+          <p className="footer-method">
+            Every number is measured directly on real hardware (greedy temp=0, 0-diff parity)
+            against upstream <span className="mono">llama.cpp</span> (
+            <span className="mono">{data.llamacppBuild}</span>,{' '}
+            <span className="mono">GSQ-RCO-IQ3_XXS</span>,{' '}
+            <span className="mono">-ngl 99</span> on ≥16 GB / <span className="mono">-ngl 30</span>{' '}
+            on 12 GB). Speed ratios reference Claude Sonnet 4.5 API median (~80 tok/s); coding tiers
+            reflect HumanEval-164 vs Claude 3.5 Sonnet (92.0%) and Haiku (88.1%).
+          </p>
+
+          <div className="footer-links">
+            <span>Apache-2.0</span>
+            <a href={data.repoUrl} target="_blank" rel="noreferrer">
+              GitHub
+            </a>
+            <a href={data.hfUrl} target="_blank" rel="noreferrer">
+              Hugging Face Weights
+            </a>
+            <a href={data.macStatus.specUrl} target="_blank" rel="noreferrer">
+              Mac Spec
+            </a>
+            <span className="mono">Updated {data.generatedAt.slice(0, 10)}</span>
           </div>
         </div>
       </footer>
