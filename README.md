@@ -117,41 +117,54 @@ Reasons through `<think>` and streams an 11 KB self-contained animated SVG with 
 
 ---
 
-## Quickstart (Linux & Windows · Single Hugging Face Repo)
+## Quickstart (Linux, macOS Apple Silicon & Windows · Single Hugging Face Repo)
 
-All pre-packed weights (`nvfp4/` for 32 GB+ Blackwell, `iq3_xxs/` for 12–48 GB GPUs, plus `tokenizer-compat/`) live in one Apache-2.0 Hugging Face repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)** — no PyTorch and no manual weight packing.
+All pre-packed weights (`nvfp4/` for 32 GB+ Blackwell, `iq3_xxs/` for 12–48 GB GPUs & 16 GB+ Apple Silicon Macs, plus `tokenizer-compat/`) live in one Apache-2.0 Hugging Face repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)** — no PyTorch, no `transformers`, and no manual weight packing. Prebuilt binaries for Linux (`sm_80..120a`), macOS arm64 (Metal 3.1), and Windows (bundled CUDA runtime DLLs) are fetched automatically from **[GitHub Releases (`v0.2.0`)](https://github.com/chenwainuo/qwen4_fast/releases/latest)**.
 
-**Linux:**
+**Linux & macOS (Apple Silicon):**
 ```bash
-git clone https://github.com/chenwainuo/qwen4_fast && cd qwen4_fast
+git clone --depth 1 https://github.com/chenwainuo/qwen4_fast && cd qwen4_fast
 bash deploy.sh --serve
 ```
 
-**Windows (PowerShell — auto-detects NVIDIA GPU, creates Desktop shortcut, opens browser chat):**
+**Windows (PowerShell — zero Visual Studio or CUDA Toolkit needed):**
 ```powershell
 irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex
 ```
 
-Both commands auto-detect your GPU, pull pre-packed weights, and launch the local browser chat UI at **`http://127.0.0.1:8080`** alongside the OpenAI-compatible HTTP/SSE server (`tools/serve.py`, supporting streaming, `<think>` → `reasoning_content`, and Qwen4 XML tool calls) at **`http://127.0.0.1:8080/v1`**. Run `bash deploy.sh` without `--serve` to build & benchmark only, or launch the server anytime with `python3 tools/serve.py --open`.
+Both commands collect your choices **up front (~8 seconds)** — **[OpenCode](https://opencode.ai)** (recommended coding agent — auto-installed & scaffolded with a new project folder + `opencode.json`), built-in **Browser Chat UI**, or **Local API Server** (plus optional **Phone / Tailscale QR access**) — then fetch the prebuilt binary and download weights into a **machine-wide shared cache** (`~/.qwen4_fast/models`, automatically reusing any existing `./models` download so weights are **never downloaded twice**) with an aggregate **GiB / MB/s / ETA** progress bar and automatic `Ctrl+C` resume.
+
+On Day 2, jump straight back in (`<1s` if daemon is warm) with **`qwen4`** (`qwen4 opencode`, `qwen4 chat`, `qwen4 --phone`, `qwen4 status`, `qwen4 stop`). The local server (`tools/serve.py`) speaks **OpenAI `/v1/chat/completions`** (with auto-compaction `context_length_exceeded` handling), **Anthropic `/v1/messages`**, and **OpenAI `/v1/responses`**. Run `bash deploy.sh --bench` anytime for the full 0-diff parity benchmark.
 
 <details>
-<summary><b>Connect to OpenCode (<code>~/.config/opencode/opencode.json</code>)</b></summary>
+<summary><b>OpenCode Config (<code>opencode.json</code>) &amp; Phone / API Access</b></summary>
+
+- **OpenCode:** scaffolded automatically by `bash deploy.sh --serve` or `qwen4` (merged non-destructively into `opencode.json` with your device's exact `max_seq` context limit):
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
+  "model": "qwen4_fast/qwen4-35b-a3b",
   "provider": {
     "qwen4_fast": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "qwen4_fast (local)",
-      "options": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "name": "qwen4_fast (Local Qwen4-35B-A3B)",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
       "models": {
-        "qwen4-35b-a3b": { "name": "Qwen4-35B-A3B" }
+        "qwen4-35b-a3b": {
+          "name": "Qwen4-35B-A3B (qwen4_fast)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": { "context": 65536, "output": 16384 }
+        }
       }
     }
   }
 }
 ```
+
+- **Phone / Mobile PWA:** run `qwen4 --phone` for an authenticated Tailscale/LAN URL + terminal QR code (Add to Home Screen on iOS/Android, or paste `/v1` into Enchanted / Pal Chat / ChatBox).
+- **Other OpenAI / Anthropic clients:** point any OpenAI-compatible client at `http://127.0.0.1:8080/v1` (or Anthropic client at `http://127.0.0.1:8080`) with model `qwen4-35b-a3b`.
 
 </details>
 

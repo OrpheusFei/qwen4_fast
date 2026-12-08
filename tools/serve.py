@@ -43,22 +43,35 @@ DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 
 
 def detect_nvidia_gpu() -> Tuple[str, int, int]:
-    """Return (gpu_name, vram_mb, sm_major) via nvidia-smi, or ('', 0, 0) if unavailable."""
+    """Return (gpu_name, vram_mb, sm_major) respecting CUDA_VISIBLE_DEVICES (or highest-VRAM GPU)."""
     try:
-        out = subprocess.check_output(
+        lines = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=name,memory.total,compute_cap",
+                "--query-gpu=index,name,memory.total,compute_cap",
                 "--format=csv,noheader,nounits",
             ],
             text=True,
             stderr=subprocess.DEVNULL,
-        ).strip().splitlines()[0]
-        parts = [p.strip() for p in out.split(",")]
-        name = parts[0]
-        vram_mb = int(float(parts[1]))
-        cc_major = int(parts[2].split(".")[0])
-        return name, vram_mb, cc_major
+        ).strip().splitlines()
+        gpus = []
+        for ln in lines:
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) >= 4:
+                gpus.append((parts[0], parts[1], int(float(parts[2])), int(parts[3].split(".")[0])))
+        if not gpus:
+            return "", 0, 0
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if cvd and cvd not in ("all", "-1"):
+            first_id = cvd.split(",")[0].strip()
+            for idx, name, vram, cc in gpus:
+                if idx == first_id:
+                    return name, vram, cc
+        # Pick highest-VRAM GPU (preferring newer SM on tie)
+        best = max(gpus, key=lambda g: (g[2], g[3]))
+        if not cvd and len(gpus) > 1 and best[0] != "0":
+            os.environ["CUDA_VISIBLE_DEVICES"] = best[0]
+        return best[1], best[2], best[3]
     except Exception:
         return "", 0, 0
 
@@ -370,6 +383,20 @@ class EngineWorker:
 
     def start(self) -> None:
         self.stop()
+        env = os.environ.copy()
+        if sys.platform.startswith("linux"):
+            # Expose pip-installed nvidia-cublas-cu12 / nvidia-cuda-runtime-cu12 libs if present
+            import site
+            extra_libs: List[str] = []
+            for sp in site.getsitepackages() + [site.getusersitepackages()]:
+                nv = Path(sp) / "nvidia"
+                if nv.is_dir():
+                    for lib_dir in nv.glob("*/lib"):
+                        if lib_dir.is_dir():
+                            extra_libs.append(str(lib_dir))
+            if extra_libs:
+                cur_ld = env.get("LD_LIBRARY_PATH", "")
+                env["LD_LIBRARY_PATH"] = ":".join(extra_libs + ([cur_ld] if cur_ld else []))
         print(f"[serve] Starting engine: {' '.join(shlex.quote(c) for c in self.cmd)}", flush=True)
         self.proc = subprocess.Popen(
             self.cmd,
@@ -378,6 +405,7 @@ class EngineWorker:
             stderr=sys.stderr,
             text=True,
             bufsize=1,
+            env=env,
         )
         assert self.proc.stdout is not None
         while True:
@@ -432,30 +460,47 @@ class EngineWorker:
                 self.proc.stdin.write(req_line)
                 self.proc.stdin.flush()
 
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    rc = self.proc.wait()
-                    self.proc = None
-                    raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
-                s = line.strip()
-                if not s:
-                    continue
-                if s.startswith("T "):
-                    ids = [int(x) for x in s[2:].split(",") if x]
-                    yield ("tokens", ids)
-                elif s.startswith("DONE "):
-                    parts = s.split()
-                    stats = {
-                        "completion_tokens": int(parts[1]) if len(parts) > 1 else 0,
-                        "prefill_tps": float(parts[2]) if len(parts) > 2 else 0.0,
-                        "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
-                        "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
-                    }
-                    yield ("done", stats)
-                    return
-                elif s.startswith("ERR "):
-                    raise ValueError(s[4:])
+            finished = False
+            try:
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        rc = self.proc.wait()
+                        self.proc = None
+                        finished = True
+                        raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if s.startswith("T "):
+                        ids = [int(x) for x in s[2:].split(",") if x]
+                        yield ("tokens", ids)
+                    elif s.startswith("DONE "):
+                        finished = True
+                        parts = s.split()
+                        stats = {
+                            "completion_tokens": int(parts[1]) if len(parts) > 1 else 0,
+                            "prefill_tps": float(parts[2]) if len(parts) > 2 else 0.0,
+                            "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
+                            "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
+                        }
+                        yield ("done", stats)
+                        return
+                    elif s.startswith("ERR "):
+                        finished = True
+                        raise ValueError(s[4:])
+            finally:
+                # If client cancelled/disconnected mid-stream (e.g. Esc in OpenCode or Stop in UI),
+                # drain remaining engine output until DONE/ERR before releasing lock so protocol never desyncs!
+                if not finished and self.proc is not None and self.proc.stdout is not None:
+                    while True:
+                        dline = self.proc.stdout.readline()
+                        if not dline:
+                            self.proc = None
+                            break
+                        ds = dline.strip()
+                        if ds.startswith("DONE ") or ds.startswith("ERR "):
+                            break
 
 
 class ServerContext:
@@ -467,6 +512,9 @@ class ServerContext:
         default_reasoning_effort: str,
         default_max_tokens: int,
         backend_desc: str,
+        max_seq: int = 65536,
+        track: str = "auto",
+        api_key: str = "",
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -474,6 +522,9 @@ class ServerContext:
         self.default_reasoning_effort = default_reasoning_effort
         self.default_max_tokens = default_max_tokens
         self.backend_desc = backend_desc
+        self.max_seq = max_seq
+        self.track = track
+        self.api_key = api_key
 
         # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
         def tok_id(tok_str: str, fallback: int) -> int:
@@ -605,7 +656,24 @@ def make_handler(ctx: ServerContext):
         def _send_cors(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version",
+            )
+
+        def _is_loopback(self) -> bool:
+            ip = (self.client_address[0] if self.client_address else "") or ""
+            return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+        def _check_auth(self) -> bool:
+            if not ctx.api_key or self._is_loopback():
+                return True
+            auth = self.headers.get("Authorization", "")
+            xkey = self.headers.get("x-api-key", "")
+            if auth == f"Bearer {ctx.api_key}" or xkey == ctx.api_key:
+                return True
+            self._send_json(401, {"error": {"message": "Unauthorized — include Authorization: Bearer <token>", "type": "authentication_error"}})
+            return False
 
         def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -634,14 +702,30 @@ def make_handler(ctx: ServerContext):
                     self.end_headers()
                     self.wfile.write(raw)
                     return
+            if path == "/manifest.webmanifest":
+                self._send_json(200, {
+                    "name": "qwen4_fast Local Chat",
+                    "short_name": "qwen4_fast",
+                    "start_url": "/",
+                    "display": "standalone",
+                    "background_color": "#0a0a0b",
+                    "theme_color": "#0a0a0b",
+                })
+                return
             if path in ("/health", "/v1/health"):
                 self._send_json(200, {
                     "status": "ok",
+                    "service": "qwen4_fast",
                     "model": ctx.model_id,
+                    "max_seq": ctx.max_seq,
+                    "track": ctx.track,
                     "backend": ctx.backend_desc,
+                    "pid": os.getpid(),
                 })
                 return
             if path in ("/v1/models", "/models"):
+                if not self._check_auth():
+                    return
                 now = int(time.time())
                 self._send_json(200, {
                     "object": "list",
@@ -668,9 +752,12 @@ def make_handler(ctx: ServerContext):
             if path not in (
                 "/v1/chat/completions", "/chat/completions",
                 "/v1/messages", "/messages",
+                "/v1/messages/count_tokens", "/messages/count_tokens",
                 "/v1/responses", "/responses",
             ):
                 self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
+                return
+            if not self._check_auth():
                 return
 
             try:
@@ -681,6 +768,9 @@ def make_handler(ctx: ServerContext):
                 self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
                 return
 
+            if path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
+                self._handle_anthropic_count_tokens(body)
+                return
             if path in ("/v1/messages", "/messages"):
                 self._handle_anthropic_messages(body)
                 return
@@ -719,6 +809,16 @@ def make_handler(ctx: ServerContext):
             req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             created = int(time.time())
             prompt_tok_count = len(prompt_ids)
+            if prompt_tok_count >= ctx.max_seq - 16:
+                self._send_json(400, {
+                    "error": {
+                        "message": f"This model's maximum context length is {ctx.max_seq} tokens. However, your messages resulted in {prompt_tok_count} tokens.",
+                        "type": "invalid_request_error",
+                        "param": "messages",
+                        "code": "context_length_exceeded",
+                    }
+                })
+                return
 
             if stream:
                 self._handle_stream(
@@ -739,6 +839,34 @@ def make_handler(ctx: ServerContext):
                 return True
             except (BrokenPipeError, ConnectionResetError):
                 return False
+
+        def _handle_anthropic_count_tokens(self, body: Dict[str, Any]) -> None:
+            """Native Anthropic POST /v1/messages/count_tokens for Claude Code."""
+            raw_msgs = body.get("messages") or []
+            oa_msgs: List[Dict[str, Any]] = []
+            sys_val = body.get("system")
+            if isinstance(sys_val, str) and sys_val:
+                oa_msgs.append({"role": "system", "content": sys_val})
+            elif isinstance(sys_val, list):
+                st = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
+                if st:
+                    oa_msgs.append({"role": "system", "content": st})
+            for m in raw_msgs:
+                if not isinstance(m, dict):
+                    continue
+                c = m.get("content", "")
+                if isinstance(c, list):
+                    c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+                oa_msgs.append({"role": m.get("role", "user"), "content": str(c)})
+            if not oa_msgs:
+                self._send_json(200, {"input_tokens": 0})
+                return
+            try:
+                ids, _ = ctx.encode_chat(oa_msgs, None, {})
+                self._send_json(200, {"input_tokens": len(ids)})
+            except Exception:
+                approx = sum(len(str(m.get("content", ""))) for m in oa_msgs) // 4
+                self._send_json(200, {"input_tokens": max(1, approx)})
 
         def _handle_anthropic_messages(self, body: Dict[str, Any]) -> None:
             """Native Anthropic /v1/messages endpoint for official Claude Code (`claude`)."""
@@ -1571,7 +1699,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
-    ap.add_argument("--models-dir", default=str(repo_root / "models"), help="Directory containing downloaded weights & tokenizer-compat")
+    ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
     ap.add_argument("--track", choices=["auto", "nvfp4", "iq3_xxs", "metal"], default="auto", help="Weight track")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
@@ -1581,19 +1709,33 @@ def main() -> None:
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
-    ap.add_argument("--max-tokens", type=int, default=4096, help="Default max_tokens when omitted by client")
+    ap.add_argument("--max-tokens", type=int, default=16384, help="Default max_tokens when omitted by client")
     ap.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Served OpenAI model ID")
+    ap.add_argument("--api-key", default=os.environ.get("QWEN4_API_KEY", ""), help="Optional Bearer token enforced on non-loopback requests")
+    ap.add_argument("--auto-port", action="store_true", help="Auto-pick next free port if --port is occupied")
     ap.add_argument("--open", action="store_true", help="Open local browser chat UI automatically")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
 
-    models_dir = Path(args.models_dir)
+    # Resolve shared models_dir seamlessly (never misses ~/.qwen4_fast/models or ./models)
+    if args.models_dir:
+        models_dir = Path(os.path.expanduser(args.models_dir)).resolve()
+    else:
+        cand_track = "iq3_xxs" if args.track in ("metal", "iq3_xxs") else ("nvfp4" if args.track == "nvfp4" else "iq3_xxs")
+        if args.track == "auto" and sys.platform != "darwin":
+            _, vm, cm = detect_nvidia_gpu()
+            if cm >= 12 and vm >= 28000:
+                cand_track = "nvfp4"
+        models_dir = (repo_root / "models").resolve()
+        for c in (Path.home() / ".qwen4_fast" / "models", repo_root / "models", Path.home() / "qwen4_fast" / "models"):
+            if (c / cand_track).exists() and (c / "tokenizer-compat" / "tokenizer.json").exists():
+                models_dir = c.resolve()
+                break
+
     tok_dir = Path(args.tokenizer) if args.tokenizer else (models_dir / "tokenizer-compat")
     if not tok_dir.exists():
-        sys.exit(f"ERROR: Tokenizer directory not found: {tok_dir}. Run `bash deploy.sh` first.")
-
-    print(f"[serve] Loading tokenizer from {tok_dir}...", flush=True)
-    tokenizer = load_qwen4_tokenizer(tok_dir)
+        hint = "deploy.ps1" if os.name == "nt" else "bash deploy.sh"
+        sys.exit(f"ERROR: Tokenizer directory not found: {tok_dir}. Run `{hint}` first.")
 
     if args.engine_cmd:
         cmd = shlex.split(args.engine_cmd)
@@ -1610,7 +1752,44 @@ def main() -> None:
             expert_profile=args.expert_profile,
         )
 
-    worker = EngineWorker(cmd, default_mode=args.mode)
+    eff_max_seq = 65536
+    if "--max-seq" in cmd:
+        try:
+            eff_max_seq = int(cmd[cmd.index("--max-seq") + 1])
+        except Exception:
+            pass
+    eff_track = args.track
+    if eff_track == "auto":
+        eff_track = "metal" if "metal" in backend_desc.lower() else ("nvfp4" if "nvfp4" in backend_desc.lower() else "iq3_xxs")
+
+    # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
+    class _ReuseHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    bind_port = args.port
+    httpd = None
+    max_tries = 16 if args.auto_port else 1
+    for attempt in range(max_tries):
+        try:
+            httpd = _ReuseHTTPServer((args.host, bind_port), BaseHTTPRequestHandler)
+            break
+        except OSError as e:
+            if attempt + 1 < max_tries:
+                bind_port += 1
+                continue
+            sys.exit(f"ERROR: Port {bind_port} on {args.host} is already in use ({e}). Pass --port <num> or --auto-port.")
+    assert httpd is not None
+    httpd.daemon_threads = True
+
+    print(f"[serve] Reserved http://{args.host}:{bind_port} — loading tokenizer from {tok_dir}...", flush=True)
+    tokenizer = load_qwen4_tokenizer(tok_dir)
+
+    try:
+        worker = EngineWorker(cmd, default_mode=args.mode)
+    except Exception:
+        httpd.server_close()
+        raise
+
     ctx = ServerContext(
         worker=worker,
         tokenizer=tokenizer,
@@ -1618,10 +1797,11 @@ def main() -> None:
         default_reasoning_effort=args.reasoning_effort,
         default_max_tokens=args.max_tokens,
         backend_desc=backend_desc,
+        max_seq=eff_max_seq,
+        track=eff_track,
+        api_key=args.api_key,
     )
-
-    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(ctx))
-    httpd.daemon_threads = True
+    httpd.RequestHandlerClass = make_handler(ctx)
 
     def handle_sig(signum: int, _frame: Any) -> None:
         print(f"\n[serve] Shutting down (signal {signum})...", flush=True)
@@ -1630,7 +1810,8 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
 
-    ui_url = f"http://{args.host}:{args.port}"
+    disp_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    ui_url = f"http://{disp_host}:{bind_port}"
     base_url = f"{ui_url}/v1"
     print(
         f"\n=== qwen4_fast ready ===\n"
@@ -1638,7 +1819,7 @@ def main() -> None:
         f"  API / v1 : {base_url}\n"
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
-        f"  Mode     : {args.mode} · reasoning={args.reasoning_effort}\n",
+        f"  Context  : {eff_max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n",
         flush=True,
     )
     if args.open:

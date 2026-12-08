@@ -51,7 +51,7 @@ function fmtQuantShort(raw: string): string {
 }
 
 function fmtMaxCtxShort(gpu: GpuBenchmark): string {
-  if (gpu.category === 'apple_silicon') return 'Up to 64K ctx';
+  if (gpu.category === 'apple_silicon') return gpu.vramGb >= 24 ? 'Up to 64K ctx' : '16K ctx (64K on 24 GB+)';
   return gpu.vramGb >= 24 ? 'Up to 1M ctx' : 'Up to 256K ctx';
 }
 
@@ -169,19 +169,25 @@ export default function App() {
     }
   };
 
-  const linuxInstallCmd = `git clone ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh --serve`;
+  const linuxInstallCmd = `git clone --depth 1 ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh --serve`;
   const winInstallCmd = `irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex`;
   const installCmd = osTab === 'windows' ? winInstallCmd : linuxInstallCmd;
 
   const opencodeSnippet = `{
   "$schema": "https://opencode.ai/config.json",
+  "model": "qwen4_fast/qwen4-35b-a3b",
   "provider": {
     "qwen4_fast": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "qwen4_fast (local)",
-      "options": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "name": "qwen4_fast (Local Qwen4-35B-A3B)",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
       "models": {
-        "qwen4-35b-a3b": { "name": "Qwen4-35B-A3B" }
+        "qwen4-35b-a3b": {
+          "name": "Qwen4-35B-A3B (qwen4_fast)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": { "context": 65536, "output": 16384 }
+        }
       }
     }
   }
@@ -249,8 +255,8 @@ export default function App() {
           </div>
           <p className="cmd-caption">
             {osTab === 'windows'
-              ? 'Detects your NVIDIA GPU, pulls Apache-2.0 weights, and connects straight to Browser Chat, Claude Code, Codex, OpenCode, Pi, Hermes, or Cline on http://127.0.0.1:8080.'
-              : 'Auto-detects GPU/Mac memory, pulls Apache-2.0 weights, and scaffolds a new project for Browser Chat, Claude Code, Codex, OpenCode, Pi, Hermes, or Cline on http://127.0.0.1:8080.'}
+              ? 'Detects your NVIDIA GPU, fetches the prebuilt Windows engine + shared Apache-2.0 weights (with ETA & resume), and launches OpenCode or Browser Chat on http://127.0.0.1:8080.'
+              : 'Auto-detects GPU/Mac memory, fetches the prebuilt binary + shared Apache-2.0 weights (with ETA & resume), and scaffolds a new OpenCode project or Browser Chat on http://127.0.0.1:8080.'}
           </p>
         </section>
 
@@ -341,7 +347,7 @@ export default function App() {
             {demoTab === 'iq3' &&
               'Unedited 1.0× real-time capture on 1× RTX 3090 (GSQ-RCO-IQ3_XXS, 15.95 GiB VRAM, Thinking ON): 7,214 tokens outputting an 11 KB animated SVG with 14 animations at 244 tok/s.'}
             {demoTab === 'ui' &&
-              'Zero-dependency browser chat UI included out of the box at http://127.0.0.1:8080 when running deploy.sh --serve or deploy.ps1 (same server also speaks /v1/messages for Claude Code, /v1/responses for Codex, and /v1/chat/completions for OpenCode, Pi, Hermes & Cline).'}
+              'Zero-dependency browser chat UI + mobile PWA included out of the box at http://127.0.0.1:8080 when running deploy.sh --serve or deploy.ps1 (alongside 1-click OpenCode scaffolding and OpenAI/Anthropic APIs).'}
           </p>
         </section>
 
