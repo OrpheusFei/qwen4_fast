@@ -121,10 +121,9 @@ Reasons through `<think>` and streams an 11 KB self-contained animated SVG with 
 
 All pre-packed weights (`nvfp4/` for 32 GB+ Blackwell, `iq3_xxs/` for 12–48 GB GPUs & 16 GB+ Apple Silicon Macs, plus `tokenizer-compat/`) live in one Apache-2.0 Hugging Face repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)** — no PyTorch, no `transformers`, and no manual weight packing. Prebuilt binaries for Linux (`sm_80..120a`), macOS arm64 (Metal 3.1), and Windows (bundled CUDA runtime DLLs) are fetched automatically from **[GitHub Releases (`v0.2.0`)](https://github.com/chenwainuo/qwen4_fast/releases/latest)**.
 
-**Linux & macOS (Apple Silicon):**
+**Linux & macOS (Apple Silicon — 1 line with OpenCode):**
 ```bash
-git clone --depth 1 https://github.com/chenwainuo/qwen4_fast && cd qwen4_fast
-bash deploy.sh --serve
+curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash
 ```
 
 **Windows (PowerShell — zero Visual Studio or CUDA Toolkit needed):**

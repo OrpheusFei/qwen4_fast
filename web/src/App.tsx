@@ -169,7 +169,7 @@ export default function App() {
     }
   };
 
-  const linuxInstallCmd = `git clone --depth 1 ${data.repoUrl}.git && cd qwen4_fast\nbash deploy.sh --serve`;
+  const linuxInstallCmd = `curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash`;
   const winInstallCmd = `irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex`;
   const installCmd = osTab === 'windows' ? winInstallCmd : linuxInstallCmd;
 
