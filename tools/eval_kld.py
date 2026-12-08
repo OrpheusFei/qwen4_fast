@@ -158,6 +158,11 @@ def cmd_dump_bf16_ref(args):
     total = int(meta["total_tokens"])
     print(f"Loading BF16 reference model {args.model}...", flush=True)
     t0 = time.perf_counter()
+    try:
+        import transformers.integrations.moe as _tmoe
+        _tmoe._DEVICE_STRATEGIES["cuda"] = lambda _dev: (4.8e12, False)
+    except Exception:
+        pass
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
         dtype=torch.bfloat16,
@@ -165,6 +170,11 @@ def cmd_dump_bf16_ref(args):
         trust_remote_code=True,
         use_kernels=False,
     )
+    if hasattr(model, "set_experts_implementation"):
+        try:
+            model.set_experts_implementation("eager")
+        except Exception:
+            pass
     model.eval()
     print(f"Loaded {args.model} in {time.perf_counter() - t0:.1f}s", flush=True)
 

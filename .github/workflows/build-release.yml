@@ -12,14 +12,10 @@ permissions:
 jobs:
   build-linux:
     runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install CUDA Toolkit 12.8 (compiler + cublas)
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: '12.8.0'
-          sub-packages: '["cuda-nvcc", "cuda-cudart-dev", "libcublas-dev", "cuda-cccl"]'
 
       - name: Compile multi-arch qwen4_fast_iq (sm_80 + sm_86 + sm_89 + sm_90 + sm_120) and Blackwell qwen4_fast (sm_120a)
         run: |
@@ -52,8 +48,8 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.8.0'
-          method: 'local'
-          sub-packages: '["nvcc_12.8", "cudart_12.8", "cublas_12.8", "cublas_dev_12.8"]'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
 
       - name: Compile Windows fatbins (qwen4_fast_iq.exe + qwen4_fast.exe) and bundle CUDA runtime DLLs
         shell: cmd
