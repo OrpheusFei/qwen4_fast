@@ -41,11 +41,11 @@ Directly measured on real hardware (`temp=0`, deterministic greedy, single-strea
 
 ## Apple Silicon (Native Metal 3.1 · `tok/s`)
 
-| Chip | Unified RAM | Quant | Raw `T=1` | Avg Out (4-Task) | Peak | Prefill (`pp8192`) | Parity | Speed ~ | Bench ~ |
+| Chip | Unified RAM | Quant | Raw `T=1` | Avg Out (`HE-164`) | Peak | Prefill (`pp8192`) | Parity | Speed ~ | Bench ~ |
 |---|---|---|---:|---:|---:|---:|---|---|---|
-| **Apple M2 Pro** (`qwen4_fast_metal`) | 16 GB (`10.3 GiB` wired) | `IQ3_XXS` | 17.6 | **35.6** *(53.1 edit)* | 69.8 | 209.9 | **10/10 0-Diff** | 0.4× Sonnet 4.5 | >Claude 3.5 Haiku (IQ3) |
+| **Apple M2 Pro** (`qwen4_fast_metal`) | 16 GB (`10.3 GiB` wired) | `IQ3_XXS` | 17.6 | **56.6** | 69.8 | 209.9 | **16/16 + 10/10 0-Diff** | 0.7× Sonnet 4.5 | ~Claude 3.5 Sonnet (91.5% HE) |
 
-*Wave 12 on 16 GB M2 Pro (`200 GB/s`): register-direct `simdgroup_half8x8` sgMMA + NVMe-streamed PLE (`0.1–1.8 MiB` SSD, `99.7%` hit) + pre-warmed 1,536-slot cold-expert LRU (`96.8%` decode / `98.8%` prefill RAM hit, zero swap thrashing). Board: `20.2` prose · `37.1` code · `31.9` JSON · `53.1` edit · `69.8` 8K peak · `206.7` `pp2048` / `209.9` `pp8192`. Up to `64K` INT8 KV verified in Wave 11. Raw logs in [`benchmarks/apple_silicon/m2pro_16gb/`](benchmarks/apple_silicon/m2pro_16gb/).*
+*Wave 12 on 16 GB M2 Pro (`200 GB/s`): full **HumanEval-164 `pass@1 = 150/164 (91.46%)` at `56.6 tok/s` avg** (`7.18×` accept, `65.1` HE max, `69.8` 8K peak), using register-direct `simdgroup_half8x8` sgMMA + NVMe-streamed PLE (`0.1–1.8 MiB` SSD, `99.7%` hit) + pre-warmed 1,536-slot cold-expert LRU (`96.8%` decode / `98.8%` prefill RAM hit, zero swap thrashing). 4-task board: `20.2` prose · `37.1` code · `31.9` JSON · `53.1` edit · `206.7` `pp2048` / `209.9` `pp8192`; up to `64K` INT8 KV verified in Wave 11. Raw logs in [`benchmarks/apple_silicon/m2pro_16gb/`](benchmarks/apple_silicon/m2pro_16gb/).*
 
 **Methodology & Transparency Notes:**
 - **Hardware disclosure:** On all GPUs ≥16 GB, **100% (`10,240/10,240`) of MoE experts** stay in VRAM (`14.2–17.6 GiB` for `IQ3_XXS`, `27.9–28.5 GiB` for `NVFP4`/`MXFP6`). On 12 GB cards, the top **77–78% hottest experts** stay in `11.2 GiB` VRAM via `profiles/expert_profile_q4ep.bin` with the cold tail in zero-copy UVA host RAM. On *every* GPU, Qwen4's **PLE n-gram table** (`20.5 GB` FP8 on 32 GB Blackwell, `10.7 GiB` `IQ4_NL` on `IQ3_XXS`) sits in pinned host RAM over zero-copy UVA PCIe.

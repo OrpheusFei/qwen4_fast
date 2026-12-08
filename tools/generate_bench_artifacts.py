@@ -417,20 +417,28 @@ def main():
             except Exception as e:
                 print(f"WARN: skipping {sp}: {e}")
 
-        # Parse verified M2 Pro 16 GB Wave 12 Metal logs directly if no summary.json override
+        # Parse verified M2 Pro 16 GB Wave 12 Metal logs + HumanEval-164 JSON directly
         m2_dir = APPLE / "m2pro_16gb"
         if m2_dir.exists() and "m2pro_16gb" not in seen_mac_dirs:
             both_txt = read_text(m2_dir / "wave12_16k_both.log")
             pp_txt = read_text(m2_dir / "wave12_pp2048_pp8192.log")
-            if both_txt:
+            he_m2 = parse_he_json(m2_dir / "wave12_metal_iq3_humaneval164.json", "METAL_IQ3")
+            if both_txt or he_m2:
                 nospec_vals = [float(x) for x in re.findall(r"\[NOSPEC\]\s+\d+ tokens \| ([\d.]+) tok/s", both_txt)]
                 df_vals = [float(x) for x in re.findall(r"\[DFLASH2\]\s+\d+ tokens \| ([\d.]+) tok/s", both_txt)]
                 pp_df_vals = [float(x) for x in re.findall(r"\[DFLASH2\]\s+\d+ tokens \| ([\d.]+) tok/s", pp_txt)]
                 pp_pf_vals = [float(x) for x in re.findall(r"prefill=([\d.]+) tok/s", pp_txt)]
                 raw_t1 = sum(nospec_vals) / len(nospec_vals) if nospec_vals else 17.6
-                avg_out = sum(df_vals) / len(df_vals) if df_vals else 35.6
-                peak_out = max(df_vals + pp_df_vals) if (df_vals or pp_df_vals) else 69.8
+                avg_out = he_m2["avg_tps"] if he_m2 else (sum(df_vals) / len(df_vals) if df_vals else 35.6)
+                he_max = he_m2["max_tps"] if he_m2 else None
+                peak_cands = df_vals + pp_df_vals + ([he_max] if he_max else [])
+                peak_out = max(peak_cands) if peak_cands else 69.8
                 prefill = max(pp_pf_vals) if pp_pf_vals else 209.9
+                he_pass1 = (
+                    f"{he_m2['passed']}/{he_m2['total']} ({100.0 * he_m2['passed'] / he_m2['total']:.1f}%)"
+                    if he_m2
+                    else None
+                )
                 m_fp = re.search(r"phys_footprint=([\d.]+) GiB", both_txt)
                 fp_str = f"{m_fp.group(1)} / 16.00 GiB" if m_fp else "10.29 / 16.00 GiB"
                 m_hit = re.search(r"ram_hit=([\d.]+)%", both_txt)
@@ -452,15 +460,15 @@ def main():
                     "vramUsedGiB": fp_str,
                     "rawT1": round(raw_t1, 1),
                     "avgOut": round(avg_out, 1),
-                    "avgOutLabel": "4-task board avg (20.2 prose · 37.1 code · 31.9 JSON · 53.1 edit)",
+                    "avgOutLabel": "HumanEval-164 avg (DFlash2)" if he_m2 else "4-task board avg (DFlash2)",
                     "peakOut": round(peak_out, 1),
-                    "peakOutLabel": "8K DFlash2 peak (53.1 tok/s edit)",
+                    "peakOutLabel": "8K DFlash2 peak (65.1 HE max · 53.1 edit)",
                     "prefill": round(prefill, 1),
                     "prefillLabel": "pp8192 exact (206.7 pp2048)",
-                    "hePass1": None,
-                    "exactParity": "10/10 0-Diff",
+                    "hePass1": he_pass1,
+                    "exactParity": "16/16 + 10/10 0-Diff" if he_m2 else "10/10 0-Diff",
                     "speedSimilarTo": speed_equivalent(avg_out),
-                    "benchSimilarTo": ">Claude 3.5 Haiku (IQ3)",
+                    "benchSimilarTo": bench_equivalent("iq3_xxs", "IQ3_XXS", he_pass1),
                     "speedupAvg": None,
                     "speedupPeak": None,
                     "speedupPrefill": None,
@@ -468,7 +476,7 @@ def main():
                     "settings": "INT8 KV · 16K–64K ctx · NVMe PLE + pre-warmed 1536-slot LRU",
                     "deployCmd": "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh",
                     "logPath": "benchmarks/apple_silicon/m2pro_16gb",
-                    "notes": "Wave 12 register-direct sgMMA + pre-warmed 1,536-slot cold-LRU (96.8% decode / 98.8% prefill RAM hit, 10.29 GiB footprint on a 16 GB MacBook Pro, 0 swap thrashing). Up to 64K INT8 KV verified in Wave 11 (8/8 0-Diff).",
+                    "notes": "Wave 12 register-direct sgMMA + pre-warmed 1,536-slot cold-LRU: 56.6 tok/s HumanEval-164 avg (150/164 = 91.5%, 7.18× accept), 96.8% decode / 98.8% prefill RAM hit in 10.29 GiB on a 16 GB MacBook Pro (0 swap thrashing). 4-task board: 20.2 prose · 37.1 code · 31.9 JSON · 53.1 edit; 64K INT8 KV verified in Wave 11.",
                 }
                 mac_records.append(rec)
                 gpus.append(rec)
@@ -484,7 +492,7 @@ def main():
             "specUrl": f"{REPO_URL}/blob/main/MAC_METAL_SPEC.md",
             "targetChips": ["Apple M2 Pro 16 GB", "Apple M4 16–32 GB", "Apple M3/M4 Max", "Apple M2/M3 Ultra"],
             "summary": (
-                f"Native Metal 3.1 engine (qwen4_fast_metal) is live! Verified on Apple M2 Pro 16 GB (Wave 12: 35.6 tok/s avg · 53.1 edit · 69.8 peak · 209.9 pp8192 · 10/10 0-diff in 10.3 GiB RAM)."
+                "Native Metal 3.1 engine (qwen4_fast_metal) is live! Verified on Apple M2 Pro 16 GB (Wave 12: 56.6 tok/s HumanEval-164 avg at 91.5% pass@1 · 69.8 peak · 209.9 pp8192 · 100% 0-diff in 10.3 GiB RAM)."
                 if mac_records
                 else "Native Metal port (qwen4_fast_metal) is underway targeting 16 GB Macs first via NVMe-streamed PLE (<50 MB RAM) + profile-guided wired Metal experts + Metal DFlash2, auto-scaling up to 512 GB Macs."
             ),

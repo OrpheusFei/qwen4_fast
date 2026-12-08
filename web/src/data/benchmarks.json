@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T10:57:48Z",
+  "generatedAt": "2026-12-08T11:17:41Z",
   "repoUrl": "https://github.com/chenwainuo/qwen4_fast",
   "hfUrl": "https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast",
   "llamacppBuild": "aa16847",
@@ -735,16 +735,16 @@
       "expertsResident": "96.83% RAM hit (54% wired + 1536-slot LRU)",
       "vramUsedGiB": "10.29 / 16.00 GiB",
       "rawT1": 17.5,
-      "avgOut": 35.6,
-      "avgOutLabel": "4-task board avg (20.2 prose \u00b7 37.1 code \u00b7 31.9 JSON \u00b7 53.1 edit)",
+      "avgOut": 56.6,
+      "avgOutLabel": "HumanEval-164 avg (DFlash2)",
       "peakOut": 69.8,
-      "peakOutLabel": "8K DFlash2 peak (53.1 tok/s edit)",
+      "peakOutLabel": "8K DFlash2 peak (65.1 HE max \u00b7 53.1 edit)",
       "prefill": 209.9,
       "prefillLabel": "pp8192 exact (206.7 pp2048)",
-      "hePass1": null,
-      "exactParity": "10/10 0-Diff",
-      "speedSimilarTo": "0.4\u00d7 Sonnet 4.5",
-      "benchSimilarTo": ">Claude 3.5 Haiku (IQ3)",
+      "hePass1": "150/164 (91.5%)",
+      "exactParity": "16/16 + 10/10 0-Diff",
+      "speedSimilarTo": "0.7\u00d7 Sonnet 4.5",
+      "benchSimilarTo": "~Claude 3.5 Sonnet (91.5% HE)",
       "speedupAvg": null,
       "speedupPeak": null,
       "speedupPrefill": null,
@@ -752,7 +752,7 @@
       "settings": "INT8 KV \u00b7 16K\u201364K ctx \u00b7 NVMe PLE + pre-warmed 1536-slot LRU",
       "deployCmd": "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh",
       "logPath": "benchmarks/apple_silicon/m2pro_16gb",
-      "notes": "Wave 12 register-direct sgMMA + pre-warmed 1,536-slot cold-LRU (96.8% decode / 98.8% prefill RAM hit, 10.29 GiB footprint on a 16 GB MacBook Pro, 0 swap thrashing). Up to 64K INT8 KV verified in Wave 11 (8/8 0-Diff)."
+      "notes": "Wave 12 register-direct sgMMA + pre-warmed 1,536-slot cold-LRU: 56.6 tok/s HumanEval-164 avg (150/164 = 91.5%, 7.18\u00d7 accept), 96.8% decode / 98.8% prefill RAM hit in 10.29 GiB on a 16 GB MacBook Pro (0 swap thrashing). 4-task board: 20.2 prose \u00b7 37.1 code \u00b7 31.9 JSON \u00b7 53.1 edit; 64K INT8 KV verified in Wave 11."
     }
   ],
   "macStatus": {
@@ -764,6 +764,6 @@
       "Apple M3/M4 Max",
       "Apple M2/M3 Ultra"
     ],
-    "summary": "Native Metal 3.1 engine (qwen4_fast_metal) is live! Verified on Apple M2 Pro 16 GB (Wave 12: 35.6 tok/s avg \u00b7 53.1 edit \u00b7 69.8 peak \u00b7 209.9 pp8192 \u00b7 10/10 0-diff in 10.3 GiB RAM)."
+    "summary": "Native Metal 3.1 engine (qwen4_fast_metal) is live! Verified on Apple M2 Pro 16 GB (Wave 12: 56.6 tok/s HumanEval-164 avg at 91.5% pass@1 \u00b7 69.8 peak \u00b7 209.9 pp8192 \u00b7 100% 0-diff in 10.3 GiB RAM)."
   }
 }
