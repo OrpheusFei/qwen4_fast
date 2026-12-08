@@ -39,6 +39,14 @@ Directly measured on real hardware (`temp=0`, deterministic greedy, single-strea
 | **RTX A6000** | 48 GB | `IQ3_XXS` | 134 | **528** | 629 | 5,360 | **4.4×** | 6.6× Sonnet 4.5 | ~Claude 3.5 Sonnet (91.5% HE) |
 | **RTX 2000 Ada** (70W) | 16 GB | `IQ3_XXS` | 70 | **137** | 221 | 579 | — | 1.7× Sonnet 4.5 | >Claude 3.5 Haiku (IQ3) |
 
+## Apple Silicon (Native Metal 3.1 · `tok/s`)
+
+| Chip | Unified RAM | Quant | Raw `T=1` | Avg Out (4-Task) | Peak | Prefill (`pp8192`) | Parity | Speed ~ | Bench ~ |
+|---|---|---|---:|---:|---:|---:|---|---|---|
+| **Apple M2 Pro** (`qwen4_fast_metal`) | 16 GB (`10.3 GiB` wired) | `IQ3_XXS` | 17.6 | **35.6** *(53.1 edit)* | 69.8 | 209.9 | **10/10 0-Diff** | 0.4× Sonnet 4.5 | >Claude 3.5 Haiku (IQ3) |
+
+*Wave 12 on 16 GB M2 Pro (`200 GB/s`): register-direct `simdgroup_half8x8` sgMMA + NVMe-streamed PLE (`0.1–1.8 MiB` SSD, `99.7%` hit) + pre-warmed 1,536-slot cold-expert LRU (`96.8%` decode / `98.8%` prefill RAM hit, zero swap thrashing). Board: `20.2` prose · `37.1` code · `31.9` JSON · `53.1` edit · `69.8` 8K peak · `206.7` `pp2048` / `209.9` `pp8192`. Up to `64K` INT8 KV verified in Wave 11. Raw logs in [`benchmarks/apple_silicon/m2pro_16gb/`](benchmarks/apple_silicon/m2pro_16gb/).*
+
 **Methodology & Transparency Notes:**
 - **Hardware disclosure:** On all GPUs ≥16 GB, **100% (`10,240/10,240`) of MoE experts** stay in VRAM (`14.2–17.6 GiB` for `IQ3_XXS`, `27.9–28.5 GiB` for `NVFP4`/`MXFP6`). On 12 GB cards, the top **77–78% hottest experts** stay in `11.2 GiB` VRAM via `profiles/expert_profile_q4ep.bin` with the cold tail in zero-copy UVA host RAM. On *every* GPU, Qwen4's **PLE n-gram table** (`20.5 GB` FP8 on 32 GB Blackwell, `10.7 GiB` `IQ4_NL` on `IQ3_XXS`) sits in pinned host RAM over zero-copy UVA PCIe.
 - **Host caveats (`*`):** On 12 GB cards, stock `llama.cpp` OOMs at `-ngl 99` and `-ngl 34`, forcing `-ngl 30` (10 CPU layers), which depends heavily on host CPU speed (`31.4 tok/s` on RTX 5070's i5-14500HX vs `10.0` on 3080 Ti, `1.15` on 3060's Xeon E5-2696 v3, and `<0.6` timeout on 4070 Ti's Xeon E5-2673 v4 — `3.5×` shown for 4070 Ti is `pp2048` prefill). The Vast.ai RTX 4080 host had a bandwidth-limited PCIe slot (`~190 MB/s` DMA) that slowed `llama.cpp` (`112.1 tg` / `549 pp`), while `qwen4_fast` stayed at `615` avg / `6,974` PF with 100% experts in VRAM.
@@ -155,7 +163,7 @@ Both commands auto-detect your GPU, pull pre-packed weights, and launch the loca
 | **24–48 GB** | RTX 3090, 4090, A6000, L40S | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `--kv bf16` (`≤64K`) or `--kv int4` (`1M`) · 100% VRAM |
 | **16 GB** | RTX 4070 Ti SUPER, 4080, 5060 Ti, 5070 Ti, 5080, 2000 Ada | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `--kv int8` · 100% experts in VRAM (`14.3 GiB`) |
 | **12 GB** | RTX 3060, 3080 Ti, 4070 Ti, 5070 | `iq3_xxs/` (`qwen4_fast_iq`) | ~27 GB | `--kv int8 --expert-profile profiles/expert_profile_q4ep.bin` |
-| **Apple Silicon (WIP)** | M2 Pro 16 GB → M4 Ultra | `iq3_xxs/` (`qwen4_fast_metal`) | ~27 GB | See [`MAC_METAL_SPEC.md`](MAC_METAL_SPEC.md) (NVMe PLE + wired Metal) |
+| **Apple Silicon (Metal 3.1)** | M2 Pro 16 GB → M4 Ultra | `iq3_xxs/` (`qwen4_fast_metal`) | ~27 GB | Auto-detected by `bash deploy.sh` (NVMe PLE + wired Metal + pre-warmed LRU; [`MAC_METAL_SPEC.md`](MAC_METAL_SPEC.md)) |
 
 <details>
 <summary><b>Manual Commands: 1M Context · Accuracy Suites · Building from Upstream HF Sources</b></summary>

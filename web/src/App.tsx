@@ -51,10 +51,12 @@ function fmtQuantShort(raw: string): string {
 }
 
 function fmtMaxCtxShort(gpu: GpuBenchmark): string {
+  if (gpu.category === 'apple_silicon') return 'Up to 64K ctx';
   return gpu.vramGb >= 24 ? 'Up to 1M ctx' : 'Up to 256K ctx';
 }
 
 function fmtMaxCtxDetail(gpu: GpuBenchmark): string {
+  if (gpu.category === 'apple_silicon') return '16K–64K (INT8 KV)';
   if (gpu.track === 'nvfp4') return '1M (64K BF16 · 512K FP8 · 1M INT4)';
   if (gpu.vramGb >= 24) return '1M (64K BF16 · 1M INT4)';
   return 'Up to 256K';
@@ -214,8 +216,8 @@ export default function App() {
           <h1>The fastest local AI for home hardware, streamlined.</h1>
           <p className="hero-lead">
             Qwen4-35B-A3B running <span style={{ whiteSpace: 'nowrap' }}>4×–30×</span> faster than
-            llama.cpp on the GPU you already own — tested across {uniqueGpuCount} real cards from a
-            12 GB RTX 3060 to an RTX 3090 or 5090.
+            llama.cpp on the GPU you already own — tested across {uniqueGpuCount} real devices from
+            a 16 GB M2 Pro Mac and 12 GB RTX 3060 to an RTX 3090 or 5090.
           </p>
 
           <div className="os-switch" role="tablist" aria-label="Operating system">
