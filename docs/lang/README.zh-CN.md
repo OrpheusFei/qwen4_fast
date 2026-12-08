@@ -92,12 +92,12 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 
 ### 高难度推理、编程与工具调用实测（`1× RTX 5090`, `--fp6`）
 
-通过本地服务 `tools/serve.py` 端到端实测（`temp=0` 贪心，严格 `8,192` token 上限；完整 64K Qwen4 官方采样 `avg@4` 评测正在 RTX 5090 上运行）。原始记录：[`benchmarks/quality/rtx5090_fp6_quality.json`](../../benchmarks/quality/rtx5090_fp6_quality.json)。
+通过本地服务 `tools/serve.py` 端到端实测。原始记录：[`benchmarks/quality/rtx5090_fp6_gpqa198_32k.json`](../../benchmarks/quality/rtx5090_fp6_gpqa198_32k.json) 与 [`benchmarks/quality/rtx5090_fp6_quality.json`](../../benchmarks/quality/rtx5090_fp6_quality.json)。
 
-| 基准 | RTX 5090 `--fp6` *(8K 贪心)* | 平均速度 | 协议与对照说明 |
+| 基准 | RTX 5090 `--fp6` | 吞吐速度 | 协议与对照说明 |
 |---|---:|---:|---|
-| **GPQA Diamond**（198 道研究生科学题） | **75.3%** *(149/198)* | 584 tok/s | 未截断题正确率 **93.4%**（142/152）；同条件 `UD-Q4_K_M` 为 **79.8%** @ 345 tok/s；官方 BF16 `86.9%` 为 32K–64K `avg@4` |
-| **LiveCodeBench v6**（175 道 2025 新题） | **48.0%** *(84/175)* | 598 tok/s | Easy **43/43 (100%)** · Medium **31/52 (59.6%)** · Hard `10/80`（8K 上限） |
+| **GPQA Diamond**（198 道研究生科学题） | **84.3%** *(167/198)* | 411 tok/s *(中位 533 · 峰值 908)* | Qwen4 官方采样（`temp=1.0, top_p=0.95, top_k=20`，`32K` 上限，`avg@1`，142 万 token）；未截断题 **91.6%**（163/178）；官方 BF16 `86.9%` 为 `64K avg@4` |
+| **LiveCodeBench v6**（175 道 2025 新题） | **48.0%** *(84/175)* | 598 tok/s | `8K` 贪心上限 · Easy **43/43 (100%)** · Medium **31/52 (59.6%)** · Hard `10/80` |
 | **BFCL v3 工具调用**（1,240 条提示） | **85.4%** *(1,059/1,240)* | 569 tok/s | Simple **91.8%** · Multiple **90.5%** · Parallel **85.5%** · Parallel-Multiple **81.5%** |
 
 ---

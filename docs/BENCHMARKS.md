@@ -95,13 +95,14 @@ Covers algorithmic Python coding + `<|thought|>`, multi-turn XML tool calling, C
 
 Evaluated end-to-end against `tools/serve.py` (`/v1/chat/completions`) using [`tools/eval_quality_suite.py`](../tools/eval_quality_suite.py) on `1× RTX 5090` (`NVFP4+MXFP6 --fp6`, greedy `temp=0`, strict `8,192`-token cap, `reasoning_effort=high` on GPQA/LCB and `low` on BFCL). Raw per-item receipts: [`benchmarks/quality/rtx5090_fp6_quality.json`](../benchmarks/quality/rtx5090_fp6_quality.json).
 
-> **Note on Official 64K Sampled Protocol:** Qwen's official BF16 reference GPQA score (`86.9%`) uses sampled `avg@4` with a `32K–64K` token budget. Under our `8,192`-token greedy cap below, `46/198` GPQA questions and most Hard LiveCodeBench problems hit the 8K thinking limit. The full **64K Qwen4-official sampled `avg@4`** evaluation (enabled by v0.3.0 exact speculative sampling in `csrc/sampling.cuh`) is currently running on RTX 5090 and will be appended upon completion.
+> **Qwen4 Official Sampled Protocol (`32K` budget, `GEN_S` speculative sampling):** Enabled by v0.3.0 exact speculative sampling (`csrc/sampling.cuh`, `temp=1.0, top_p=0.95, top_k=20`, `max_tokens=32768`, `avg@1`), flagship RTX 5090 `--fp6` jumped from `75.3%` (strict `8K` greedy cap) to **`84.34%` (`167/198`)** overall and **`91.57%` (`163/178`)** on non-truncated answers across `1,420,931` completion tokens at **`411.1 tok/s` weighted avg (`533.4 tok/s` median · `739.7 tok/s` p90 · `907.8 tok/s` peak)** (`benchmarks/quality/rtx5090_fp6_gpqa198_32k.json`). Qwen's published BF16 reference (`86.9%`) uses a `64K` `avg@4` budget (20/198 questions still hit our `32K` cap).
 
 | Benchmark | Category / Slice | Passed / Total | Score | Avg Throughput | Total Completion Tokens | Wall Time |
 |---|---|---:|---:|---:|---:|---:|
-| **GPQA Diamond** | Overall (8K greedy cap) | `149 / 198` | **75.25%** | `584.0 tok/s` | `617,053` | `1,064.2 s` |
-| **GPQA Diamond** | Non-truncated (`finish="stop"`) | `142 / 152` | **93.4%** | — | — | — |
-| **GPQA Diamond** | *`Unsloth UD-Q4_K_M` (same 8K cap)* | `158 / 198` | **79.8%** | `345 tok/s` | — | — |
+| **GPQA Diamond** | **Official 32K Sampled (`1.0/0.95/20`, `avg@1`)** | **`167 / 198`** | **84.34%** | `411.1 tok/s` *(533 med · 908 peak)* | `1,420,931` | `3,464.2 s` |
+| ↳ Non-truncated | `finish="stop"` (`32K` sampled) | `163 / 178` | **91.57%** | — | — | — |
+| **GPQA Diamond** | Legacy 8K greedy cap (`--fp6`) | `149 / 198` | 75.25% | `584.0 tok/s` | `617,053` | `1,064.2 s` |
+| **GPQA Diamond** | *`Unsloth UD-Q4_K_M` (same 8K greedy cap)* | `158 / 198` | **79.8%** | `345 tok/s` | — | — |
 | **LiveCodeBench v6** | Overall (`175` unseen 2025) | `84 / 175` | **48.0%** | `598.3 tok/s` | `764,773` | `1,322.8 s` |
 | ↳ Easy / Medium / Hard | `43/43` · `31/52` · `10/80` | — | **100.0%** / **59.6%** / `12.5%` | — | — | — |
 | **BFCL v3 Tool Calling** | Overall (`1,240` prompts) | `1,059 / 1,240` | **85.4%** | `569.3 tok/s` | `187,063` | `401.4 s` |

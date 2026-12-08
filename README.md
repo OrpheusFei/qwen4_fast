@@ -109,12 +109,12 @@ Full `248,320`-vocabulary FP32 `KL(P_bf16 || P_quant)` across **WikiText-2 raw**
 
 ### Non-Saturated Reasoning, Coding & Tool-Calling (`1× RTX 5090`, `--fp6`)
 
-Measured end-to-end through `tools/serve.py` (`tools/eval_quality_suite.py`, deterministic greedy `temp=0`, strict `8,192`-token cap, `reasoning_effort=high` on GPQA/LCB and `low` on BFCL). Raw receipts: [`benchmarks/quality/rtx5090_fp6_quality.json`](benchmarks/quality/rtx5090_fp6_quality.json).
+Measured end-to-end through `tools/serve.py` (`tools/eval_quality_suite.py`). Raw receipts: [`benchmarks/quality/rtx5090_fp6_gpqa198_32k.json`](benchmarks/quality/rtx5090_fp6_gpqa198_32k.json) and [`benchmarks/quality/rtx5090_fp6_quality.json`](benchmarks/quality/rtx5090_fp6_quality.json).
 
-| Benchmark | RTX 5090 `--fp6` *(8K greedy)* | Avg Speed | Protocol & Reference Notes |
+| Benchmark | RTX 5090 `--fp6` | Throughput | Protocol & Reference Notes |
 |---|---:|---:|---|
-| **GPQA Diamond** (`198` grad science Qs) | **75.3%** *(149/198)* | 584 tok/s | **93.4%** (142/152) on non-truncated answers; `UD-Q4_K_M` **79.8%** @ 345 tok/s; Qwen BF16 ref `86.9%` uses 32K–64K `avg@4` *(full 64K sampled `avg@4` eval running)* |
-| **LiveCodeBench v6** (`175` unseen 2025) | **48.0%** *(84/175)* | 598 tok/s | Easy **43/43 (100%)** · Medium **31/52 (59.6%)** · Hard `10/80` (8K cap) |
+| **GPQA Diamond** (`198` grad science Qs) | **84.3%** *(167/198)* | 411 tok/s *(533 med · 908 peak)* | Qwen4 official sampling (`temp=1.0, top_p=0.95, top_k=20`, `32K` cap, `avg@1`, `1.42M` tok); **91.6%** (`163/178`) non-truncated; Qwen BF16 ref `86.9%` uses `64K avg@4` |
+| **LiveCodeBench v6** (`175` unseen 2025) | **48.0%** *(84/175)* | 598 tok/s | `8K` greedy cap · Easy **43/43 (100%)** · Medium **31/52 (59.6%)** · Hard `10/80` |
 | **BFCL v3 Tool Calling** (`1,240` prompts) | **85.4%** *(1,059/1,240)* | 569 tok/s | Simple **91.8%** · Multiple **90.5%** · Parallel **85.5%** · Parallel-Multiple **81.5%** |
 
 ---

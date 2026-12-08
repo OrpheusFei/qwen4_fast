@@ -439,13 +439,13 @@ export default function App() {
 
             <div className="bench-cards">
               <div className="bench-card">
-                <div className="bench-card-label">GPQA Diamond (198 Qs · 8K cap)</div>
+                <div className="bench-card-label">GPQA Diamond (198 Qs · 32K sampled)</div>
                 <div className="bench-card-val">
-                  <span className="accent">79.8%</span>
-                  <span className="bench-card-tag">UD-Q4_K_M</span>
+                  <span className="accent">84.3%</span>
+                  <span className="bench-card-tag">--fp6</span>
                 </div>
                 <div className="bench-card-meta">
-                  <span className="mono">158/198</span> @ 345 tok/s · <span className="mono">--fp6</span>: 75.3% (<span className="mono">142/152 = 93.4%</span> non-truncated) @ 584 tok/s · Matched 64K sampled avg@4 vs 86.9% BF16 running
+                  <span className="mono">167/198</span> (<span className="mono">163/178 = 91.6%</span> non-truncated) @ <span className="mono">411 tok/s</span> avg / <span className="mono">533 tok/s</span> median · Qwen4 sampled (<span className="mono">1.0/0.95/20</span>)
                 </div>
               </div>
               <div className="bench-card">
@@ -471,33 +471,42 @@ export default function App() {
             </div>
 
             <section className="bench-block">
-              <h2>Non-Saturated Quality Matrix (1× RTX 5090 · Greedy 8K Cap)</h2>
+              <h2>Non-Saturated Quality Matrix (1× RTX 5090)</h2>
               <p className="bench-sub">
                 Evaluated end-to-end through <span className="mono">tools/serve.py</span> with{' '}
                 <span className="mono">tools/eval_quality_suite.py</span> (<span className="mono">reasoning=high</span> on GPQA/LCB,{' '}
                 <span className="mono">low</span> on BFCL).{' '}
                 <a
                   className="inline-link"
+                  href={`${data.repoUrl}/blob/main/benchmarks/quality/rtx5090_fp6_gpqa198_32k.json`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  GPQA 32K receipt ↗
+                </a>{' '}
+                ·{' '}
+                <a
+                  className="inline-link"
                   href={`${data.repoUrl}/blob/main/benchmarks/quality/rtx5090_fp6_quality.json`}
                   target="_blank"
                   rel="noreferrer"
                 >
-                  Raw JSON receipts ↗
+                  LCB/BFCL receipt ↗
                 </a>
                 <span
                   className="chip"
-                  title="Qwen4-official 64K-token avg@4 GPQA run in progress on RTX 5090. Results publish only from saved logs."
+                  title="Verified on 1× RTX 5090 (--fp6) using Qwen4 official sampling (temp=1.0, top_p=0.95, top_k=20, 32K cap)."
                 >
-                  64K avg@4 · verifying · <time dateTime={VERIFY_ASOF}>{VERIFY_ASOF}</time>
+                  32K Qwen4 sampled · verified · <time dateTime={VERIFY_ASOF}>{VERIFY_ASOF}</time>
                 </span>
               </p>
               <TableWrap label="Non-Saturated Quality Matrix">
                 <table className="bench-table">
                   <thead>
                     <tr>
-                      <th>Quant / Ref</th>
-                      <th className="num" title="GPQA Diamond (198 questions)">GPQA (198)</th>
-                      <th className="num" title="LiveCodeBench v6 (175 unseen 2025 problems)">LCB v6 (175)</th>
+                      <th>Quant / Engine</th>
+                      <th className="num" title="GPQA Diamond (198 questions, 32K Qwen4 sampled 1.0/0.95/20 on --fp6; 8K greedy on UD-Q4_K_M)">GPQA (198)</th>
+                      <th className="num" title="LiveCodeBench v6 (175 unseen 2025 problems, 8K cap)">LCB v6 (175)</th>
                       <th className="num" title="BFCL v3 Tool Calling (1,240 prompts)">BFCL v3</th>
                       <th className="num" title="HumanEval-164 pass@1">HE-164</th>
                       <th className="num" title="GSM8K-200">GSM8K</th>
@@ -507,9 +516,9 @@ export default function App() {
                   <tbody>
                     <tr>
                       <td className="dev mono">NVFP4+MXFP6 (--fp6 · 32 GB)</td>
-                      <td className="num mono">
-                        <span className="v">75.3%</span>
-                        <span className="u">584 t/s</span>
+                      <td className="num mono hi">
+                        <span className="v">84.3%*</span>
+                        <span className="u">411 t/s (533 med)</span>
                       </td>
                       <td className="num mono hi">
                         <span className="v">48.0%</span>
@@ -528,9 +537,9 @@ export default function App() {
                     </tr>
                     <tr>
                       <td className="dev mono">Unsloth UD-Q4_K_M (qwen4_fast_iq)</td>
-                      <td className="num mono hi">
+                      <td className="num mono">
                         <span className="v">79.8%</span>
-                        <span className="u">345 t/s</span>
+                        <span className="u">345 t/s (8K cap)</span>
                       </td>
                       <td className="num mono muted"><NA /></td>
                       <td className="num mono muted"><NA /></td>
@@ -551,7 +560,7 @@ export default function App() {
                 </table>
               </TableWrap>
               <p className="bench-foot">
-                All rows in this table use identical harnesses (strict 8,192-token greedy cap for GPQA/LCB/BFCL; Dec 8 <span className="mono">tokenizer-compat</span> harness for HE-164). Qwen&apos;s published BF16 GPQA ref (86.9%) uses a 32K–64K sampled <span className="mono">avg@4</span> protocol and is intentionally excluded from the 8K-cap column — under our 8K cap, 46/198 questions on <span className="mono">--fp6</span> hit the limit (142/152 = 93.4% on completed answers). Our matched 64K sampled <span className="mono">avg@4</span> eval is currently running on RTX 5090. 1M Needle PASS spans 2K–1M context. — = not measured.
+                *<span className="mono">--fp6</span> GPQA Diamond 84.34% (167/198) uses Qwen4 official sampling (<span className="mono">temp=1.0, top_p=0.95, top_k=20</span>, <span className="mono">32K</span> cap, <span className="mono">avg@1</span>) across 1.42M tokens at 411.1 tok/s weighted avg / 533.4 tok/s median / 907.8 tok/s peak; accuracy on the 178 non-truncated answers is 163/178 (91.57%; 20/198 hit the 32K cap). Qwen&apos;s published BF16 ref (86.9%) uses a 64K <span className="mono">avg@4</span> budget. Under the stricter 8K greedy cap, <span className="mono">--fp6</span> scored 75.3% (142/152 = 93.4% non-truncated) and <span className="mono">UD-Q4_K_M</span> scored 79.8%. 1M Needle PASS spans 2K–1M context. — = not measured.
               </p>
               <p id="fn-he" className="bench-foot">
                 † HumanEval-164 pass@1 above is from the canonical Dec 8 multi-GPU harness (<span className="mono">benchmarks/multi_gpu/rtx5090</span>): <span className="mono">--fp6</span> 90.9% (149/164) @ 1,371 tok/s · <span className="mono">--fp4</span> 90.2% (148/164) @ 1,480 tok/s. On the matched Wave 21 BF16-head ablation harness (<span className="mono">benchmarks/r4_final_acc_humaneval164.txt</span> vs <span className="mono">benchmarks/rtx5090_ablation_humaneval164.txt</span>), <span className="mono">--fp6</span> scored 94.5% (155/164) vs 92.7% (152/164) BF16-head ref, and GSM8K 98.5% (197/200) vs 98.5%–99.0% BF16-head ref. For strict apples-to-apples fidelity vs official uncompressed <span className="mono">Qwen/Qwen4-35B-A3B</span> BF16, see Dual-Track KL Divergence below.
