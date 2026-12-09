@@ -67,10 +67,10 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 
 | Serious Task (`1× RTX 3090 350 W`, byte-identical Shard 1 SHA-256 `513d029c8c267ee0...`, `64K` INT8 KV, `temp=0.0`) | `qwen4_fast v0.3.1` (`--mode hybrid`) | `Strata v0.2.29` (`--draft dflash2`) | Speedup & Code Verification | 1.0× Video |
 |---|---|---|---|---|
-| **21.7K API Gateway Refactor + 4 Bug Fixes** (`21,698` ptok → `~10K` tok, 5 files) | **`24.47 s`** (`487.9 t/s`, TTFT `3.99 s`) | `33.42 s` (`346.0 t/s`, TTFT `4.50 s`) | **`1.37×` faster (`8.95 s` saved)** · `5/5` syntax, **`21/21`** model tests & **`5/5`** hidden bug-fix tests PASS on both | [`refactor_21k_1x.mp4`](assets/a2a_rtx3090_refactor_21k_1x.mp4) |
+| **21.7K API Gateway Refactor + 4 Bug Fixes** (`21,698` ptok → `~10K` tok, 5 files) | **`24.47 s`** (`487.9 t/s`, TTFT `3.99 s`) | `33.42 s` (`346.0 t/s`, TTFT `4.50 s`) | **`1.37×` faster (`8.94 s` saved)** · `5/5` syntax, **`21/21`** model tests & **`5/5`** hidden bug-fix tests PASS on both | [`refactor_21k_1x.mp4`](assets/a2a_rtx3090_refactor_21k_1x.mp4) |
 | **12K-Token Multi-File DAG Workflow Engine** (`12,505` ptok → `12,288` tok, 5 modules) | **`28.17 s`** (`474.9 t/s`, TTFT `2.30 s`) | `37.96 s` (`347.6 t/s`, TTFT `2.61 s`) | **`1.35×` faster (`9.79 s` saved)** · `5/5` syntax & `4/5` hidden functional tests tied on both (both hit 12K cap mid-test-file) | [`repobuild_1x.mp4`](assets/a2a_rtx3090_repobuild_1x.mp4) |
-| **Full 164-Problem `HumanEval-164` Suite** (164 real Python tasks, pure inference wall) | **`54.99 s`** (`853.9 t/s`, **`151/164`**) | `102.05 s` (`452.9 t/s`, `151/164`) | **`1.86×` faster (`47.06 s` saved)** · exact **`151/164 (92.07%)`** pass@1 tie | [`humaneval164_1x.mp4`](assets/a2a_rtx3090_humaneval164_1x.mp4) |
-| **Combined 3-Task Total** | **`107.63 s` (1m 48s)** | `173.43 s` (2m 53s) | **`1.61×` faster (`65.80 s` saved)** · `4/4 128/128 (0-DIFF PASS)` · `sm_86 STACK: 0` | [`benchmarks/a2a_rtx3090_longtasks/`](benchmarks/a2a_rtx3090_longtasks/) |
+| **Full 164-Problem `HumanEval-164` Suite** (164 real Python tasks, pure inference wall) | **`55.00 s`** (`853.9 t/s`, **`151/164`**) | `102.05 s` (`452.9 t/s`, `151/164`) | **`1.86×` faster (`47.05 s` saved)** · exact **`151/164 (92.07%)`** pass@1 tie | [`humaneval164_1x.mp4`](assets/a2a_rtx3090_humaneval164_1x.mp4) |
+| **Combined 3-Task Total** | **`107.64 s` (1m 48s)** | `173.43 s` (2m 53s) | **`1.61×` faster (`65.79 s` saved)** · `4/4 128/128 (0-DIFF PASS)` · `sm_86 STACK: 0` | [`benchmarks/a2a_rtx3090_longtasks/`](benchmarks/a2a_rtx3090_longtasks/) |
 
 Short 512-tok side-by-side clips: [`a2a_rtx3090_code_1x.mp4`](assets/a2a_rtx3090_code_1x.mp4) · [`a2a_rtx3090_long16k_1x.mp4`](assets/a2a_rtx3090_long16k_1x.mp4)
 

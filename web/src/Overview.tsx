@@ -108,9 +108,9 @@ const DEMO_CAPTIONS: Record<DemoKey, ReactNode> = {
       <span className="mono">HumanEval-164</span> Python coding problems on 1× RTX 3090 (byte-identical{' '}
       <span className="mono">UD-IQ4_XS</span>, <span className="mono">temp=0</span>):{' '}
       <span className="mono">qwen4_fast</span> completes the entire suite in{' '}
-      <span className="mono">54.99 s</span> (<span className="mono">853.9 t/s</span>) vs{' '}
+      <span className="mono">55.00 s</span> (<span className="mono">853.9 t/s</span>) vs{' '}
       <span className="mono">Strata v0.2.29</span> in <span className="mono">102.05 s</span> (
-      <span className="mono">452.9 t/s</span>) — <strong>1.86× faster (47.06 s saved)</strong> with an exact{' '}
+      <span className="mono">452.9 t/s</span>) — <strong>1.86× faster (47.05 s saved)</strong> with an exact{' '}
       <span className="mono">151/164 (92.07%)</span> unit-test tie.
     </>
   ),

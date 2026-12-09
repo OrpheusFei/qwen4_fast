@@ -212,7 +212,7 @@ const H2H_ACC_ROWS = [
     qScore: '21/21 + 5/5 PASS', qSpeed: '487.9 t/s · 24.47s',
     sScore: '21/21 + 5/5 PASS', sSpeed: '346.0 t/s · 33.42s',
     accWin: 'tie' as const, speedWin: 'q' as const,
-    note: 'Exact 100% PASS tie · 1.37× faster (8.95s saved · 21,698 ptok)',
+    note: 'Exact 100% PASS tie · 1.37× faster (8.94s saved · 21,698 ptok)',
   },
   {
     bench: '12K Multi-File DAG Engine Build',
@@ -225,10 +225,10 @@ const H2H_ACC_ROWS = [
   {
     bench: 'HumanEval-164 (164 tasks, pure wall)',
     hw: 'RTX 3090 350 W · UD-IQ4_XS',
-    qScore: '151/164 (92.07%)', qSpeed: '853.9 t/s · 54.99s',
+    qScore: '151/164 (92.07%)', qSpeed: '853.9 t/s · 55.00s',
     sScore: '151/164 (92.07%)', sSpeed: '452.9 t/s · 102.05s',
     accWin: 'tie' as const, speedWin: 'q' as const,
-    note: 'Exact 0.00% tie · 1.86× faster (47.06s saved · 107.6s vs 173.4s total)',
+    note: 'Exact 0.00% tie · 1.86× faster (47.05s saved · 107.64s vs 173.43s total)',
   },
 ] as const;
 
