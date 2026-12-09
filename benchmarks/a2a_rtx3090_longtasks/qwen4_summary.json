@@ -1,0 +1,88 @@
+{
+  "schema": "qwen4_fast.long_tasks_a2a.v1",
+  "label": "qwen4",
+  "model_id": "qwen4-35b-a3b",
+  "temperature": 0.0,
+  "enable_thinking": false,
+  "tasks": {
+    "task1_repo_build": {
+      "prompt_sha256": "7286003448fc86f0",
+      "prompt_chars": 45515,
+      "usage": {
+        "prompt_tokens": 12505,
+        "completion_tokens": 12288,
+        "total_tokens": 24793
+      },
+      "finish_reason": "length",
+      "ttft_s": 2.29949,
+      "t_end": 28.17158,
+      "decode_tps": 474.91,
+      "prefill_tps": 5438.2,
+      "gpu_mem_mib": 21414,
+      "n_events": 2483,
+      "output_chars": 55264,
+      "verification": {
+        "files_extracted": 5,
+        "file_list": [
+          "workflow/__init__.py",
+          "workflow/cli.py",
+          "workflow/dag.py",
+          "workflow/runner.py",
+          "workflow/store.py"
+        ],
+        "syntax_ok": 5,
+        "syntax_total": 5,
+        "model_tests_passed": 0,
+        "model_tests_total": 0,
+        "hidden_tests_passed": 4,
+        "hidden_tests_total": 5,
+        "errors": [
+          "test_hw4_runner_executes_diamond_dag: OperationalError: no such column: changes"
+        ]
+      }
+    },
+    "task2_refactor_18k": {
+      "prompt_sha256": "63df712bafaee0c7",
+      "prompt_chars": 80266,
+      "usage": {
+        "prompt_tokens": 21698,
+        "completion_tokens": 9995,
+        "total_tokens": 31693
+      },
+      "finish_reason": "stop",
+      "ttft_s": 3.99159,
+      "t_end": 24.47493,
+      "decode_tps": 487.91,
+      "prefill_tps": 5435.9,
+      "gpu_mem_mib": 21414,
+      "n_events": 1832,
+      "output_chars": 40749,
+      "verification": {
+        "files_extracted": 5,
+        "file_list": [
+          "gateway/cache.py",
+          "gateway/limiter.py",
+          "gateway/pool.py",
+          "gateway/router.py",
+          "tests/test_gateway_regression.py"
+        ],
+        "syntax_ok": 5,
+        "syntax_total": 5,
+        "model_tests_passed": 21,
+        "model_tests_total": 21,
+        "hidden_tests_passed": 5,
+        "hidden_tests_total": 5,
+        "errors": []
+      }
+    },
+    "task3_humaneval164": {
+      "passed": 151,
+      "total": 164,
+      "pass@1_pct": 92.07,
+      "pure_gen_wall_s": 54.995,
+      "decode_tps": 853.9,
+      "total_completion_tokens": 27516,
+      "gpu_mem_mib": 21414
+    }
+  }
+}

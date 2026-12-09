@@ -24,23 +24,31 @@ import {
 /* Static content                                                      */
 /* ------------------------------------------------------------------ */
 
-type DemoKey = 'code' | 'long' | 'chart' | 'chat';
+type DemoKey = 'refactor' | 'humaneval' | 'repobuild' | 'chart' | 'chat';
 type ChatViewKey = 'artifacts' | 'workspace' | 'light';
 
 const DEMO_TABS: { value: DemoKey; label: ReactNode }[] = [
   {
-    value: 'code',
+    value: 'refactor',
     label: (
       <>
-        vs Strata · Code <span className="seg-meta">1.0×</span>
+        21.7K Refactor <span className="seg-meta">1.0×</span>
       </>
     ),
   },
   {
-    value: 'long',
+    value: 'humaneval',
     label: (
       <>
-        vs Strata · 20K Debug <span className="seg-meta">1.0×</span>
+        164-Task Suite <span className="seg-meta">1.0×</span>
+      </>
+    ),
+  },
+  {
+    value: 'repobuild',
+    label: (
+      <>
+        12K Repo Build <span className="seg-meta">1.0×</span>
       </>
     ),
   },
@@ -81,22 +89,40 @@ const SHOTS: Record<ChatViewKey, { src: string; alt: string; title: string }> = 
 };
 
 const DEMO_CAPTIONS: Record<DemoKey, ReactNode> = {
-  code: (
+  refactor: (
     <>
-      Unedited 1.0× real-time side-by-side on 1× RTX 3090 using identical SHA-256 verified{' '}
-      <span className="mono">UD-IQ4_XS</span> weights (64K INT8 KV, <span className="mono">temp=0</span>,{' '}
-      <span className="mono">512</span> tokens, Python LRU+TTL cache): <span className="mono">qwen4_fast</span> finishes
-      in <span className="mono">1.05 s</span> vs <span className="mono">Strata v0.2.29</span> in{' '}
-      <span className="mono">1.81 s</span>.
+      Unedited 1.0× real-time side-by-side on 1× RTX 3090 using byte-identical SHA-256{' '}
+      <span className="mono">UD-IQ4_XS</span> weights (64K INT8 KV, <span className="mono">temp=0</span>): cold{' '}
+      <span className="mono">21,698</span>-token API gateway refactor + 4 bug fixes + circuit breaker + Prometheus
+      export (~10K output tokens). <span className="mono">qwen4_fast</span> finishes in{' '}
+      <span className="mono">24.47 s</span> (<span className="mono">487.9 t/s</span>) vs{' '}
+      <span className="mono">Strata v0.2.29</span> in <span className="mono">33.42 s</span> (
+      <span className="mono">346.0 t/s</span>, <strong>1.37× faster</strong>) — both passing{' '}
+      <span className="mono">5/5</span> syntax, <span className="mono">21/21</span> model tests, and{' '}
+      <span className="mono">5/5</span> hidden bug-fix regression tests.
     </>
   ),
-  long: (
+  humaneval: (
     <>
-      Unedited 1.0× real-time side-by-side on 1× RTX 3090 using identical <span className="mono">UD-IQ4_XS</span>{' '}
-      weights on a cold <span className="mono">20,467</span>-token multi-file codebase debugging prompt (+{' '}
-      <span className="mono">512</span> tokens): <span className="mono">qwen4_fast</span> finishes in{' '}
-      <span className="mono">4.95 s</span> vs <span className="mono">Strata v0.2.29</span> in{' '}
-      <span className="mono">5.81 s</span>.
+      Unedited 1.0× real-time side-by-side across all <span className="mono">164</span> canonical{' '}
+      <span className="mono">HumanEval-164</span> Python coding problems on 1× RTX 3090 (byte-identical{' '}
+      <span className="mono">UD-IQ4_XS</span>, <span className="mono">temp=0</span>):{' '}
+      <span className="mono">qwen4_fast</span> completes the entire suite in{' '}
+      <span className="mono">54.99 s</span> (<span className="mono">853.9 t/s</span>) vs{' '}
+      <span className="mono">Strata v0.2.29</span> in <span className="mono">102.05 s</span> (
+      <span className="mono">452.9 t/s</span>) — <strong>1.86× faster (47.06 s saved)</strong> with an exact{' '}
+      <span className="mono">151/164 (92.07%)</span> unit-test tie.
+    </>
+  ),
+  repobuild: (
+    <>
+      Unedited 1.0× real-time multi-file build on 1× RTX 3090 (byte-identical <span className="mono">UD-IQ4_XS</span>):
+      cold <span className="mono">12,505</span>-token repo spec → <span className="mono">12,288</span>-token persistent
+      SQLite WAL DAG workflow engine across 5 production modules. <span className="mono">qwen4_fast</span> finishes in{' '}
+      <span className="mono">28.17 s</span> (<span className="mono">474.9 t/s</span>) vs{' '}
+      <span className="mono">Strata v0.2.29</span> in <span className="mono">37.96 s</span> (
+      <span className="mono">347.6 t/s</span>, <strong>1.35× faster</strong>), tying <span className="mono">5/5</span>{' '}
+      syntax &amp; <span className="mono">4/5</span> hidden functional tests.
     </>
   ),
   chart: (
@@ -394,7 +420,7 @@ function WindowChrome({ title, light, url = true }: { title: string; light?: boo
 }
 
 function Showcase() {
-  const [demo, setDemo] = useState<DemoKey>('code');
+  const [demo, setDemo] = useState<DemoKey>('refactor');
   const [chatView, setChatView] = useState<ChatViewKey>('artifacts');
   const reduce = prefersReducedMotion();
   const s = SHOTS[chatView];
@@ -408,14 +434,32 @@ function Showcase() {
 
       <div className={`stage stage-${demo}`}>
         <div className="stage-glow" aria-hidden="true" />
-        {demo === 'code' && (
+        {demo === 'refactor' && (
           <figure className="win">
-            <WindowChrome title="qwen4_fast v0.3.1 (--mode hybrid) vs Strata v0.2.29 (--draft dflash2) · Code 1.0×" url={false} />
+            <WindowChrome title="qwen4_fast v0.3.1 (--mode hybrid) vs Strata v0.2.29 (--draft dflash2) · 21.7K Refactor 1.0×" url={false} />
             <video
-              key="a2a-code-v031b"
+              key="a2a-refactor-v031c"
               className="win-media"
-              src="/demos/a2a_rtx3090_code_1x.mp4?v=031b"
-              poster="/demos/a2a_rtx3090_code_poster.png?v=031b"
+              src="/demos/a2a_rtx3090_refactor_21k_1x.mp4?v=031c"
+              poster="/demos/a2a_rtx3090_refactor_21k_poster.png?v=031c"
+              autoPlay={!reduce}
+              muted
+              loop={!reduce}
+              playsInline
+              controls
+              width={1280}
+              height={720}
+            />
+          </figure>
+        )}
+        {demo === 'humaneval' && (
+          <figure className="win">
+            <WindowChrome title="qwen4_fast v0.3.1 vs Strata v0.2.29 · Full 164-Problem HumanEval Suite 1.0×" url={false} />
+            <video
+              key="a2a-humaneval-v031c"
+              className="win-media"
+              src="/demos/a2a_rtx3090_humaneval164_1x.mp4?v=031c"
+              poster="/demos/a2a_rtx3090_humaneval164_poster.png?v=031c"
               autoPlay={!reduce}
               muted
               loop={!reduce}
@@ -426,21 +470,21 @@ function Showcase() {
             />
           </figure>
         )}
-        {demo === 'long' && (
+        {demo === 'repobuild' && (
           <figure className="win">
-            <WindowChrome title="qwen4_fast v0.3.1 (--mode hybrid) vs Strata v0.2.29 (--draft dflash2) · 20K Debug 1.0×" url={false} />
+            <WindowChrome title="qwen4_fast v0.3.1 vs Strata v0.2.29 · 12K-Token Multi-File Repo Build 1.0×" url={false} />
             <video
-              key="a2a-long-v031b"
+              key="a2a-repobuild-v031c"
               className="win-media"
-              src="/demos/a2a_rtx3090_long16k_1x.mp4?v=031b"
-              poster="/demos/a2a_rtx3090_long16k_poster.png?v=031b"
+              src="/demos/a2a_rtx3090_repobuild_1x.mp4?v=031c"
+              poster="/demos/a2a_rtx3090_repobuild_poster.png?v=031c"
               autoPlay={!reduce}
               muted
               loop={!reduce}
               playsInline
               controls
-              width={1920}
-              height={1080}
+              width={1280}
+              height={720}
             />
           </figure>
         )}

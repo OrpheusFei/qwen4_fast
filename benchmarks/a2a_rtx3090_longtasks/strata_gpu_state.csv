@@ -1,0 +1,2 @@
+name, memory.used [MiB], memory.total [MiB], clocks.current.graphics [MHz], clocks.current.memory [MHz], power.draw [W], temperature.gpu
+NVIDIA GeForce RTX 3090, 20988 MiB, 24576 MiB, 1935 MHz, 9501 MHz, 163.79 W, 61

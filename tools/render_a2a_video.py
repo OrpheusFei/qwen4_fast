@@ -127,13 +127,12 @@ def prepare_trace(raw: Dict[str, Any]) -> Dict[str, Any]:
     ttft = events[0][0] if events else t_end
     dec_tps = (max(ctok - 1, 1) / max(t_end - ttft, 1e-6)) if ctok > 1 else 0.0
     pp_tps = (ptok / max(ttft, 1e-6)) if ptok > 0 else 0.0
-    total_chars = sum(len(x[1]) for x in events) or 1
-    # Cumulative text + proportional token estimate at each event (exact final ctok at end)
-    cum_events: List[Tuple[float, str, int]] = []
-    buf: List[str] = []
+    full_text = "".join(x[1] for x in events)
+    total_chars = len(full_text) or 1
+    # Store compact (ts, char_end_offset, est_tok) so 12K-token traces use O(N) RAM & O(1) slice!
+    cum_events: List[Tuple[float, int, int]] = []
     c_chars = 0
     for idx, (ts, chunk) in enumerate(events):
-        buf.append(chunk)
         c_chars += len(chunk)
         if idx == 0:
             est_tok = 1
@@ -141,7 +140,7 @@ def prepare_trace(raw: Dict[str, Any]) -> Dict[str, Any]:
             est_tok = ctok
         else:
             est_tok = max(1, min(ctok, round(ctok * (c_chars / total_chars))))
-        cum_events.append((ts, "".join(buf), est_tok))
+        cum_events.append((ts, c_chars, est_tok))
     return {
         "ptok": ptok,
         "ctok": ctok,
@@ -150,18 +149,18 @@ def prepare_trace(raw: Dict[str, Any]) -> Dict[str, Any]:
         "dec_tps": dec_tps,
         "pp_tps": pp_tps,
         "gpu_mem_mib": int(raw.get("gpu_mem_mib") or 0),
+        "full_text": full_text,
         "cum_events": cum_events,
     }
 
 
 def state_at(tr: Dict[str, Any], t: float) -> Tuple[str, str, int, float, bool]:
-    """Return (status, text_so_far, tok_so_far, live_dec_tps, finished)."""
+    """Return (status, tail_text_so_far, tok_so_far, live_dec_tps, finished)."""
+    full = tr["full_text"]
     if t >= tr["t_end"]:
-        full_txt = tr["cum_events"][-1][1] if tr["cum_events"] else ""
-        return "DONE", full_txt, tr["ctok"], tr["dec_tps"], True
+        return "DONE", full[-3800:], tr["ctok"], tr["dec_tps"], True
     if not tr["cum_events"] or t < tr["ttft"]:
         return "PREFILL", "", 0, 0.0, False
-    # Binary search latest event <= t
     ev = tr["cum_events"]
     lo, hi = 0, len(ev) - 1
     while lo < hi:
@@ -170,10 +169,10 @@ def state_at(tr: Dict[str, Any], t: float) -> Tuple[str, str, int, float, bool]:
             lo = mid
         else:
             hi = mid - 1
-    ts, txt, tok = ev[lo]
+    ts, c_end, tok = ev[lo]
     dt = max(t - tr["ttft"], 1e-3)
     live_tps = (max(tok - 1, 0) / dt) if tok > 1 and dt > 0.05 else 0.0
-    return "STREAMING", txt, tok, live_tps, False
+    return "STREAMING", full[max(0, c_end - 3800):c_end], tok, live_tps, False
 
 
 def wrap_terminal_lines(text: str, cols: int = 72, max_lines: int = 24) -> List[str]:
@@ -201,13 +200,16 @@ def render_video(
     out_mp4: Path,
     out_gif: Path | None,
     keyframe_dir: Path | None,
+    fps: int = 30,
+    crf: int = 21,
+    verify_badge: str = "",
 ) -> None:
     lt = prepare_trace(left_trace)
     rt = prepare_trace(right_trace)
     max_t = max(lt["t_end"], rt["t_end"])
-    hold_s = 2.5
+    hold_s = 3.0
     total_s = max_t + hold_s
-    n_frames = int(round(total_s * FPS))
+    n_frames = int(round(total_s * fps))
 
     f_title = load_font(FONT_SANS_BOLD, 27)
     f_sub = load_font(FONT_SANS_REG, 16)
@@ -224,9 +226,9 @@ def render_video(
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
-        "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS),
+        "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(fps),
         "-i", "-",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         str(out_mp4),
     ]
@@ -244,7 +246,7 @@ def render_video(
         keyframe_dir.mkdir(parents=True, exist_ok=True)
 
     for fi in range(n_frames):
-        t = fi / FPS
+        t = fi / fps
         t_disp = min(t, max_t)
         img = Image.new("RGB", (W, H), C_BG)
         d = ImageDraw.Draw(img)
@@ -360,8 +362,8 @@ def render_video(
             tot_saved = rt["t_end"] - lt["t_end"]
             summary = (
                 f"VERIFIED 1.0x RESULT:  qwen4_fast {lt['dec_tps']:.1f} vs Strata {rt['dec_tps']:.1f} tok/s "
-                f"({dec_ratio:.2f}x decode)  |  Cold TTFT {lt['ttft']:.2f}s vs {rt['ttft']:.2f}s ({ttft_saved:+.2f}s)  |  "
-                f"Total {lt['t_end']:.2f}s vs {rt['t_end']:.2f}s ({tot_saved:+.2f}s faster)"
+                f"({dec_ratio:.2f}x decode)  |  Total {lt['t_end']:.2f}s vs {rt['t_end']:.2f}s ({tot_saved:+.2f}s faster)"
+                + (f"  |  {verify_badge}" if verify_badge else f"  |  TTFT {lt['ttft']:.2f}s vs {rt['ttft']:.2f}s")
             )
             d.text((46, 1029), summary, font=f_bar, fill=C_EM_HI)
         else:
@@ -391,14 +393,14 @@ def render_video(
             ],
             check=True,
         )
-    print(f"Rendered {out_mp4} ({n_frames} frames, {total_s:.2f}s @ {FPS}fps)")
+    print(f"Rendered {out_mp4} ({n_frames} frames, {total_s:.2f}s @ {fps}fps)")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--left-json", required=True)
     ap.add_argument("--right-json", required=True)
-    ap.add_argument("--prompt-id", default="long16k_01_dualbug")
+    ap.add_argument("--prompt-id", default="")
     ap.add_argument("--left-title", default="qwen4_fast v0.3.1 (--mode hybrid)")
     ap.add_argument("--right-title", default="Strata v0.2.29 (--draft dflash2)")
     ap.add_argument("--header-title", default="STRICT APPLES-TO-APPLES · RTX 3090 (24 GB) · IDENTICAL UD-IQ4_XS WEIGHTS")
@@ -406,13 +408,18 @@ def main() -> None:
     ap.add_argument("--out-mp4", required=True)
     ap.add_argument("--out-gif", default="")
     ap.add_argument("--keyframes-dir", default="")
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--crf", type=int, default=21)
+    ap.add_argument("--verify-badge", default="")
     args = ap.parse_args()
 
     l_all = json.loads(Path(args.left_json).read_text(encoding="utf-8"))
     r_all = json.loads(Path(args.right_json).read_text(encoding="utf-8"))
+    l_tr = l_all[args.prompt_id] if args.prompt_id else l_all
+    r_tr = r_all[args.prompt_id] if args.prompt_id else r_all
     render_video(
-        l_all[args.prompt_id],
-        r_all[args.prompt_id],
+        l_tr,
+        r_tr,
         args.left_title,
         args.right_title,
         args.header_title,
@@ -420,6 +427,9 @@ def main() -> None:
         Path(args.out_mp4),
         Path(args.out_gif) if args.out_gif else None,
         Path(args.keyframes_dir) if args.keyframes_dir else None,
+        fps=args.fps,
+        crf=args.crf,
+        verify_badge=args.verify_badge,
     )
 
 

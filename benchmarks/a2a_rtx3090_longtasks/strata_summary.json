@@ -1,0 +1,100 @@
+{
+  "schema": "qwen4_fast.long_tasks_a2a.v1",
+  "label": "strata",
+  "model_id": "qwen4-35b-a3b-ud-iq4_xs",
+  "temperature": 0.0,
+  "enable_thinking": false,
+  "tasks": {
+    "task1_repo_build": {
+      "prompt_sha256": "7286003448fc86f0",
+      "prompt_chars": 45515,
+      "usage": {
+        "prompt_tokens": 12505,
+        "completion_tokens": 12288,
+        "total_tokens": 24793,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "finish_reason": "length",
+      "ttft_s": 2.60896,
+      "t_end": 37.96178,
+      "decode_tps": 347.55,
+      "prefill_tps": 4793.1,
+      "gpu_mem_mib": 21038,
+      "n_events": 11045,
+      "output_chars": 52774,
+      "verification": {
+        "files_extracted": 5,
+        "file_list": [
+          "workflow/__init__.py",
+          "workflow/cli.py",
+          "workflow/dag.py",
+          "workflow/runner.py",
+          "workflow/store.py"
+        ],
+        "syntax_ok": 5,
+        "syntax_total": 5,
+        "model_tests_passed": 0,
+        "model_tests_total": 0,
+        "hidden_tests_passed": 4,
+        "hidden_tests_total": 5,
+        "errors": [
+          "test_hw4_runner_executes_diamond_dag: AssertionError: "
+        ]
+      }
+    },
+    "task2_refactor_18k": {
+      "prompt_sha256": "63df712bafaee0c7",
+      "prompt_chars": 80266,
+      "usage": {
+        "prompt_tokens": 21698,
+        "completion_tokens": 10006,
+        "total_tokens": 31704,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "finish_reason": "stop",
+      "ttft_s": 4.50147,
+      "t_end": 33.41924,
+      "decode_tps": 345.98,
+      "prefill_tps": 4820.2,
+      "gpu_mem_mib": 21038,
+      "n_events": 9059,
+      "output_chars": 41209,
+      "verification": {
+        "files_extracted": 5,
+        "file_list": [
+          "gateway/cache.py",
+          "gateway/limiter.py",
+          "gateway/pool.py",
+          "gateway/router.py",
+          "tests/test_gateway_regression.py"
+        ],
+        "syntax_ok": 5,
+        "syntax_total": 5,
+        "model_tests_passed": 21,
+        "model_tests_total": 21,
+        "hidden_tests_passed": 5,
+        "hidden_tests_total": 5,
+        "errors": []
+      }
+    },
+    "task3_humaneval164": {
+      "passed": 151,
+      "total": 164,
+      "pass@1_pct": 92.07,
+      "pure_gen_wall_s": 102.047,
+      "decode_tps": 452.9,
+      "total_completion_tokens": 26777,
+      "gpu_mem_mib": 21038
+    }
+  }
+}

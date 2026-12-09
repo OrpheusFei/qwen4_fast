@@ -206,6 +206,30 @@ const H2H_ACC_ROWS = [
     accWin: 'q' as const, speedWin: 'q' as const,
     note: 'Dead heat (-0.2% wall) · 13,026 vs 13,055 ptok template diff',
   },
+  {
+    bench: '21.7K Gateway Refactor + 4 Bug Fixes',
+    hw: 'RTX 3090 350 W · UD-IQ4_XS',
+    qScore: '21/21 + 5/5 PASS', qSpeed: '487.9 t/s · 24.47s',
+    sScore: '21/21 + 5/5 PASS', sSpeed: '346.0 t/s · 33.42s',
+    accWin: 'tie' as const, speedWin: 'q' as const,
+    note: 'Exact 100% PASS tie · 1.37× faster (8.95s saved · 21,698 ptok)',
+  },
+  {
+    bench: '12K Multi-File DAG Engine Build',
+    hw: 'RTX 3090 350 W · UD-IQ4_XS',
+    qScore: '5/5 syn · 4/5 tests', qSpeed: '474.9 t/s · 28.17s',
+    sScore: '5/5 syn · 4/5 tests', sSpeed: '347.6 t/s · 37.96s',
+    accWin: 'tie' as const, speedWin: 'q' as const,
+    note: 'Exact tie (both hit 12,288 cap) · 1.35× faster (9.79s saved)',
+  },
+  {
+    bench: 'HumanEval-164 (164 tasks, pure wall)',
+    hw: 'RTX 3090 350 W · UD-IQ4_XS',
+    qScore: '151/164 (92.07%)', qSpeed: '853.9 t/s · 54.99s',
+    sScore: '151/164 (92.07%)', sSpeed: '452.9 t/s · 102.05s',
+    accWin: 'tie' as const, speedWin: 'q' as const,
+    note: 'Exact 0.00% tie · 1.86× faster (47.06s saved · 107.6s vs 173.4s total)',
+  },
 ] as const;
 
 const BASALT_ROWS = [
