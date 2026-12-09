@@ -1,4 +1,4 @@
-import { Fragment, ReactNode, useMemo, useRef, useState } from 'react';
+import { Fragment, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { GpuBenchmark } from './types';
 import {
   CategoryKey,
@@ -9,6 +9,7 @@ import {
   RELEASES_URL,
   Segmented,
   WIN_INSTALL,
+  copyToClipboard,
   data,
   fmtExperts,
   fmtMaxCtxDetail,
@@ -331,11 +332,37 @@ interface GpuGroup {
 /* Hero                                                                */
 /* ------------------------------------------------------------------ */
 
-function Hero() {
+function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
   const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
     typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
   );
+  const [flash, setFlash] = useState(false);
+  const [copiedHint, setCopiedHint] = useState(false);
   const cmd = osTab === 'windows' ? WIN_INSTALL : LINUX_INSTALL;
+  const scriptName = osTab === 'windows' ? 'deploy.ps1' : 'install.sh';
+  const scriptUrl = `${data.repoUrl}/blob/main/${scriptName}`;
+
+  useEffect(() => {
+    if (installTrigger <= 0) return;
+    setFlash(true);
+    setCopiedHint(true);
+    const t1 = setTimeout(() => setFlash(false), 1200);
+    const t2 = setTimeout(() => setCopiedHint(false), 2600);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [installTrigger]);
+
+  const handleCmdClick = async () => {
+    const ok = await copyToClipboard(cmd);
+    if (ok) {
+      setFlash(true);
+      setCopiedHint(true);
+      setTimeout(() => setFlash(false), 1000);
+      setTimeout(() => setCopiedHint(false), 2400);
+    }
+  };
 
   return (
     <section className="hero" id="install">
@@ -369,11 +396,23 @@ function Hero() {
               { value: 'windows', label: 'Windows PowerShell' },
             ]}
           />
-          <div className="install-bar">
+          <div id="install-bar" data-cmd={cmd} className={`install-bar ${flash ? 'install-bar-flash' : ''}`}>
             <span className="install-prompt mono" aria-hidden="true">
               {osTab === 'windows' ? 'PS>' : '$'}
             </span>
-            <code className="install-cmd mono">
+            <code
+              className="install-cmd mono"
+              role="button"
+              tabIndex={0}
+              title="Click to copy install command"
+              onClick={handleCmdClick}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  void handleCmdClick();
+                }
+              }}
+            >
               {cmd.split('/').map((part, i, arr) => (
                 <Fragment key={i}>
                   {part}
@@ -386,6 +425,19 @@ function Hero() {
               ))}
             </code>
             <CopyButton text={cmd} />
+          </div>
+          <div className="install-meta mono" aria-live="polite">
+            {copiedHint ? (
+              <span className="install-copied">
+                ✓ Copied {osTab === 'windows' ? 'PowerShell' : 'Linux / macOS'} command — paste in your terminal
+              </span>
+            ) : (
+              <>
+                <ExtLink href={scriptUrl}>Inspect {scriptName} ↗</ExtLink>
+                <span aria-hidden="true">·</span>
+                <ExtLink href={RELEASES_URL}>Prebuilt binaries ↗</ExtLink>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -1188,10 +1240,10 @@ function ThirdPartyUIs() {
   );
 }
 
-export default function Overview() {
+export default function Overview({ installTrigger = 0 }: { installTrigger?: number }) {
   return (
     <>
-      <Hero />
+      <Hero installTrigger={installTrigger} />
       <Showcase />
       <Tiers />
       <Explorer />

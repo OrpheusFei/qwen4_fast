@@ -1,7 +1,19 @@
 import { MouseEvent, useMemo, useState } from 'react';
 import Benchmarks from './Benchmarks';
 import Overview from './Overview';
-import { CopyButton, ExtLink, METAL_LINE, PageTab, RELEASES_URL, VERIFY_ASOF, data, prefersReducedMotion } from './shared';
+import {
+  CopyButton,
+  ExtLink,
+  LINUX_INSTALL,
+  METAL_LINE,
+  PageTab,
+  RELEASES_URL,
+  VERIFY_ASOF,
+  WIN_INSTALL,
+  copyToClipboard,
+  data,
+  prefersReducedMotion,
+} from './shared';
 
 const OPENCODE_SNIPPET = `{
   "$schema": "https://opencode.ai/config.json",
@@ -39,6 +51,8 @@ export default function App() {
   const [pageTab, setPageTab] = useState<PageTab>(() =>
     typeof window !== 'undefined' && window.location.hash === '#benchmarks' ? 'benchmarks' : 'overview',
   );
+  const [installTrigger, setInstallTrigger] = useState(0);
+  const [installBtnCopied, setInstallBtnCopied] = useState(false);
 
   const uniqueGpuCount = useMemo(() => new Set(data.gpus.map((g) => g.shortName)).size, []);
 
@@ -49,17 +63,28 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
   };
 
-  const goInstall = () => {
-    const scroll = () => {
-      const el = document.getElementById('install');
-      el?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+  const goInstall = async () => {
+    const activeEl = document.getElementById('install-bar');
+    const activeCmd =
+      activeEl?.getAttribute('data-cmd') ??
+      (typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? WIN_INSTALL : LINUX_INSTALL);
+    const copied = await copyToClipboard(activeCmd);
+    if (copied) {
+      setInstallBtnCopied(true);
+      setTimeout(() => setInstallBtnCopied(false), 1800);
+    }
+
+    const focusBar = () => {
+      const bar = document.getElementById('install-bar') ?? document.getElementById('install');
+      bar?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+      setInstallTrigger((n) => n + 1);
     };
     if (pageTab !== 'overview') {
       setPageTab('overview');
       window.history.replaceState(null, '', window.location.pathname);
-      requestAnimationFrame(() => requestAnimationFrame(scroll));
+      requestAnimationFrame(() => requestAnimationFrame(focusBar));
     } else {
-      scroll();
+      focusBar();
     }
   };
 
@@ -133,8 +158,13 @@ export default function App() {
             >
               <GitHubMark />
             </a>
-            <button type="button" className="btn btn-primary" onClick={goInstall}>
-              Install
+            <button
+              type="button"
+              className={`btn btn-primary ${installBtnCopied ? 'btn-copied' : ''}`}
+              onClick={goInstall}
+              title="Copy one-line install command and jump to installer"
+            >
+              {installBtnCopied ? '✓ Copied' : 'Install'}
             </button>
           </div>
         </div>
@@ -144,7 +174,7 @@ export default function App() {
         {pageTab === 'benchmarks' ? (
           <Benchmarks uniqueGpuCount={uniqueGpuCount} jumpToMetal={jumpToMetal} />
         ) : (
-          <Overview />
+          <Overview installTrigger={installTrigger} />
         )}
       </main>
 

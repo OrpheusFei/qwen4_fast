@@ -169,6 +169,11 @@ h3 {
   background: #ffffff;
 }
 
+.btn-primary.btn-copied {
+  background: var(--accent);
+  color: #04120c;
+}
+
 .btn-ghost {
   background: transparent;
   border-color: var(--border-strong);
@@ -460,6 +465,18 @@ h3 {
     0 1px 0 rgba(255, 255, 255, 0.04) inset,
     0 12px 40px -18px rgba(0, 0, 0, 0.9);
   text-align: left;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.install-bar:hover {
+  border-color: #3a3a42;
+}
+
+.install-bar-flash {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 3px rgba(16, 185, 129, 0.22),
+    0 12px 40px -18px rgba(16, 185, 129, 0.45);
 }
 
 .install-prompt {
@@ -481,6 +498,22 @@ h3 {
   color: var(--text);
   overflow-wrap: break-word;
   white-space: normal;
+  cursor: pointer;
+}
+
+.install-meta {
+  margin-top: 10px;
+  min-height: 1.25rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.75rem;
+  color: var(--text-3);
+}
+
+.install-copied {
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .copy-btn {
