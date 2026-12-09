@@ -196,8 +196,7 @@ const CAPABILITIES: { icon: ReactNode; title: string; body: ReactNode }[] = [
     title: 'Open weights, native speed',
     body: (
       <>
-        <span className="mono">12.2 MiB</span> CUDA / <span className="mono">138 KiB</span> Metal · zero PyTorch ·
-        Apache-2.0.
+        Zero PyTorch · native CUDA (8–48 GB) &amp; Apple Silicon Metal 3.1 · Apache-2.0.
       </>
     ),
   },
@@ -230,16 +229,17 @@ const TIERS: Tier[] = [
     badge: 'Max quality',
     facts: [
       <>
-        Up to <b className="mono">{fmtTps(rtx5090Fp6?.avgOut)} tok/s</b> avg on <span className="mono">--fp6</span>{' '}
-        (HE-164)
+        Up to <b className="mono">1,480 tok/s</b> (<span className="mono">--fp4</span>) ·{' '}
+        <b className="mono">{fmtTps(rtx5090Fp6?.avgOut)} tok/s</b> (<span className="mono">--fp6</span>)
       </>,
       <>
-        <b className="mono">84.3%</b> GPQA Diamond (32K sampled)
+        Wave 23.4 prefill up to <b className="mono">31.3K–37.7K tok/s</b> (<b className="mono">+27.6%</b> short dec &amp;{' '}
+        <b className="mono">7.2×</b> TTFT vs Basalt @ 400 W)
       </>,
       <>
-        <b className="mono">0.0319</b> chat KLD (<span className="mono">0.0214</span> on UD-Q4_K_M)
+        <b className="mono">84.3%</b> GPQA Diamond · <b className="mono">0.0319</b> chat KLD (exact BF16 lm_head)
       </>,
-      <>Exact BF16 lm_head · up to 1M context</>,
+      <>Up to 1M context (100% mid-context Needle PASS)</>,
     ],
   },
   {
@@ -493,7 +493,7 @@ function Showcase() {
             <WindowChrome title="5-Card Apples-to-Apples vs Official Strata v0.2.29 · v0.3.1 Audited" url={false} />
             <img
               className="win-chart"
-              src="/charts/qwen4_fast_a2a_strata.png?v=031b"
+              src="/charts/qwen4_fast_a2a_strata.png?v=w234"
               alt="5-Card Apples-to-Apples benchmark vs official Strata v0.2.29 across RTX 3070 8 GB, RTX 4070 12 GB, RTX 3090, RTX 4090, and RTX 5090"
               width={1440}
               height={785}

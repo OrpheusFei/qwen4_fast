@@ -1,0 +1,14 @@
+name, driver_version, memory.total [MiB], pcie.link.gen.current, pcie.link.width.current, clocks.max.graphics [MHz], clocks.max.memory [MHz], power.limit [W], power.default_limit [W]
+NVIDIA GeForce RTX 5090, 580.173.02, 32607 MiB, 1, 16, 3090 MHz, 14001 MHz, 400.00 W, 575.00 W
+CPU(s):                                  256
+On-line CPU(s) list:                     0-255
+Model name:                              AMD EPYC 9554 64-Core Processor
+CPU(s) scaling MHz:                      44%
+NUMA node(s):                            2
+NUMA node0 CPU(s):                       0-63,128-191
+NUMA node1 CPU(s):                       64-127,192-255
+               total        used        free      shared  buff/cache   available
+Mem:           1.1Ti        52Gi       761Gi       161Mi       329Gi       1.1Ti
+Swap:          8.0Gi       594Mi       7.4Gi
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0

@@ -233,15 +233,25 @@ const H2H_ACC_ROWS = [
 ] as const;
 
 const BASALT_ROWS = [
-  { metric: '16P Cold Greedy (micro / macro)', basalt: '727.5 / 789.1 t/s', fp4: '669.3 / 733.2 t/s', fp6: '634.3 / 681.2 t/s', win: 'b' as const },
-  { metric: '16P Cold Sample (micro / macro)', basalt: '708.9 / 760.5 t/s', fp4: '626.7 / 687.0 t/s', fp6: '599.0 / 643.6 t/s', win: 'b' as const },
-  { metric: '16P Greedy Edit / Sample Edit', basalt: '1,092.6 / 1,093.5', fp4: '1,186.1 (+8.6%) / 1,080.5', fp6: '971.5 / 947.4', win: 'split' as const },
-  { metric: 'standard-v1 Short (dec / TTFT / total)', basalt: '574.4 / 0.119s / 1.01s', fp4: '562.7 / 0.022s (5.4×) / 0.93s', fp6: '559.9 / 0.022s / 0.94s', win: 'split' as const },
-  { metric: 'standard-v1 4K (dec / pp / total)', basalt: '588.5 / 32,784 / 0.99s', fp4: '396.5 / 16,046 / 1.54s', fp6: '414.3 / 15,014 / 1.50s', win: 'b' as const },
-  { metric: 'standard-v1 16K (dec / pp / total)', basalt: '526.0 / 37,088 / 1.42s', fp4: '403.0 / 15,004 / 2.36s', fp6: '439.2 / 14,136 / 2.32s', win: 'b' as const },
-  { metric: 'standard-v1 Sanity', basalt: '9/12', fp4: '9/12', fp6: '10/12', win: 'fp6' as const },
-  { metric: '10,240-tok Feature Build (13K prompt)', basalt: '12.14s (21.0 GiB)', fp4: '15.45s (25.9 GiB)', fp6: '16.59s (26.6 GiB)', win: 'b' as const },
-  { metric: 'Idle Server VRAM', basalt: '20.8 GiB (21,256 MiB)', fp4: '25.9 GiB (26,550 MiB)', fp6: '26.6 GiB (27,200 MiB)', win: 'b' as const },
+  { metric: 'standard-v1 Short (dec / TTFT / wall)', basalt: '513.9 / 0.159s / 1.15s', fp4: '655.6 (+27.6%) / 0.022s (7.2×) / 0.80s', fp4Turbo: '625.2 / 0.020s (8.0×) / 0.84s', fp6: '570.5 / 0.021s / 0.92s', win: 'q' as const },
+  { metric: 'standard-v1 4K (dec / pp / wall)', basalt: '529.0 / 28,219 / 1.11s', fp4: '421.8 / 27,134 / 1.36s', fp4Turbo: '410.3 / 30,674 (+8.7%) / 1.38s', fp6: '378.8 / 25,441 / 1.51s', win: 'split' as const },
+  { metric: 'standard-v1 16K (dec / pp / wall)', basalt: '502.4 / 31,933 / 1.53s', fp4: '422.5 / 23,493 / 1.91s', fp4Turbo: '427.1 / 26,109 / 1.82s', fp6: '377.6 / 22,236 / 2.09s', win: 'b' as const },
+  { metric: 'standard-v1 Sanity', basalt: '9/12', fp4: '10/12', fp4Turbo: '10/12', fp6: '10/12', win: 'q' as const },
+  { metric: '16P Cold Greedy (micro / E2E)', basalt: '713.1 / 566.5 t/s', fp4: '655.2 / 528.0 t/s', fp4Turbo: '638.6 / 527.3 t/s', fp6: '633.8 / 509.1 t/s', win: 'b' as const },
+  { metric: '16P Cold Sample (micro / E2E)', basalt: '669.5 / 539.9 t/s', fp4: '634.9 / 515.5 t/s', fp4Turbo: '631.3 / 523.0 t/s', fp6: '598.6 / 485.9 t/s', win: 'b' as const },
+  { metric: '16P Greedy Edit / Sample Edit', basalt: '1,036.5 / 968.5', fp4: '1,038.5 / 1,163.5 (+20.1%)', fp4Turbo: '1,016.5 / 1,163.8 (+20.2%)', fp6: '971.0 / 979.9', win: 'q' as const },
+  { metric: 'HTTP Prefill (9.3K / 36.9K / 63.4K)', basalt: '32.5K / 29.4K / 28.8K', fp4: '25.7K / 19.6K / 17.9K', fp4Turbo: '28.8K / 21.1K / 19.4K', fp6: '24.1K / 18.5K / 17.2K', win: 'b' as const },
+  { metric: 'Idle Server VRAM', basalt: '20.9 GiB (21,378 MiB)', fp4: '26.5 GiB (27,140 MiB)', fp4Turbo: '26.5 GiB (27,140 MiB)', fp6: '27.1 GiB (27,750 MiB)', win: 'b' as const },
+] as const;
+
+const W23_PREFILL_ROWS = [
+  { ctx: 'Peak (C=4096, pos=0)', fp6Base: '14,590', fp6W23: '28,494 (1.95×)', fp4Base: '16,033', fp4W23: '31,318 (1.95×)', fp4Turbo: '37,704 (2.35×)' },
+  { ctx: '4,096 (4K)', fp6Base: '14,966', fp6W23: '24,961 (1.67×)', fp4Base: '16,206', fp4W23: '28,051 (1.73×)', fp4Turbo: '35,082 (2.16×)' },
+  { ctx: '8,192 (8K)', fp6Base: '13,233', fp6W23: '25,088 (1.90×)', fp4Base: '14,393', fp4W23: '28,525 (1.98×)', fp4Turbo: '34,808 (2.42×)' },
+  { ctx: '16,384 (16K)', fp6Base: '12,521', fp6W23: '22,117 (1.77×)', fp4Base: '13,520', fp4W23: '24,265 (1.79×)', fp4Turbo: '27,133 (2.01×)' },
+  { ctx: '32,768 (32K)', fp6Base: '11,961', fp6W23: '20,756 (1.74×)', fp4Base: '12,851', fp4W23: '22,514 (1.75×)', fp4Turbo: '23,936 (1.86×)' },
+  { ctx: '131,072 (128K)', fp6Base: '11,256', fp6W23: '18,589 (1.65×)', fp4Base: '11,986', fp4W23: '19,851 (1.66×)', fp4Turbo: '20,417 (1.70×)' },
+  { ctx: '1,048,000 (1M, INT4 KV)', fp6Base: '—', fp6W23: '— (512K max)', fp4Base: '—', fp4W23: '—', fp4Turbo: '13,423 (78.1s · 0-Diff)' },
 ] as const;
 
 export default function Benchmarks({
@@ -294,9 +304,9 @@ export default function Benchmarks({
         </p>
 
         <figure className="chart-figure">
-          <a href="/charts/qwen4_fast_a2a_strata.png?v=031b" target="_blank" rel="noreferrer">
+          <a href="/charts/qwen4_fast_a2a_strata.png?v=w234" target="_blank" rel="noreferrer">
             <img
-              src="/charts/qwen4_fast_a2a_strata.png?v=031b"
+              src="/charts/qwen4_fast_a2a_strata.png?v=w234"
               alt="5-Card Apples-to-Apples vs Official Strata v0.2.29 across RTX 3070 8 GB, RTX 4070 12 GB, RTX 3090, RTX 4090, and RTX 5090"
               width={1440}
               height={785}
@@ -439,26 +449,27 @@ export default function Benchmarks({
 
       <section className="block" id="a2a-basalt">
         <div className="block-head">
-          <h2>Blackwell-Only Comparison: Basalt v0.7.2 vs qwen4_fast</h2>
-          <span className="block-kicker mono">RTX 5090 32 GB · 575 W · Honest Receipt</span>
+          <h2>Blackwell-Only Comparison: Basalt v0.7.2 vs qwen4_fast Wave 23.4</h2>
+          <span className="block-kicker mono">Same RTX 5090 32 GB · 400 W Cap · Honest Receipt</span>
         </div>
         <p className="block-sub">
-          Measured on the exact same RTX 5090 (575 W, Ryzen 9 7945HX, PCIe Gen5 x16, CUDA 13.0 /{' '}
-          <span className="mono">V13.0.88</span>). Basalt v0.7.2 ran <span className="mono">NVFP4</span> (
+          Measured back-to-back on the exact same RTX 5090 (<span className="mono">400 W</span> host power cap vs{' '}
+          <span className="mono">575 W</span> stock TDP, AMD EPYC 9554, CUDA 13.0 / <span className="mono">V13.0.88</span>
+          , <span className="mono">64K</span> context). Basalt v0.7.2 ran <span className="mono">NVFP4</span> (
           <span className="mono">kv=int8</span>, <span className="mono">spec=8</span>, <span className="mono">10.7 GiB</span>{' '}
-          PLE, <span className="mono">19.1 GiB</span> CUDA weights); <span className="mono">qwen4_fast</span> ran{' '}
-          <span className="mono">sm_120a</span> <span className="mono">--mode hybrid --kv fp8</span> (
-          <span className="mono">19.07 GiB</span> FP8 PLE, <span className="mono">22.44 GiB</span> trunk+DFlash2 GPU
-          weights).{' '}
-          <ExtLink href={`${data.repoUrl}/tree/main/benchmarks/a2a_rtx5090_nvfp4_vs_basalt`}>
+          PLE, <span className="mono">19.1 GiB</span> GPU weights); <span className="mono">qwen4_fast</span> Wave 23.4 ran{' '}
+          <span className="mono">sm_120a</span> <span className="mono">--mode hybrid --kv fp8</span> with default zero-loss{' '}
+          <span className="mono">W4A8</span> MoE prefill (<span className="mono">--fp4</span> /{' '}
+          <span className="mono">--fp6</span>) and opt-in <span className="mono">--pf-moe-w4a4</span> turbo.{' '}
+          <ExtLink href={`${data.repoUrl}/blob/main/benchmarks/a2a_rtx5090_400w_w23_vs_basalt/SUMMARY.md`}>
             Raw receipts ↗
           </ExtLink>
         </p>
         <figure className="chart-figure">
-          <a href="/charts/chart_engine_comparison.png?v=031b" target="_blank" rel="noreferrer">
+          <a href="/charts/chart_engine_comparison.png?v=w234" target="_blank" rel="noreferrer">
             <img
-              src="/charts/chart_engine_comparison.png?v=031b"
-              alt="Honest RTX 5090 575 W comparison: Basalt v0.7.2 NVFP4 vs qwen4_fast --fp4 and --fp6"
+              src="/charts/chart_engine_comparison.png?v=w234"
+              alt="Same-card 400 W RTX 5090 comparison: Basalt v0.7.2 NVFP4 vs qwen4_fast Wave 23.4 --fp4 and --fp6"
               width={1440}
               height={780}
               loading="lazy"
@@ -467,14 +478,15 @@ export default function Benchmarks({
           </a>
         </figure>
 
-        <TableWrap label="RTX 5090 Basalt v0.7.2 vs qwen4_fast NVFP4/MXFP6">
+        <TableWrap label="Same-Card 400 W RTX 5090 Basalt v0.7.2 vs qwen4_fast Wave 23.4">
           <table className="table table-compact">
             <thead>
               <tr>
-                <th>Metric (RTX 5090 575 W)</th>
+                <th>Metric (Same RTX 5090 · 400 W Cap)</th>
                 <th className="num">Basalt v0.7.2 (NVFP4)</th>
-                <th className="num">qwen4_fast --fp4</th>
-                <th className="num">qwen4_fast --fp6 (BF16 lm_head)</th>
+                <th className="num">qwen4_fast --fp4 (W4A8)</th>
+                <th className="num">qwen4_fast --fp4 (W4A4)</th>
+                <th className="num">qwen4_fast --fp6 (BF16 Head)</th>
               </tr>
             </thead>
             <tbody>
@@ -482,26 +494,32 @@ export default function Benchmarks({
                 <tr key={r.metric}>
                   <td className="dev">{r.metric}</td>
                   <td className={`num mono${r.win === 'b' ? ' strong' : ''}`}>{r.basalt}</td>
-                  <td className={`num mono${r.win === 'split' ? ' hi' : ''}`}>{r.fp4}</td>
-                  <td className={`num mono${r.win === 'fp6' ? ' hi strong' : ''}`}>{r.fp6}</td>
+                  <td className={`num mono${r.win === 'q' ? ' hi strong' : ''}`}>{r.fp4}</td>
+                  <td className={`num mono${r.win === 'q' || r.win === 'split' ? ' hi strong' : ''}`}>{r.fp4Turbo}</td>
+                  <td className={`num mono${r.win === 'q' ? ' hi' : ''}`}>{r.fp6}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </TableWrap>
         <p className="foot">
-          Honest summary: Basalt v0.7.2 wins Blackwell-only NVFP4 37K 16K prefill, overall 5090 NVFP4 decode (
-          <span className="mono">708.9–727.5</span> vs <span className="mono">626.7–669.3 tok/s</span>), sample Edit (
-          <span className="mono">1,093.5</span> vs <span className="mono">1,080.5</span>), 10K generation (
-          <span className="mono">12.14s</span> vs <span className="mono">15.45s</span>), and lower VRAM (
-          <span className="mono">20.8</span> vs <span className="mono">25.9 GiB</span> idle).{' '}
-          <span className="mono">qwen4_fast</span> leads on short-prompt TTFT (<span className="mono">0.022s</span> vs{' '}
-          <span className="mono">0.119s</span>, <span className="mono">5.4×</span> faster) and short total latency (
-          <span className="mono">0.93s</span> vs <span className="mono">1.01s</span>), greedy Edit (
-          <span className="mono">+8.6%</span>), <span className="mono">--fp6</span> sanity (
-          <span className="mono">10/12</span> vs <span className="mono">9/12</span>) &amp; exact BF16{' '}
-          <span className="mono">lm_head</span>, and cross-generation Ampere/Ada/Hopper/Blackwell + Apple Silicon Metal
-          3.1 support.
+          Honest summary on the exact same <span className="mono">400 W</span> card (zero extrapolation):{' '}
+          <span className="mono">qwen4_fast</span> Wave 23.4 leads on <span className="mono">standard-v1</span> short
+          decode (<span className="mono">655.6</span> vs <span className="mono">513.9 tok/s</span>,{' '}
+          <span className="mono">+27.6%</span>), short TTFT (<span className="mono">0.020–0.022s</span> vs{' '}
+          <span className="mono">0.159s</span>, <span className="mono">7.2×–8.0×</span>) &amp; short wall (
+          <span className="mono">0.80s</span> vs <span className="mono">1.15s</span>), 4K prefill with opt-in{' '}
+          <span className="mono">--pf-moe-w4a4</span> (<span className="mono">30,674</span> vs{' '}
+          <span className="mono">28,219</span>, <span className="mono">+8.7%</span>), sampled Edit (
+          <span className="mono">1,163.5–1,163.8</span> vs <span className="mono">968.5</span>,{' '}
+          <span className="mono">+20.1%</span>), sampled JSON (<span className="mono">938.6</span> vs{' '}
+          <span className="mono">917.0</span>), <span className="mono">10/12</span> vs <span className="mono">9/12</span>{' '}
+          sanity across all three modes, and 8–48 GB CUDA + Apple Silicon Metal 3.1 support. Basalt v0.7.2 leads on
+          overall 16P decode (<span className="mono">713.1 / 669.5</span> vs <span className="mono">655.2 / 634.9</span>
+          ; E2E <span className="mono">566.5 / 539.9</span> vs <span className="mono">528.0 / 523.0</span>),{' '}
+          <span className="mono">16K–63K</span> prefill (<span className="mono">31.9K–28.8K</span> vs{' '}
+          <span className="mono">26.1K–19.4K</span>), <span className="mono">standard-v1</span> 4K/16K decode, and
+          lower idle VRAM (<span className="mono">20.9</span> vs <span className="mono">26.5 GiB</span>).
         </p>
       </section>
 
@@ -655,13 +673,15 @@ export default function Benchmarks({
           measured.
         </p>
         <p id="fn-he" className="foot">
-          † HumanEval-164 pass@1 above is from the canonical Dec 8 multi-GPU harness (
-          <span className="mono">benchmarks/multi_gpu/rtx5090</span>): <span className="mono">--fp6</span> 90.9%
-          (149/164) @ 1,371 tok/s · <span className="mono">--fp4</span> 90.2% (148/164) @ 1,480 tok/s. On the
-          matched Wave 21 BF16-head ablation harness (<span className="mono">benchmarks/r4_final_acc_humaneval164.txt</span>{' '}
-          vs <span className="mono">benchmarks/rtx5090_ablation_humaneval164.txt</span>),{' '}
-          <span className="mono">--fp6</span> scored 94.5% (155/164) vs 92.7% (152/164) BF16-head ref, and GSM8K
-          98.5% (197/200) vs 98.5%–99.0% BF16-head ref. For strict apples-to-apples fidelity vs official uncompressed{' '}
+          † HumanEval-164 pass@1 above is from the canonical multi-GPU &amp; Wave 23.4 harness (
+          <span className="mono">benchmarks/multi_gpu/rtx5090</span> &amp;{' '}
+          <span className="mono">benchmarks/rtx5090_prefill_w23</span>): <span className="mono">--fp6</span> 90.9%
+          (149/164) @ 1,371 tok/s · <span className="mono">--fp4</span> 92.7% (152/164 W23.4; 148/164 pre-W23) @
+          1,480 tok/s. On the matched Wave 21 BF16-head ablation harness (
+          <span className="mono">benchmarks/r4_final_acc_humaneval164.txt</span> vs{' '}
+          <span className="mono">benchmarks/rtx5090_ablation_humaneval164.txt</span>), <span className="mono">--fp6</span>{' '}
+          scored 94.5% (155/164) vs 92.7% (152/164) BF16-head ref, and GSM8K 98.5% (197/200) vs 98.5%–99.0% BF16-head
+          ref. For strict apples-to-apples fidelity vs official uncompressed{' '}
           <span className="mono">Qwen/Qwen4-35B-A3B</span> BF16, see Dual-Track KL Divergence below.
         </p>
       </section>
@@ -680,12 +700,12 @@ export default function Benchmarks({
         </p>
 
         <figure className="chart-figure">
-          <a href="/charts/chart_vram_accuracy.png?v=031b" target="_blank" rel="noreferrer">
+          <a href="/charts/chart_vram_accuracy.png?v=w234" target="_blank" rel="noreferrer">
             <img
-              src="/charts/chart_vram_accuracy.png?v=031b"
+              src="/charts/chart_vram_accuracy.png?v=w234"
               alt="Head-to-Head Accuracy vs Strata v0.2.29 and Standalone qwen4_fast Dual-Track KLD vs BF16"
               width={1440}
-              height={815}
+              height={845}
               loading="lazy"
               decoding="async"
             />
@@ -775,12 +795,12 @@ export default function Benchmarks({
           100% <span className="mono">0</span>-diff parity). Click any device&apos;s log link for raw receipts.
         </p>
         <figure className="chart-figure">
-          <a href="/charts/qwen4_fast_gpu_bars.png?v=031b" target="_blank" rel="noreferrer">
+          <a href="/charts/qwen4_fast_gpu_bars.png?v=w234" target="_blank" rel="noreferrer">
             <img
-              src="/charts/qwen4_fast_gpu_bars.png?v=031b"
+              src="/charts/qwen4_fast_gpu_bars.png?v=w234"
               alt="Qwen4-35B-A3B Home GPU and Apple Silicon Decode Speed vs Stock llama.cpp"
               width={1440}
-              height={1050}
+              height={1090}
               loading="lazy"
               decoding="async"
             />
@@ -851,9 +871,9 @@ export default function Benchmarks({
           cache (<span className="mono">BF16 / FP8 / INT8 / INT4</span>) with native QSA Top-2048 sparse attention.
         </p>
         <figure className="chart-figure">
-          <a href="/charts/chart_longctx_scaling.png?v=031b" target="_blank" rel="noreferrer">
+          <a href="/charts/chart_longctx_scaling.png?v=w234" target="_blank" rel="noreferrer">
             <img
-              src="/charts/chart_longctx_scaling.png?v=031b"
+              src="/charts/chart_longctx_scaling.png?v=w234"
               alt="Single-card long-context decode scaling from 2K to 1M tokens on RTX 5090 and RTX 3090"
               width={1440}
               height={720}
@@ -862,6 +882,44 @@ export default function Benchmarks({
             />
           </a>
         </figure>
+
+        <TableWrap label="RTX 5090 Wave 23.4 Prefill Scaling (400 W Cap)">
+          <table className="table table-compact" style={{ marginTop: '1rem' }}>
+            <thead>
+              <tr>
+                <th>Blackwell sm_120a Prefill (400 W Cap)</th>
+                <th className="num">--fp6 Baseline</th>
+                <th className="num">--fp6 W23.4 (W4A8)</th>
+                <th className="num">--fp4 Baseline</th>
+                <th className="num">--fp4 W23.4 (W4A8)</th>
+                <th className="num">--fp4 W4A4 Turbo</th>
+              </tr>
+            </thead>
+            <tbody>
+              {W23_PREFILL_ROWS.map((r) => (
+                <tr key={r.ctx}>
+                  <td className="dev mono">{r.ctx}</td>
+                  <td className="num mono muted">{r.fp6Base}</td>
+                  <td className="num mono hi">{r.fp6W23}</td>
+                  <td className="num mono muted">{r.fp4Base}</td>
+                  <td className="num mono hi">{r.fp4W23}</td>
+                  <td className="num mono hi strong">{r.fp4Turbo}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableWrap>
+        <p className="foot">
+          Wave 23.4 replaces FP16-TC prefill with <span className="mono">cuBLASLt</span> MXFP8/NVFP4 dense projections +
+          zero-loss <span className="mono">W4A8</span> MXFP8-TC MoE (<span className="mono">STACK: 0</span>), lowering
+          KLD vs <span className="mono">--dense-bf16</span> on both profiles (<span className="mono">0.1339</span> vs{' '}
+          <span className="mono">0.1390</span> <span className="mono">--fp6</span>;{' '}
+          <span className="mono">0.2379</span> vs <span className="mono">0.2505</span>{' '}
+          <span className="mono">--fp4</span>) while preserving 100% <span className="mono">0-Diff</span> parity.{' '}
+          <ExtLink href={`${data.repoUrl}/blob/main/benchmarks/rtx5090_prefill_w23/SUMMARY.md`}>
+            Wave 23.4 receipts ↗
+          </ExtLink>
+        </p>
       </section>
 
       <section className="block" id="metal-w13" tabIndex={-1}>

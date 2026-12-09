@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T19:00:00Z",
+  "generatedAt": "2026-12-09T20:30:00Z",
   "repoUrl": "https://github.com/chenwainuo/qwen4_fast",
   "hfUrl": "https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast",
   "llamacppBuild": "aa16847",
@@ -843,31 +843,31 @@
       "track": "iq3_xxs",
       "diskGb": 27,
       "expertsResident": "96.83% RAM hit (54% wired + 1536-slot LRU)",
-      "vramUsedGiB": "10.29 / 16.00 GiB",
-      "rawT1": 17.5,
+      "vramUsedGiB": "9.76–10.29 / 16.00 GiB",
+      "rawT1": 19.4,
       "avgOut": 56.6,
-      "avgOutLabel": "HumanEval-164 avg (DFlash2)",
+      "avgOutLabel": "HumanEval-164 avg (Wave 12 · 19.4 raw W13)",
       "peakOut": 69.8,
-      "peakOutLabel": "8K DFlash2 peak (65.1 HE max \u00b7 53.1 edit)",
-      "prefill": 209.9,
-      "prefillLabel": "pp8192 exact (206.7 pp2048)",
+      "peakOutLabel": "8K DFlash2 peak (65.1 HE max · 53.1 edit)",
+      "prefill": 214.4,
+      "prefillLabel": "pp8192 exact Wave 13 (209.9 W12)",
       "hePass1": "150/164 (91.5%)",
-      "exactParity": "34/34 (5,125 tok) 0-Diff",
+      "exactParity": "34/34 + 10/10 0-Diff",
       "speedSimilarTo": "0.7\u00d7 Sonnet 4.5",
       "benchSimilarTo": ">Haiku 4.5 (91.5% HE)",
       "speedupAvg": 4.34,
       "speedupPeak": 5.36,
-      "speedupPrefill": 3.29,
+      "speedupPrefill": 3.36,
       "llamacpp": {
         "ngl": 0,
         "tg256": 13.03,
         "pp2048": 65.86,
         "pp8192": 63.76
       },
-      "settings": "INT8 KV \u00b7 16K\u201364K ctx \u00b7 NVMe PLE + pre-warmed 1536-slot LRU",
-      "deployCmd": "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh",
+      "settings": "INT8 KV · 16K–64K ctx · NVMe PLE + pre-warmed 1536-slot LRU",
+      "deployCmd": "curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash",
       "logPath": "benchmarks/apple_silicon/m2pro_16gb",
-      "notes": "Wave 12 vs upstream llama.cpp (9ccc71b) on the exact same 16 GB M2 Pro: 4.3\u00d7 faster than llama.cpp's fastest 16 GB config (-ngl 0 CPU/AMX = 13.0 tok/s) and 6.8\u00d7 faster than best Metal (-fitt 1024 = 8.4 tok/s; default -ngl 99 OOM crashes). 56.6 tok/s HumanEval-164 avg (150/164 = 91.5%, 34/34 prompts 0-Diff) in 10.29 GiB with 96.8\u201398.8% RAM hit."
+      "notes": "Wave 12/13 vs upstream llama.cpp (9ccc71b) on the exact same 16 GB M2 Pro: 4.3× faster than llama.cpp's fastest 16 GB config (-ngl 0 CPU/AMX = 13.0 tok/s) and 6.8× faster than best Metal (-fitt 1024 = 8.4 tok/s; default -ngl 99 OOM crashes). Wave 13 hits 19.4 tok/s raw T=1, 214.4 tok/s pp8192, 5.65 ms draft, and 14.07× SamLookup T=64 edit accept in a safe 9.76 GiB wired ceiling (10/10 0-Diff); Wave 12 overnight HE-164 hit 56.6 tok/s avg (150/164 = 91.5%, 34/34 0-Diff)."
     }
   ],
   "macStatus": {
@@ -879,6 +879,6 @@
       "Apple M3/M4 Max",
       "Apple M2/M3 Ultra"
     ],
-    "summary": "Native Metal 3.1 engine (qwen4_fast_metal) is live! Verified on Apple M2 Pro 16 GB: 56.6 tok/s HumanEval-164 avg (91.5% pass@1 \u00b7 4.3\u00d7 vs best llama.cpp -ngl 0 \u00b7 6.8\u00d7 vs best Metal; -ngl 99 OOMs) \u00b7 69.8 peak \u00b7 209.9 pp8192 \u00b7 34/34 0-Diff in 10.3 GiB RAM."
+    "summary": "Native Metal 3.1 engine (qwen4_fast_metal) is live! Verified on Apple M2 Pro 16 GB: 56.6 tok/s HumanEval-164 avg (91.5% pass@1 · 4.3× vs best llama.cpp -ngl 0 · 6.8× vs best Metal; -ngl 99 OOMs) · 69.8 peak · 214.4 pp8192 & 19.4 raw T=1 (Wave 13) · 34/34 + 10/10 0-Diff in 9.76–10.3 GiB RAM."
   }
 }

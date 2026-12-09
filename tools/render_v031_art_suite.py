@@ -9,16 +9,18 @@ Every single metric is read directly from the Carbon-High-audited JSON/CSV recei
   - benchmarks/a2a_rtx3090_ud_iq4xs/
   - benchmarks/a2a_rtx4090_ud_iq4xs/
   - benchmarks/a2a_rtx5090_ud_iq4xs/
-  - benchmarks/a2a_rtx5090_nvfp4_vs_basalt/
+  - benchmarks/a2a_rtx5090_400w_w23_vs_basalt/
+  - benchmarks/a2a_rtx3090_longtasks/
+  - benchmarks/rtx5090_prefill_w23/
   - benchmarks/quality/kld_vs_bf16.json
   - web/src/data/benchmarks.json
 
 Outputs:
   1. assets/qwen4_fast_a2a_strata.{png,gif}    (5-Card A2A vs Strata v0.2.29 animated hero)
-  2. assets/qwen4_fast_gpu_bars.{png,gif}      (16-Device Home GPU + Mac matrix animated)
+  2. assets/qwen4_fast_gpu_bars.{png,gif}      (17-Config Home GPU + Mac matrix animated)
   3. assets/chart_vram_accuracy.png            (H2H Accuracy + Wall-Clock + Standalone KLD)
-  4. assets/chart_engine_comparison.png        (Honest RTX 5090 Basalt v0.7.2 vs qwen4_fast)
-  5. assets/chart_longctx_scaling.png          (2K -> 1M Token Long-Context Scaling)
+  4. assets/chart_engine_comparison.png        (Honest Same-Card 400 W RTX 5090 Basalt v0.7.2 vs qwen4_fast W23.4)
+  5. assets/chart_longctx_scaling.png          (2K -> 1M Token Long-Context Scaling + W23.4 Prefill)
   6. assets/qwen4_fast_social_card.png         (1280x640 GitHub / X social preview card)
 """
 import json
@@ -478,22 +480,23 @@ def build_gpu_bars_data():
     data = load_json("web/src/data/benchmarks.json")
     by_id = {g["id"]: g for g in data["gpus"]}
     want = [
-        ("rtx5090_fp6",      "32 GB · NVFP4+MXFP6 (--fp6)", "6.0×"),
-        ("rtx4090",          "24 GB · IQ3_XXS",             "5.2×"),
-        ("rtx5080",          "16 GB · IQ3_XXS",             "4.0×"),
-        ("rtx5070ti",        "16 GB · IQ3_XXS",             "4.1×"),
-        ("rtx4080",          "16 GB · IQ3_XXS",             "5.5×*"),
-        ("rtx4070sti",       "16 GB · IQ3_XXS",             "4.3×"),
-        ("rtx3090",          "24 GB · IQ3_XXS",             "4.3×"),
-        ("rtx3090_ud_iq4xs", "24 GB · UD-IQ4_XS (4-bit)",   "4.3×"),
-        ("rtx4070",          "12 GB · IQ3_XXS (Wave 12.5)", "1.55× wall†"),
-        ("rtx5060ti",        "16 GB · IQ3_XXS",             "4.2×"),
-        ("rtx3080ti",        "12 GB · IQ3_XXS",             "30.7×"),
-        ("rtx4070ti",        "12 GB · IQ3_XXS",             "3.5× PF*"),
-        ("rtx5070",          "12 GB · IQ3_XXS",             "7.0×"),
-        ("rtx3060",          "12 GB · IQ3_XXS",             "155×*"),
-        ("rtx3070",          "8 GB · IQ3_XXS (Wave 12.5)",  "+9.9% Strata†"),
-        ("m2pro_16gb",       "16 GB Unified · Metal 3.1",   "4.3× / 6.8×‡"),
+        ("rtx5090_fp4",      "32 GB · NVFP4 (--fp4 · W23.4)", "6.5×"),
+        ("rtx5090_fp6",      "32 GB · NVFP4+MXFP6 (--fp6)",   "6.0×"),
+        ("rtx4090",          "24 GB · IQ3_XXS",               "5.2×"),
+        ("rtx5080",          "16 GB · IQ3_XXS",               "4.0×"),
+        ("rtx5070ti",        "16 GB · IQ3_XXS",               "4.1×"),
+        ("rtx4080",          "16 GB · IQ3_XXS",               "5.5×*"),
+        ("rtx4070sti",       "16 GB · IQ3_XXS",               "4.3×"),
+        ("rtx3090",          "24 GB · IQ3_XXS",               "4.3×"),
+        ("rtx3090_ud_iq4xs", "24 GB · UD-IQ4_XS (4-bit)",     "4.3×"),
+        ("rtx4070",          "12 GB · IQ3_XXS (Wave 12.5)",   "1.55× wall†"),
+        ("rtx5060ti",        "16 GB · IQ3_XXS",               "4.2×"),
+        ("rtx3080ti",        "12 GB · IQ3_XXS",               "30.7×"),
+        ("rtx4070ti",        "12 GB · IQ3_XXS",               "3.5× PF*"),
+        ("rtx5070",          "12 GB · IQ3_XXS",               "7.0×"),
+        ("rtx3060",          "12 GB · IQ3_XXS",               "155×*"),
+        ("rtx3070",          "8 GB · IQ3_XXS (Wave 12.5)",    "+9.9% Strata†"),
+        ("m2pro_16gb",       "16 GB Unified · Metal 3.1",     "4.3× / 6.8×‡"),
     ]
     rows = []
     for gid, sub, badge in want:
@@ -545,15 +548,15 @@ def render_gpu_bars_html(rows, p_base: float, p_ours_list):
     )
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>
     {BASE_CSS}
-    body {{ width: 1440px; height: 1050px; }}
-    .hdr {{ margin-bottom: 12px; }}
+    body {{ width: 1440px; height: 1090px; }}
+    .hdr {{ margin-bottom: 10px; }}
     .sonnet-note {{
       display: grid; grid-template-columns: 270px 1fr 112px 124px; gap: 14px;
-      padding: 0 12px 4px; font-size: 11px; color: #fbbf24;
+      padding: 0 12px 3px; font-size: 11px; color: #fbbf24;
     }}
     .sonnet-anchor {{ position: relative; height: 15px; }}
     .sonnet-lbl {{ position: absolute; left: {sonnet_pct:.2f}%; transform: translateX(-8px); white-space: nowrap; font-weight: 700; }}
-    .rows {{ display: flex; flex-direction: column; gap: 6px; flex: 1; }}
+    .rows {{ display: flex; flex-direction: column; gap: 5px; flex: 1; }}
     .g-row {{
       display: grid;
       grid-template-columns: 270px 1fr 112px 124px;
@@ -562,7 +565,7 @@ def render_gpu_bars_html(rows, p_base: float, p_ours_list):
       background: rgba(21, 27, 35, 0.7);
       border: 1px solid #1c232d;
       border-radius: 9px;
-      padding: 6px 12px;
+      padding: 5.5px 12px;
     }}
     .g-dev {{ display: flex; flex-direction: column; gap: 1px; }}
     .g-name {{ font-size: 14px; font-weight: 700; color: var(--text); }}
@@ -651,13 +654,21 @@ def render_gpu_bars_html(rows, p_base: float, p_ours_list):
 def render_quality_kld_html():
     q4070 = load_json("benchmarks/a2a_12gb_rtx4070_iq3xxs/qwen4_humaneval164.json")["humaneval"]
     s4070 = load_json("benchmarks/a2a_12gb_rtx4070_iq3xxs/strata_humaneval164.json")["humaneval"]
+    q3090_he = load_json("benchmarks/a2a_rtx3090_longtasks/qwen4_task3_humaneval164.json")
+    s3090_he = load_json("benchmarks/a2a_rtx3090_longtasks/strata_task3_humaneval164.json")
     q5090 = load_json("benchmarks/a2a_rtx5090_ud_iq4xs/qwen4_accuracy_a2a.json")
     s5090 = load_json("benchmarks/a2a_rtx5090_ud_iq4xs/strata_accuracy_a2a.json")
     qbl = load_json("benchmarks/a2a_rtx5090_ud_iq4xs/qwen4_bfcl_lcb_h2h.json")["results"]
     sbl = load_json("benchmarks/a2a_rtx5090_ud_iq4xs/strata_bfcl_lcb_h2h.json")["results"]
     kld = load_json("benchmarks/quality/kld_vs_bf16.json")
 
+    q3090_pass = q3090_he["passed"]
+    s3090_pass = s3090_he["passed"]
+    q3090_pct = q3090_pass / 164.0 * 100.0
+    s3090_pct = s3090_pass / 164.0 * 100.0
+
     h2h = [
+        ("HumanEval-164", "RTX 3090 24 GB · UD-IQ4_XS", q3090_pct, s3090_pct, f"{q3090_pass}/164", f"{s3090_pass}/164", "1.86× wall (47.1s saved)", True),
         ("HumanEval-164", "RTX 4070 12 GB · IQ3_XXS", q4070["pass@1_pct"], s4070["pass@1_pct"], f"{q4070['passed']}/164", f"{s4070['passed']}/164", "1.55× wall (-35.4%)", True),
         ("HumanEval-164", "RTX 5090 450 W · UD-IQ4_XS", q5090["humaneval"]["pass@1_pct"], s5090["humaneval"]["pass@1_pct"], f"{q5090['humaneval']['passed']}/164", f"{s5090['humaneval']['passed']}/164", "2.20× wall (-54.5%)", True),
         ("GSM8K-200", "RTX 5090 450 W · UD-IQ4_XS", q5090["gsm8k"]["accuracy_pct"], s5090["gsm8k"]["accuracy_pct"], f"{q5090['gsm8k']['passed']}/200", f"{s5090['gsm8k']['passed']}/200", "1.38× wall (-27.6%)", True),
@@ -722,21 +733,21 @@ def render_quality_kld_html():
 
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>
     {BASE_CSS}
-    body {{ width: 1440px; height: 815px; }}
+    body {{ width: 1440px; height: 845px; }}
     .grid2 {{ display: grid; grid-template-columns: 1.25fr 0.95fr; gap: 22px; flex: 1; }}
     .panel {{
       background: rgba(18, 24, 32, 0.72);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 18px 20px;
-      display: flex; flex-direction: column; gap: 11px;
+      padding: 16px 20px;
+      display: flex; flex-direction: column; gap: 9px;
     }}
     .p-hdr {{ display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 8px; border-bottom: 1px solid var(--border); }}
     .p-title {{ font-size: 16px; font-weight: 700; color: var(--text); }}
     .p-kicker {{ font-size: 11px; color: var(--dim); }}
     .q-item {{
       background: rgba(12, 16, 22, 0.7); border: 1px solid #1d2530; border-radius: 10px;
-      padding: 10px 13px; display: flex; flex-direction: column; gap: 7px;
+      padding: 8.5px 13px; display: flex; flex-direction: column; gap: 5.5px;
     }}
     .q-top {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; }}
     .q-name {{ font-size: 13.5px; font-weight: 700; color: var(--text); }}
@@ -792,7 +803,7 @@ def render_quality_kld_html():
           </div>
           {''.join(kld_html)}
           <div class="k-note">
-            <b>Scope note:</b> Standalone <span class="mono">qwen4_fast</span> teacher-forced FP32 KLD (<span class="mono">1,873</span> assistant-masked chat tok / <span class="mono">4,088</span> WikiText-2 tok; <span class="mono">benchmarks/quality/kld_vs_bf16.json</span>). <span class="mono">UD-IQ4_XS</span>, <span class="mono">--fp4</span>, and Strata engine KLD were not measured in this file.
+            <b>Scope &amp; Wave 23.4 note:</b> Standalone <span class="mono">qwen4_fast</span> teacher-forced FP32 KLD (<span class="mono">1,873</span> chat / <span class="mono">4,088</span> WT2 tok; <span class="mono">benchmarks/quality/kld_vs_bf16.json</span>). Wave 23.4 <span class="mono">W4A8</span> prefill also lowers KLD vs <span class="mono">--dense-bf16</span> on both Blackwell profiles (<span class="mono">0.1339</span> vs <span class="mono">0.1390</span> <span class="mono">--fp6</span>; <span class="mono">0.2379</span> vs <span class="mono">0.2505</span> <span class="mono">--fp4</span>).
           </div>
         </div>
       </div>
@@ -805,45 +816,49 @@ def render_quality_kld_html():
 
 
 # ============================================================================
-# ARTIFACT 4 — Honest RTX 5090 575 W Blackwell Showdown: Basalt v0.7.2 vs qwen4_fast
+# ARTIFACT 4 — Honest Same-Card 400 W RTX 5090 Showdown: Basalt v0.7.2 vs qwen4_fast W23.4
 # ============================================================================
 def render_basalt_html():
-    d = "benchmarks/a2a_rtx5090_nvfp4_vs_basalt"
-    bg = load_json(f"{d}/basalt_a2a_16p_greedy.json")["summary"]
-    f4g = load_json(f"{d}/qwen4_fp4_a2a_16p_greedy.json")["summary"]
-    f6g = load_json(f"{d}/qwen4_fp6_a2a_16p_greedy.json")["summary"]
-    bs = load_json(f"{d}/basalt_a2a_16p_sample.json")["summary"]
-    f4s = load_json(f"{d}/qwen4_fp4_a2a_16p_sample.json")["summary"]
-    f6s = load_json(f"{d}/qwen4_fp6_a2a_16p_sample.json")["summary"]
+    d = "benchmarks/a2a_rtx5090_400w_w23_vs_basalt"
+    bg = load_json(f"{d}/basalt_16p_greedy.json")["summary"]
+    f4g = load_json(f"{d}/qwen4_fp4_w4a8_16p_greedy.json")["summary"]
+    f6g = load_json(f"{d}/qwen4_fp6_w4a8_16p_greedy.json")["summary"]
+    bs = load_json(f"{d}/basalt_16p_sample.json")["summary"]
+    f4s = load_json(f"{d}/qwen4_fp4_w4a8_16p_sample.json")["summary"]
+    f6s = load_json(f"{d}/qwen4_fp6_w4a8_16p_sample.json")["summary"]
     bsv = load_json(f"{d}/basalt_standard_v1.json")
-    f4sv = load_json(f"{d}/qwen4_fp4_standard_v1.json")
-    f6sv = load_json(f"{d}/qwen4_fp6_standard_v1.json")
-    bf = load_json(f"{d}/basalt_feature_20s.json")["feature_multifile_12k"]
-    f4f = load_json(f"{d}/qwen4_fp4_feature_20s.json")["feature_multifile_12k"]
-    f6f = load_json(f"{d}/qwen4_fp6_feature_20s.json")["feature_multifile_12k"]
+    f4sv = load_json(f"{d}/qwen4_fp4_w4a8_standard_v1.json")
+    f4tsv = load_json(f"{d}/qwen4_fp4_w4a4_standard_v1.json")
+    f6sv = load_json(f"{d}/qwen4_fp6_w4a8_standard_v1.json")
     bv = read_vram_mib(f"{d}/basalt_gpu_state.csv") / 1024.0
-    f4v = read_vram_mib(f"{d}/qwen4_fp4_gpu_state.csv") / 1024.0
-    f6v = read_vram_mib(f"{d}/qwen4_fp6_gpu_state.csv") / 1024.0
+    f4v = read_vram_mib(f"{d}/qwen4_fp4_w4a8_gpu_state.csv") / 1024.0
+    f6v = read_vram_mib(f"{d}/qwen4_fp6_w4a8_gpu_state.csv") / 1024.0
 
     b_ttft = bsv["performance"]["short"]["ttft_s_median"]
     f4_ttft = f4sv["performance"]["short"]["ttft_s_median"]
+    f4t_ttft = f4tsv["performance"]["short"]["ttft_s_median"]
     ttft_x = b_ttft / f4_ttft
+    b_pp4 = bsv["performance"]["prompt-4k"]["client_prompt_tps_median"]
+    f4_pp4 = f4sv["performance"]["prompt-4k"]["client_prompt_tps_median"]
+    f4t_pp4 = f4tsv["performance"]["prompt-4k"]["client_prompt_tps_median"]
+    pp4_gain = (f4t_pp4 / b_pp4 - 1.0) * 100.0
     b_pp16 = bsv["performance"]["prompt-16k"]["client_prompt_tps_median"]
     f4_pp16 = f4sv["performance"]["prompt-16k"]["client_prompt_tps_median"]
-    f6_pp16 = f6sv["performance"]["prompt-16k"]["client_prompt_tps_median"]
+    f4t_pp16 = f4tsv["performance"]["prompt-16k"]["client_prompt_tps_median"]
     b_wall = bsv["performance"]["short"]["total_s_median"]
     f4_wall = f4sv["performance"]["short"]["total_s_median"]
+    wall_pct = (f4_wall / b_wall - 1.0) * 100.0
     b_san = bsv["sanity"]["passed"]
     f4_san = f4sv["sanity"]["passed"]
     f6_san = f6sv["sanity"]["passed"]
 
     # Grouped bars for key decode metrics
     groups = [
+        ("std-v1 Short Decode", bsv["performance"]["short"]["client_decode_tps_median"], f4sv["performance"]["short"]["client_decode_tps_median"], f6sv["performance"]["short"]["client_decode_tps_median"], 1250.0, "f4"),
+        ("16P Sample Edit", bs["categories"]["edit"]["decode_tps_micro"], f4s["categories"]["edit"]["decode_tps_micro"], f6s["categories"]["edit"]["decode_tps_micro"], 1250.0, "f4"),
+        ("16P Greedy Edit", bg["categories"]["edit"]["decode_tps_micro"], f4g["categories"]["edit"]["decode_tps_micro"], f6g["categories"]["edit"]["decode_tps_micro"], 1250.0, "f4"),
         ("16P Greedy Overall", bg["overall"]["decode_tps_micro"], f4g["overall"]["decode_tps_micro"], f6g["overall"]["decode_tps_micro"], 1250.0, "b"),
         ("16P Sample Overall", bs["overall"]["decode_tps_micro"], f4s["overall"]["decode_tps_micro"], f6s["overall"]["decode_tps_micro"], 1250.0, "b"),
-        ("16P Greedy Edit", bg["categories"]["edit"]["decode_tps_micro"], f4g["categories"]["edit"]["decode_tps_micro"], f6g["categories"]["edit"]["decode_tps_micro"], 1250.0, "f4"),
-        ("16P Sample Edit", bs["categories"]["edit"]["decode_tps_micro"], f4s["categories"]["edit"]["decode_tps_micro"], f6s["categories"]["edit"]["decode_tps_micro"], 1250.0, "b"),
-        ("std-v1 Short Decode", bsv["performance"]["short"]["client_decode_tps_median"], f4sv["performance"]["short"]["client_decode_tps_median"], f6sv["performance"]["short"]["client_decode_tps_median"], 1250.0, "b"),
         ("std-v1 16K Decode", bsv["performance"]["prompt-16k"]["client_decode_tps_median"], f4sv["performance"]["prompt-16k"]["client_decode_tps_median"], f6sv["performance"]["prompt-16k"]["client_decode_tps_median"], 1250.0, "b"),
     ]
     g_html = []
@@ -897,68 +912,68 @@ def render_basalt_html():
     <div class="frame"><div class="card">
       <div class="hdr">
         <div class="hdr-left">
-          <div class="eyebrow mono"><span class="dot"></span>v0.3.1 · Honest Blackwell-Only Benchmark · RTX 5090 32 GB (575 W)</div>
-          <h1>Basalt v0.7.2 (NVFP4) vs qwen4_fast (--fp4 / --fp6)</h1>
-          <div class="sub">Exact same machine: RTX 5090 575 W · Ryzen 9 7945HX · PCIe Gen5 x16 · CUDA 13.0 (<span class="mono">V13.0.88</span>) · 64K Context</div>
+          <div class="eyebrow mono"><span class="dot"></span>Wave 23.4 · Same-Card Blackwell Showdown · RTX 5090 32 GB (400 W Host Cap)</div>
+          <h1>Basalt v0.7.2 (NVFP4) vs qwen4_fast Wave 23.4 (--fp4 / --fp6)</h1>
+          <div class="sub">Exact same machine: RTX 5090 (400 W cap) · AMD EPYC 9554 · CUDA 13.0 (<span class="mono">V13.0.88</span>) · 64K Context · Both engines back-to-back</div>
         </div>
-        <span class="pill pill-sky mono">Symmetrical · Zero Cherry-Picking</span>
+        <span class="pill pill-sky mono">Same 400 W Card · Zero Extrapolation</span>
       </div>
 
       <div class="grid2">
         <div class="panel">
           <div class="p-hdr">
             <span class="p-title">Decode Throughput (tok/s · higher is better)</span>
-            <span class="p-kicker mono">16P Cold &amp; standard-v1</span>
+            <span class="p-kicker mono">standard-v1 &amp; Cold 16-Prompt</span>
           </div>
           {''.join(g_html)}
         </div>
 
         <div class="panel">
           <div class="p-hdr">
-            <span class="p-title">Latency, Prefill, Sanity &amp; VRAM</span>
+            <span class="p-title">Latency, Wave 23.4 Prefill, Sanity &amp; VRAM</span>
             <span class="p-kicker mono">Exact raw receipts (÷ 1024 GiB)</span>
           </div>
           <div class="score-grid mono">
             <div class="sc-card">
               <span class="sc-k">Short TTFT (std-v1)</span>
               <span class="sc-v" style="color:var(--em-hi)">{f4_ttft:.3f}s <span style="font-size:13px">{ttft_x:.1f}×</span></span>
-              <span class="sc-sub">q4f --fp4/--fp6 vs Basalt {b_ttft:.3f}s</span>
+              <span class="sc-sub">q4f ({f4t_ttft:.3f}s W4A4) vs Basalt {b_ttft:.3f}s</span>
+            </div>
+            <div class="sc-card">
+              <span class="sc-k">Short Wall (std-v1)</span>
+              <span class="sc-v" style="color:var(--em-hi)">{f4_wall:.2f}s <span style="font-size:13px">{wall_pct:+.1f}%</span></span>
+              <span class="sc-sub">q4f --fp4 vs Basalt {b_wall:.2f}s</span>
+            </div>
+            <div class="sc-card">
+              <span class="sc-k">4K Prefill (std-v1)</span>
+              <span class="sc-v" style="color:var(--em-hi)">{f4t_pp4:,.0f} <span style="font-size:13px">{pp4_gain:+.1f}%</span></span>
+              <span class="sc-sub">q4f W4A4 ({f4_pp4:,.0f} W4A8) vs Basalt {b_pp4:,.0f}</span>
             </div>
             <div class="sc-card">
               <span class="sc-k">16K Prefill (std-v1)</span>
               <span class="sc-v" style="color:#7dd3fc">{b_pp16:,.0f} t/s</span>
-              <span class="sc-sub">Basalt vs q4f {f4_pp16:,.0f} / {f6_pp16:,.0f}</span>
+              <span class="sc-sub">Basalt vs q4f {f4t_pp16:,.0f} W4A4 / {f4_pp16:,.0f} W4A8</span>
             </div>
             <div class="sc-card">
-              <span class="sc-k">10K Feature Build</span>
-              <span class="sc-v" style="color:#7dd3fc">{bf['t_end']:.2f}s</span>
-              <span class="sc-sub">Basalt vs q4f {f4f['t_end']:.2f}s / {f6f['t_end']:.2f}s</span>
+              <span class="sc-k">std-v1 Sanity</span>
+              <span class="sc-v" style="color:var(--em-hi)">{f4_san}/12</span>
+              <span class="sc-sub">All 3 q4f modes ({f6_san}/12 --fp6) vs Basalt {b_san}/12</span>
             </div>
             <div class="sc-card">
               <span class="sc-k">Idle Server VRAM</span>
               <span class="sc-v" style="color:#7dd3fc">{bv:.1f} GiB</span>
               <span class="sc-sub">Basalt vs q4f {f4v:.1f} / {f6v:.1f} GiB</span>
             </div>
-            <div class="sc-card">
-              <span class="sc-k">std-v1 Short Wall</span>
-              <span class="sc-v" style="color:var(--em-hi)">{f4_wall:.2f}s</span>
-              <span class="sc-sub">q4f --fp4 vs Basalt {b_wall:.2f}s</span>
-            </div>
-            <div class="sc-card">
-              <span class="sc-k">std-v1 Sanity</span>
-              <span class="sc-v" style="color:#fbbf24">{f6_san}/12</span>
-              <span class="sc-sub">q4f --fp6 vs Basalt {b_san}/12 &amp; --fp4 {f4_san}/12</span>
-            </div>
           </div>
 
           <div class="split-box">
+            <div class="sb sb-q">
+              <h3 class="mono">Where qwen4_fast W23.4 Leads</h3>
+              +27.6% std-v1 short decode (655.6 vs 513.9), 7.2× short TTFT (22ms) &amp; -30.4% wall, +8.7% 4K prefill (W4A4), +20.1% sample Edit (1,163.5), 10/12 vs 9/12 sanity, plus 8–48 GB CUDA &amp; Metal 3.1.
+            </div>
             <div class="sb sb-b">
               <h3 class="mono">Where Basalt v0.7.2 Leads</h3>
-              Blackwell-only NVFP4 37K 16K prefill, overall 5090 decode (709–728 vs 627–669 t/s), sample Edit, 10K build (12.14s), and lower VRAM (20.8 vs 25.9 GiB).
-            </div>
-            <div class="sb sb-q">
-              <h3 class="mono">Where qwen4_fast Leads</h3>
-              5.4× faster short TTFT (22ms) &amp; short total (0.93s), greedy Edit (+8.6%), --fp6 exact BF16 lm_head &amp; 10/12 sanity, plus Ampere/Ada/Hopper/Blackwell &amp; Apple Silicon Metal 3.1.
+              Overall 16P decode (713 / 670 vs 655 / 635 t/s; E2E 540 vs 523), 16K–63K prefill (31.9K–28.8K vs 26.1K–19.4K), std-v1 4K/16K decode, and lower idle VRAM (20.9 vs 26.5 GiB).
             </div>
           </div>
         </div>
@@ -967,10 +982,10 @@ def render_basalt_html():
       <div class="foot">
         <div class="legend">
           <span class="lg-item"><span class="sw" style="background:#38bdf8"></span>Basalt v0.7.2 (NVFP4, kv=int8, spec=8)</span>
-          <span class="lg-item"><span class="sw" style="background:#10b981"></span>qwen4_fast --fp4 (NVFP4, kv=fp8, hybrid)</span>
-          <span class="lg-item"><span class="sw" style="background:#f59e0b"></span>qwen4_fast --fp6 (MXFP6 + exact BF16 lm_head)</span>
+          <span class="lg-item"><span class="sw" style="background:#10b981"></span>qwen4_fast --fp4 (W23.4 W4A8, kv=fp8, hybrid)</span>
+          <span class="lg-item"><span class="sw" style="background:#f59e0b"></span>qwen4_fast --fp6 (W23.4 W4A8 + exact BF16 lm_head)</span>
         </div>
-        <div class="mono">Raw logs: benchmarks/a2a_rtx5090_nvfp4_vs_basalt/</div>
+        <div class="mono">Raw logs: benchmarks/a2a_rtx5090_400w_w23_vs_basalt/</div>
       </div>
     </div></div></body></html>"""
 
@@ -979,15 +994,15 @@ def render_basalt_html():
 # ARTIFACT 5 — 2K -> 1,000,000 Token Long-Context Scaling Card (Static PNG)
 # ============================================================================
 def render_longctx_html():
-    # Exact verified numbers from docs/BENCHMARKS.md Section 6
+    # Exact verified decode curve from Wave 22b + Wave 23.4 prefill (docs/BENCHMARKS.md Section 6)
     pts_5090 = [
-        ("2K",   2048,    761.0, 375.1, "18.7K", "BF16"),
-        ("8K",   8192,    693.4, 362.2, "16.1K", "BF16"),
-        ("36K",  36000,   844.2, 313.1, "15.2K", "FP8+QSA"),
-        ("128K", 127251,  814.5, 307.7, "14.3K", "FP8+QSA"),
-        ("256K", 260000,  594.9, 302.0, "13.6K", "FP8+QSA"),
-        ("512K", 524288,  561.4, 283.3, "11.9K", "FP8+QSA"),
-        ("1M",   1000000, 430.8, 199.9, "9.0K",  "INT4+QSA"),
+        ("2K",   2048,    761.0, 375.1, "31.3K", "BF16"),
+        ("8K",   8192,    693.4, 362.2, "28.5K", "BF16"),
+        ("36K",  36000,   844.2, 313.1, "22.5K", "FP8+QSA"),
+        ("128K", 127251,  814.5, 307.7, "19.9K", "FP8+QSA"),
+        ("256K", 260000,  594.9, 302.0, "19.9K", "FP8+QSA"),
+        ("512K", 524288,  561.4, 283.3, "18.6K", "FP8+QSA"),
+        ("1M",   1000000, 430.8, 199.9, "13.4K", "INT4+QSA"),
     ]
     pts_3090 = [
         ("64K",  65536,   169.1, "4.9K", "BF16"),
@@ -1094,10 +1109,10 @@ def render_longctx_html():
       </div>
 
       <div class="stats-strip mono">
-        <div class="st"><div class="st-k">RTX 5090 @ 128K</div><div class="st-v">814.5 tok/s</div><div class="st-s">FP8 KV · 27.9 GiB · 14.3K pp</div></div>
-        <div class="st"><div class="st-k">RTX 5090 @ 1M</div><div class="st-v">430.8 tok/s</div><div class="st-s">INT4 KV · 31.0 GiB · 9.0K pp</div></div>
+        <div class="st"><div class="st-k">RTX 5090 @ 128K</div><div class="st-v">814.5 tok/s</div><div class="st-s">FP8 KV · 27.9 GiB · 19.9K–20.4K pp (W23.4)</div></div>
+        <div class="st"><div class="st-k">RTX 5090 @ 1M</div><div class="st-v">430.8 tok/s</div><div class="st-s">INT4 KV · 31.2 GiB · 13.4K pp (W23.4)</div></div>
         <div class="st"><div class="st-k">RTX 3090 @ 1M</div><div class="st-v" style="color:#fbbf24">119.2 tok/s</div><div class="st-s">INT4 KV · 21.4 GiB · 100% VRAM</div></div>
-        <div class="st"><div class="st-k">Verification</div><div class="st-v">100% PASS</div><div class="st-s">50%-depth Needle + 0-Diff parity</div></div>
+        <div class="st"><div class="st-k">W23.4 Peak Prefill</div><div class="st-v">31.3K–37.7K</div><div class="st-s">400 W cap · 100% Needle + 0-Diff</div></div>
       </div>
 
       <div class="foot">
@@ -1169,22 +1184,22 @@ def render_social_card_html():
         <div class="kpi">
           <div class="kpi-k mono">vs Strata (Same Quant)</div>
           <div class="kpi-v mono">+3.4%–40.6%</div>
-          <div class="kpi-s">Wins all 5 consumer tiers (8 GB to 32 GB) on 16P A2A</div>
+          <div class="kpi-s">Wins all 5 tiers (8–32 GB) · 1.35×–1.86× on 3090 long tasks</div>
         </div>
         <div class="kpi">
-          <div class="kpi-k mono">8 GB RTX 3070</div>
-          <div class="kpi-v mono">176 tok/s</div>
-          <div class="kpi-s">Wave 12.5 hybrid AVX2+PCIe · +20.5% std-v1 short</div>
+          <div class="kpi-k mono">Blackwell W23.4 Prefill</div>
+          <div class="kpi-v mono">Up to 37.7K</div>
+          <div class="kpi-s">+27.6% short dec &amp; 7.2× TTFT vs Basalt (same 400 W 5090)</div>
         </div>
         <div class="kpi">
-          <div class="kpi-k mono">Speculative Parity</div>
+          <div class="kpi-k mono">8 GB → 32 GB + Mac</div>
+          <div class="kpi-v mono">176–1,480 t/s</div>
+          <div class="kpi-s">176 tok/s on 8 GB 3070 · Metal 3.1 on 16 GB M2 Pro</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-k mono">Parity &amp; Context</div>
           <div class="kpi-v mono">100% 0-Diff</div>
-          <div class="kpi-s">Bit-exact DFlash2 + SamLookup (0 mismatches vs nospec)</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-k mono">Single-Card Context</div>
-          <div class="kpi-v mono">Up to 1M</div>
-          <div class="kpi-s">QSA Top-2048 + FP32 GDN · 50%-Depth Needle 100% PASS</div>
+          <div class="kpi-s">Bit-exact DFlash2 + SamLookup · Up to 1M ctx Needle PASS</div>
         </div>
       </div>
 
@@ -1211,8 +1226,8 @@ def main():
             print(f"Saved {out_path.relative_to(ROOT)} ({out_path.stat().st_size // 1024} KiB)")
 
         save_static(render_a2a_strata_html(a2a_rows, 1.0, [1.0] * len(a2a_rows)), 1440, 785, ASSETS / "qwen4_fast_a2a_strata.png", scale=2)
-        save_static(render_gpu_bars_html(gpu_rows, 1.0, [1.0] * len(gpu_rows)), 1440, 1050, ASSETS / "qwen4_fast_gpu_bars.png", scale=2)
-        save_static(render_quality_kld_html(), 1440, 815, ASSETS / "chart_vram_accuracy.png", scale=2)
+        save_static(render_gpu_bars_html(gpu_rows, 1.0, [1.0] * len(gpu_rows)), 1440, 1090, ASSETS / "qwen4_fast_gpu_bars.png", scale=2)
+        save_static(render_quality_kld_html(), 1440, 845, ASSETS / "chart_vram_accuracy.png", scale=2)
         save_static(render_basalt_html(), 1440, 780, ASSETS / "chart_engine_comparison.png", scale=2)
         save_static(render_longctx_html(), 1440, 720, ASSETS / "chart_longctx_scaling.png", scale=2)
         save_static(render_social_card_html(), 1280, 640, ASSETS / "qwen4_fast_social_card.png", scale=2)
@@ -1242,10 +1257,10 @@ def main():
             encode_gif_ffmpeg(fdir, ASSETS / "qwen4_fast_a2a_strata.gif", fps=20)
             print(f"Saved assets/qwen4_fast_a2a_strata.gif ({(ASSETS / 'qwen4_fast_a2a_strata.gif').stat().st_size // 1024} KiB)")
 
-        # 3. Animated GIF 2: 16-Device Home GPU + Mac Matrix (1440x1050 @ 1x)
+        # 3. Animated GIF 2: 17-Config Home GPU + Mac Matrix (1440x1090 @ 1x)
         with tempfile.TemporaryDirectory() as td:
             fdir = Path(td)
-            page = browser.new_page(viewport={"width": 1440, "height": 1050}, device_scale_factor=1)
+            page = browser.new_page(viewport={"width": 1440, "height": 1090}, device_scale_factor=1)
             total = 74
             for f in range(total):
                 if f < 14:

@@ -157,20 +157,23 @@ export default function App() {
               </h2>
               <div className="faq">
                 <div className="faq-item">
-                  <h3>Why NVFP4 / IQ3_XXS?</h3>
+                  <h3>Why NVFP4 / UD-IQ4_XS / IQ3_XXS?</h3>
                   <p>
                     On 32 GB Blackwell, default <span className="mono">--fp6</span> keeps MXFP6 attention, MXFP8 shared
-                    weights, and exact BF16 <span className="mono">lm_head</span> (GSM8K-200: 98.5% vs 99.0% BF16 ref;
-                    Mean KLD vs BF16: 0.0957 on WikiText-2).
+                    weights, exact BF16 <span className="mono">lm_head</span>, and Wave 23.4 zero-loss{' '}
+                    <span className="mono">W4A8</span> prefill (GSM8K-200: 98.5% vs 99.0% BF16 ref; Chat KLD: 0.0319).
+                    On 24–48 GB GPUs, the installer defaults to 4-bit <span className="mono">Unsloth UD-IQ4_XS</span>{' '}
+                    (95.1% HE-164, 100% experts in 24 GB VRAM).
                   </p>
                 </div>
                 <div className="faq-item">
-                  <h3>Why does HumanEval show 90.9% when an earlier run hit 94.5%?</h3>
+                  <h3>Why does HumanEval show 90.9%–92.7% when an earlier run hit 94.5%?</h3>
                   <p>
-                    The headline numbers come from the canonical Dec 8 tokenizer-compat multi-GPU harness: 149/164 on{' '}
-                    <span className="mono">--fp6</span> and 148/164 on <span className="mono">--fp4</span>. The 94.5%
-                    (155/164) came from a Wave 21 pre-<span className="mono">09e4962</span> ablation on a different
-                    harness, where BF16 scored 152/164. Both logs are in <span className="mono">benchmarks/</span>.
+                    Headline numbers use the unified tokenizer-compat harness: <span className="mono">--fp6</span>{' '}
+                    149/164 (90.9%) and Wave 23.4 <span className="mono">--fp4</span> 152/164 (92.7%; 148/164 pre-W23).
+                    The 94.5% (155/164) came from a Wave 21 pre-<span className="mono">09e4962</span> ablation on a
+                    different harness, where BF16 scored 152/164. All raw logs are in{' '}
+                    <span className="mono">benchmarks/</span>.
                   </p>
                 </div>
                 <div className="faq-item">

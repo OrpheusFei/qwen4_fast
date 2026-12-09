@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 ### Why `qwen4_fast`?
 
 - **100% Bit-Exact `0`-Diff Speculation:** Native 5-layer `DFlash2` block-diffusion drafting + `SamLookup` Suffix Automaton burst editing (`14.07×` edit accept on Mac, up to `52.8×` on CUDA), plus mathematically exact speculative sampling (`temperature`, `top_p`, `top_k`, `seed`).
-- **One Repo, Every Consumer Tier (8 GB to 48 GB + Mac):** Blackwell `NVFP4+MXFP6` with exact BF16 `lm_head` (`32 GB`), **4-bit `Unsloth UD-IQ4_XS`** default on `24–48 GB` cards (`100%` experts in 24 GB VRAM), zero-spill calibrated `GSQ-RCO-IQ3_XXS` on `12–16 GB` and **`8 GB`** GPUs (Wave 12.5 hybrid CPU AVX2+PCIe cold-expert co-execution hitting `154.4–176.4 tok/s` on RTX 3070 8 GB), and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
+- **One Repo, Every Consumer Tier (8 GB to 48 GB + Mac):** Blackwell `sm_120a` `NVFP4+MXFP6` with exact BF16 `lm_head` and Wave 23.4 `cuBLASLt` + `W4A8`/`W4A4` prefill (up to `31.3K–37.7K tok/s` even at `400 W`), **4-bit `Unsloth UD-IQ4_XS`** default on `24–48 GB` cards (`100%` experts in 24 GB VRAM), zero-spill calibrated `GSQ-RCO-IQ3_XXS` on `12–16 GB` and **`8 GB`** GPUs (Wave 12.5 hybrid CPU AVX2+PCIe cold-expert co-execution hitting `154.4–176.4 tok/s` on RTX 3070 8 GB), and Apple Silicon **Metal 3.1** with NVMe-streamed PLE + pre-warmed `1,536`-slot LRU (`16 GB+`).
 - **Up to `1M` Context on a Single Card:** Native **QSA Top-2048 Sparse Attention** keeps `30/40` Gated DeltaNet layers fixed-state in FP32 and compresses the `10` KV layers (`BF16` / `FP8` / `INT8` / `INT4`) with 100% 50%-depth Needle-in-a-Haystack retrieval.
 - **Built for Daily Local Coding:** `<1s` warm background daemon, localhost-only by default, persistent Bearer auth + Tailscale QR for mobile PWA, and non-destructive setup for OpenCode, Claude Code, Codex CLI, Pi, Hermes, and Cline.
 
@@ -55,7 +55,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 </p>
 
 <p align="center">
-  <img src="assets/a2a_rtx3090_code_1x.gif" alt="qwen4_fast vs Strata v0.2.29 — 1.0x real-time side-by-side coding on 1x RTX 3090 (identical UD-IQ4_XS weights)" width="100%" />
+  <img src="assets/a2a_rtx3090_humaneval164_1x.gif" alt="qwen4_fast vs Strata v0.2.29 — Full 164-Problem HumanEval Suite 1.0x real-time side-by-side race on 1x RTX 3090 (identical UD-IQ4_XS weights: 55.00s vs 102.05s, 1.86x faster, 151/164 exact tie)" width="100%" />
 </p>
 
 <p align="center">
@@ -71,8 +71,6 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 | **12K-Token Multi-File DAG Workflow Engine** (`12,505` ptok → `12,288` tok, 5 modules) | **`28.17 s`** (`474.9 t/s`, TTFT `2.30 s`) | `37.96 s` (`347.6 t/s`, TTFT `2.61 s`) | **`1.35×` faster (`9.79 s` saved)** · `5/5` syntax & `4/5` hidden functional tests tied on both (both hit 12K cap mid-test-file) | [`repobuild_1x.mp4`](assets/a2a_rtx3090_repobuild_1x.mp4) |
 | **Full 164-Problem `HumanEval-164` Suite** (164 real Python tasks, pure inference wall) | **`55.00 s`** (`853.9 t/s`, **`151/164`**) | `102.05 s` (`452.9 t/s`, `151/164`) | **`1.86×` faster (`47.05 s` saved)** · exact **`151/164 (92.07%)`** pass@1 tie | [`humaneval164_1x.mp4`](assets/a2a_rtx3090_humaneval164_1x.mp4) |
 | **Combined 3-Task Total** | **`107.64 s` (1m 48s)** | `173.43 s` (2m 53s) | **`1.61×` faster (`65.79 s` saved)** · `4/4 128/128 (0-DIFF PASS)` · `sm_86 STACK: 0` | [`benchmarks/a2a_rtx3090_longtasks/`](benchmarks/a2a_rtx3090_longtasks/) |
-
-Short 512-tok side-by-side clips: [`a2a_rtx3090_code_1x.mp4`](assets/a2a_rtx3090_code_1x.mp4) · [`a2a_rtx3090_long16k_1x.mp4`](assets/a2a_rtx3090_long16k_1x.mp4)
 
 </details>
 
@@ -107,27 +105,27 @@ Both engines tokenized `standard-v1` identically (`48 / 4,064 / 16,358` perf tok
 | **RTX 5090 32 GB** | Greedy / Sample | **589.7** vs 570.2 (+3.4%) · **565.4** vs 525.4 (+7.6%) | 425.4 / **411.5** vs **445.5** / 400.8 | **575.6** / **598.2** vs 566.2 / 526.5 | 661.7 / 658.6 vs **707.4** / **661.7** | **1,295.6** / **1,084.1** vs 764.5 / 750.2 | **604.0** (+1.2%) · 542.1 (-0.3%) | **14,562** vs 11,344 | 22,486 vs **21,664** MiB |
 
 <details>
-<summary><b>Honest Blackwell-only comparison: <code>Basalt v0.7.2</code> (<code>NVFP4</code>) vs <code>qwen4_fast</code> (<code>sm_120a</code> <code>--fp4</code> / <code>--fp6</code>) on RTX 5090 575 W + full disclosures</b></summary>
+<summary><b>Same-card Blackwell comparison: <code>Basalt v0.7.2</code> (<code>NVFP4</code>) vs <code>qwen4_fast</code> Wave 23.4 (<code>sm_120a</code> <code>--fp4</code> / <code>--fp6</code>) on RTX 5090 (400 W host cap) + full disclosures</b></summary>
 
-Measured on the exact same **RTX 5090 32 GB (575 W, Ryzen 9 7945HX, PCIe Gen5 x16, CUDA 13.0 / `V13.0.88`)**. Raw receipts: [`benchmarks/a2a_rtx5090_nvfp4_vs_basalt/`](benchmarks/a2a_rtx5090_nvfp4_vs_basalt/).
+Measured back-to-back on the exact same **RTX 5090 32 GB (`400 W` host power cap vs `575 W` stock TDP, AMD EPYC 9554, CUDA 13.0 / `V13.0.88`, `64K` context)**. Raw receipts: [`benchmarks/a2a_rtx5090_400w_w23_vs_basalt/SUMMARY.md`](benchmarks/a2a_rtx5090_400w_w23_vs_basalt/SUMMARY.md).
 
 <p align="center">
-  <img src="assets/chart_engine_comparison.png" alt="Honest RTX 5090 575 W Benchmark: Basalt v0.7.2 NVFP4 vs qwen4_fast --fp4 and --fp6" width="100%" />
+  <img src="assets/chart_engine_comparison.png" alt="Same-Card 400 W RTX 5090 Benchmark: Basalt v0.7.2 NVFP4 vs qwen4_fast Wave 23.4 --fp4 and --fp6" width="100%" />
 </p>
 
-| Metric | `Basalt v0.7.2` (`NVFP4`, `10.7 GiB` PLE) | `qwen4_fast --fp4` (`NVFP4`, `19.07 GiB` PLE) | `qwen4_fast --fp6` (`MXFP6` + exact BF16 `lm_head`) |
-|---|---|---|---|
-| **16P Cold Greedy (micro / macro)** | **727.5** / **789.1** tok/s | 669.3 / 733.2 tok/s | 634.3 / 681.2 tok/s |
-| **16P Cold Sample (micro / macro)** | **708.9** / **760.5** tok/s | 626.7 / 687.0 tok/s | 599.0 / 643.6 tok/s |
-| **16P Greedy Edit / Sample Edit** | 1,092.6 / **1,093.5** tok/s | **1,186.1** (+8.6%) / 1,080.5 tok/s | 971.5 / 947.4 tok/s |
-| **`standard-v1` Short Decode / TTFT / Total** | **574.4** / 0.119s / 1.01s | 562.7 / **0.022s** (5.4×) / **0.93s** | 559.9 / **0.022s** / 0.94s |
-| **`standard-v1` 16K Decode / Prefill / Total** | **526.0** / **37,088** / **1.42s** | 403.0 / 15,004 / 2.36s | 439.2 / 14,136 / 2.32s |
-| **`standard-v1` Sanity** | 9/12 | 9/12 | **10/12** |
-| **10,240-tok 5-File Feature Build (13K prompt)** | **12.14s** (**21.0 GiB**) | 15.45s (25.9 GiB) | 16.59s (26.6 GiB) |
-| **Idle Server VRAM** | **20.8 GiB** (`21,256 MiB`) | 25.9 GiB (`26,550 MiB`) | 26.6 GiB (`27,200 MiB`) |
+| Metric *(Same 400 W RTX 5090)* | `Basalt v0.7.2` (`NVFP4`, `kv=int8`) | `qwen4_fast --fp4` (`W23.4 W4A8`) | `qwen4_fast --fp4 --pf-moe-w4a4` (Turbo) | `qwen4_fast --fp6` (`W4A8` + BF16 Head) |
+|---|---|---|---|---|
+| **`standard-v1` Short Decode / TTFT / Wall** | 513.9 / 0.159s / 1.15s | **655.6** (**+27.6%**) / **0.022s** (**7.2×**) / **0.80s** | **625.2** (+21.7%) / **0.020s** (**8.0×**) / **0.84s** | **570.5** (+11.0%) / **0.021s** / **0.92s** |
+| **`standard-v1` 4K Decode / Prefill / Wall** | **529.0** / 28,219 / **1.11s** | 421.8 / 27,134 / 1.36s | 410.3 / **30,674** (**+8.7%**) / 1.38s | 378.8 / 25,441 / 1.51s |
+| **`standard-v1` 16K Decode / Prefill / Wall** | **502.4** / **31,933** / **1.53s** | 422.5 / 23,493 / 1.91s | 427.1 / 26,109 / 1.82s | 377.6 / 22,236 / 2.09s |
+| **`standard-v1` Sanity** | 9/12 | **10/12** | **10/12** | **10/12** |
+| **16P Cold Greedy (micro / E2E)** | **713.1** / **566.5** tok/s | 655.2 / 528.0 tok/s | 638.6 / 527.3 tok/s | 633.8 / 509.1 tok/s |
+| **16P Cold Sample (micro / E2E)** | **669.5** / **539.9** tok/s | 634.9 / 515.5 tok/s | 631.3 / 523.0 tok/s | 598.6 / 485.9 tok/s |
+| **16P Greedy Edit / Sample Edit** | 1,036.5 / 968.5 tok/s | **1,038.5** / **1,163.5** (**+20.1%**) | 1,016.5 / **1,163.8** (**+20.2%**) | 971.0 / **979.9** |
+| **Idle Server VRAM** | **20.9 GiB** (`21,378 MiB`) | 26.5 GiB (`27,140 MiB`) | 26.5 GiB (`27,140 MiB`) | 27.1 GiB (`27,750 MiB`) |
 
-- **Honest framing:** In the locked 575 W comparison above (pre-Wave 23), Basalt v0.7.2 led on Blackwell-only NVFP4 35K prefill, overall 5090 NVFP4 decode (`708.9–727.5` vs `626.7–669.3` tok/s), sample Edit, 10K generation (`12.14s` vs `15.45s`), and lower VRAM (`20.8` vs `25.9 GiB` idle). `qwen4_fast` led on short-prompt TTFT (`0.022s` vs `0.119s`, `5.4×` faster) & short total latency (`0.93s` vs `1.01s`), greedy Edit (`+8.6%`), `--fp6` sanity (`10/12` vs `9/12`) & exact BF16 `lm_head`, and cross-generation NVIDIA (`sm_80..sm_120a`) + Apple Silicon Metal 3.1 support.
-- **Wave 23.4 Blackwell `sm_120a` Prefill Upgrade (`cuBLASLt` MXFP8/NVFP4 + `W4A8` MoE):** On a `400 W`-capped RTX 5090 host (`-30%` below stock 575 W TDP), Wave 23.4 lifts `qwen4_fast` prefill by **`1.7×–2.4×`** with **lower KLD vs BF16** (`0.1339` vs `0.1390` `--fp6`, `0.2379` vs `0.2505` `--fp4`) and **zero decode regression**: default zero-loss `W4A8` hits **`28.5K` peak / `25.0K` 4K / `22.1K` 16K** (`--fp6`, `10/12` `standard-v1` sanity, `149/164` HE-164) and **`31.3K` peak / `28.1K` 4K / `24.3K` 16K** (`--fp4`, `11/12` `standard-v1` sanity, `152/164` HE-164), while opt-in `--fp4 --pf-moe-w4a4` reaches **`37.7K` peak / `35.1K` 4K / `27.1K` 16K / `13.4K` at `1M` context** (`148/164` HE-164). Raw receipts: [`benchmarks/rtx5090_prefill_w23/SUMMARY.md`](benchmarks/rtx5090_prefill_w23/SUMMARY.md).
+- **Honest framing:** On the exact same `400 W`-capped RTX 5090, `qwen4_fast` Wave 23.4 leads on `standard-v1` short decode (**`+27.6%`**), short TTFT (**`7.2×–8.0×`**) & short total latency (**`-30.5%`**), `standard-v1` 4K prefill with opt-in `--pf-moe-w4a4` (**`+8.7%`**, `30,674` vs `28,219`), sampled Edit (**`+20.1%`**, `1,163.5` vs `968.5`), sampled JSON (`938.6` vs `917.0`), and `standard-v1` sanity (**`10/12`** on all three modes vs `9/12`), plus cross-generation `8–48 GB` NVIDIA (`sm_80..sm_120a`) & Apple Silicon Metal 3.1 support. Basalt v0.7.2 (`NVFP4`) leads on overall 16P decode (`713.1 / 669.5` vs `655.2 / 634.9`; E2E `566.5 / 539.9` vs `528.0 / 523.0`), `16K–63K` prefill (`31.9K–28.8K` vs `26.1K–19.4K`), `standard-v1` 4K/16K decode, and lower idle VRAM (`20.9` vs `26.5 GiB`).
+- **Wave 23.4 Blackwell `sm_120a` Prefill Upgrade (`cuBLASLt` MXFP8/NVFP4 + `W4A8` MoE):** Wave 23.4 lifts `qwen4_fast` prefill by **`1.7×–2.4×`** with **lower KLD vs BF16** (`0.1339` vs `0.1390` `--fp6`, `0.2379` vs `0.2505` `--fp4`) and **zero decode regression**: default zero-loss `W4A8` hits **`28.5K` peak / `25.0K` 4K / `22.1K` 16K** (`--fp6`, `149/164` HE-164) and **`31.3K` peak / `28.1K` 4K / `24.3K` 16K** (`--fp4`, `152/164` HE-164), while opt-in `--fp4 --pf-moe-w4a4` reaches **`37.7K` peak / `35.1K` 4K / `27.1K` 16K / `13.4K` at `1M` context**. Raw receipts: [`benchmarks/rtx5090_prefill_w23/SUMMARY.md`](benchmarks/rtx5090_prefill_w23/SUMMARY.md).
 - **Full methodology disclosures** (Shard 1 SHA-256 hashes, PLE Shard 2 sizes, `ADAPT_FETCH` on Strata ≤16 GB, `--kv-resident`, `RLIMIT_MEMLOCK=0`, `3070` 125 GiB host RAM, `cuobjdump`/`ptxas` spill audit): see **[`docs/BENCHMARKS.md#2-5-card-apples-to-apples-vs-strata-v0229--blackwell-basalt-v072-v031`](docs/BENCHMARKS.md)**.
 
 </details>
@@ -171,6 +169,7 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 
 | Benchmark | Hardware & Quant | `qwen4_fast_iq` | `Strata v0.2.29` | Δ & Wall-Clock |
 |---|---|---|---|---|
+| **HumanEval-164** (`enable_thinking=False`) | RTX 3090 24 GB, `UD-IQ4_XS` | 151/164 (92.07%) @ **853.9 tok/s** (**55.00s**) | 151/164 (92.07%) @ 452.9 tok/s (102.05s) | Exact **0.00%** tie · **1.86×** faster (`47.05s` saved) |
 | **HumanEval-164** (`enable_thinking=False`) | RTX 4070 12 GB, `IQ3_XXS` | 150/164 (91.46%) @ **464.8 tok/s** (**80.2s**) | 150/164 (91.46%) @ 368.5 tok/s (124.1s) | Exact **0.00%** tie · **1.55×** faster (`-35.4%` wall) |
 | **HumanEval-164** (`enable_thinking=False`) | RTX 5090 450 W, `UD-IQ4_XS` | 150/164 (91.46%) @ **1,368.9 tok/s** (**26.0s**) | **151/164 (92.07%)** @ 855.3 tok/s (57.1s) | `-0.61%` (1 prob) · **2.20×** faster (`-54.5%` wall) |
 | **GSM8K-200** (`enable_thinking=False`) | RTX 5090 450 W, `UD-IQ4_XS` | 192/200 (96.00%) @ **711.0 tok/s** (**66.5s**) | **193/200 (96.50%)** @ 680.6 tok/s (91.9s) | `-0.50%` (1 prob) · **1.38×** faster (`-27.6%` wall) |

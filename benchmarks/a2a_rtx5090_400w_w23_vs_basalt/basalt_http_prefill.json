@@ -1,0 +1,36 @@
+{
+  "label": "basalt_v072_nvfp4",
+  "model_id": "Qwen4-35B-A3B",
+  "results": [
+    {
+      "reps": 64,
+      "prompt_tokens": 4652,
+      "wall_s": 0.1454,
+      "prefill_tok_s": 31987.9
+    },
+    {
+      "reps": 128,
+      "prompt_tokens": 9261,
+      "wall_s": 0.2851,
+      "prefill_tok_s": 32484.1
+    },
+    {
+      "reps": 256,
+      "prompt_tokens": 18477,
+      "wall_s": 0.5956,
+      "prefill_tok_s": 31023.0
+    },
+    {
+      "reps": 512,
+      "prompt_tokens": 36909,
+      "wall_s": 1.2571,
+      "prefill_tok_s": 29360.9
+    },
+    {
+      "reps": 880,
+      "prompt_tokens": 63405,
+      "wall_s": 2.1992,
+      "prefill_tok_s": 28831.3
+    }
+  ]
+}

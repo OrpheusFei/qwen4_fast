@@ -75,29 +75,30 @@ Both engines tokenized `standard-v1` identically (`48 / 4,064 / 16,358` perf tok
 
 *\*Provenance note: LiveCodeBench v6, BFCL v3, and the 10,240-tok feature build ran on the earlier RTX 5090 400 W host (pre-GDN/router fix; `2026-12-09T04:49Z`–`06:01Z`), whereas all RTX 4090 & RTX 5090 speed tables (2.1/2.2) and HumanEval-164 / GSM8K-200 above were re-run on the post-fix `4/4 128/128 (0-DIFF PASS)` binary.*
 
-### 2.4 Honest Blackwell-Only Comparison: `Basalt v0.7.2` (`NVFP4`) vs `qwen4_fast` (`sm_120a` `--fp4` & `--fp6`)
+### 2.4 Same-Card Blackwell Comparison: `Basalt v0.7.2` (`NVFP4`) vs `qwen4_fast` Wave 23.4 (`sm_120a` `--fp4` & `--fp6`)
 
 <p align="center">
-  <img src="../assets/chart_engine_comparison.png" alt="Basalt v0.7.2 NVFP4 vs qwen4_fast --fp4 and --fp6 on RTX 5090 575 W" width="100%" />
+  <img src="../assets/chart_engine_comparison.png" alt="Basalt v0.7.2 NVFP4 vs qwen4_fast Wave 23.4 --fp4 and --fp6 on Same 400 W RTX 5090" width="100%" />
 </p>
 
-Measured on the exact same **RTX 5090 32 GB (575 W, AMD Ryzen 9 7945HX, PCIe Gen5 x16, `nvcc` CUDA 13.0 / `V13.0.88`)**. Raw receipts: [`benchmarks/a2a_rtx5090_nvfp4_vs_basalt/`](../benchmarks/a2a_rtx5090_nvfp4_vs_basalt/).
+Measured back-to-back on the exact same **RTX 5090 32 GB (`400 W` host power cap vs `575 W` stock TDP, AMD EPYC 9554, `nvcc` CUDA 13.0 / `V13.0.88`, `64K` context)**. Raw receipts: [`benchmarks/a2a_rtx5090_400w_w23_vs_basalt/SUMMARY.md`](../benchmarks/a2a_rtx5090_400w_w23_vs_basalt/SUMMARY.md). *(Archived pre-Wave 23 575 W baseline receipts remain in [`benchmarks/a2a_rtx5090_nvfp4_vs_basalt/`](../benchmarks/a2a_rtx5090_nvfp4_vs_basalt/).)*
 - **`Basalt v0.7.2`:** `resident-experts kv=int8 ple-io=ram ctx=65536 spec=8` (`10.7 GiB` PLE, `19.1 GiB` CUDA weights).
-- **`qwen4_fast`:** `sm_120a` `--mode hybrid --kv fp8 --max-seq 65536` (`19.07 GiB` / `20.48 GB` FP8 PLE, `21.46 + 0.98 = 22.44 GiB` / `23.04 + 1.05 GB` trunk + DFlash2 GPU weight files).
+- **`qwen4_fast` Wave 23.4:** `sm_120a` `--mode hybrid --kv fp8 --max-seq 65536` with default zero-loss `W4A8` MoE prefill (`--fp4`, `--fp6`) and opt-in `--fp4 --pf-moe-w4a4` turbo (`20.48 GB` FP8 PLE in UVA RAM, `23.04 + 1.05 GB` trunk + DFlash2 GPU weights).
 
-| Metric | `Basalt v0.7.2` (`NVFP4`) | `qwen4_fast --fp4` (`NVFP4`) | `qwen4_fast --fp6` (`MXFP6` + exact BF16 `lm_head`) |
-|---|---|---|---|
-| **16P Cold Greedy (micro / macro)** | **727.5** / **789.1** tok/s | 669.3 / 733.2 tok/s | 634.3 / 681.2 tok/s |
-| **16P Cold Sample (micro / macro)** | **708.9** / **760.5** tok/s | 626.7 / 687.0 tok/s | 599.0 / 643.6 tok/s |
-| **16P Greedy Prose / Code / JSON** | **493.3** / **789.0** / **935.0** | 464.7 / 715.3 / 855.3 | 456.5 / 656.1 / 836.3 |
-| **16P Greedy Edit / Sample Edit** | 1,092.6 / **1,093.5** | **1,186.1** (+8.6%) / 1,080.5 | 971.5 / 947.4 |
-| **16P Greedy Long 8K–18K Decode / Prefill** | **802.1** / **34,750** | 680.4 / 15,263 | 657.8 / 14,360 |
-| **`standard-v1` Short Decode / TTFT / Total** | **574.4** / 0.119s / 1.01s | 562.7 / **0.022s** (5.4×) / **0.93s** | 559.9 / **0.022s** / 0.94s |
-| **`standard-v1` 4K Decode / Prefill / Total** | **588.5** / **32,784** / **0.99s** | 396.5 / 16,046 / 1.54s | 414.3 / 15,014 / 1.50s |
-| **`standard-v1` 16K Decode / Prefill / Total** | **526.0** / **37,088** / **1.42s** | 403.0 / 15,004 / 2.36s | 439.2 / 14,136 / 2.32s |
-| **`standard-v1` Sanity** | 9/12 | 9/12 | **10/12** |
-| **10,240-tok 5-File Feature Build** | **12.14s** (13,055 ptok; **21,546 MiB** = **21.0 GiB**) | 15.45s (13,026 ptok; 26,550 MiB = 25.9 GiB) | 16.59s (13,026 ptok; 27,200 MiB = 26.6 GiB) |
-| **Idle Server VRAM** | **21,256 MiB (20.8 GiB)** | 26,550 MiB (25.9 GiB) | 27,200 MiB (26.6 GiB) |
+| Metric *(Same 400 W RTX 5090)* | `Basalt v0.7.2` (`NVFP4`) | `qwen4_fast --fp4` (`W4A8` Default) | `qwen4_fast --fp4 --pf-moe-w4a4` | `qwen4_fast --fp6` (`W4A8` + BF16 Head) |
+|---|---|---|---|---|
+| **`standard-v1` Short Decode / TTFT / Total** | 513.9 / 0.159s / 1.15s | **655.6** (**+27.6%**) / **0.022s** (**7.2×**) / **0.80s** | **625.2** (+21.7%) / **0.020s** (**8.0×**) / **0.84s** | **570.5** (+11.0%) / **0.021s** / **0.92s** |
+| **`standard-v1` 4K Decode / Prefill / Total** | **529.0** / 28,219 (`30,081` eng) / **1.11s** | 421.8 / 27,134 (`28,649`) / 1.36s | 410.3 / **30,674** (**32,763**, **+8.7%**) / 1.38s | 378.8 / 25,441 (`26,761`) / 1.51s |
+| **`standard-v1` 16K Decode / Prefill / Total** | **502.4** / **31,933** (`32,755`) / **1.53s** | 422.5 / 23,493 (`24,270`) / 1.91s | 427.1 / 26,109 (`27,093`) / 1.82s | 377.6 / 22,236 (`22,890`) / 2.09s |
+| **`standard-v1` Sanity** | 9/12 | **10/12** | **10/12** | **10/12** |
+| **16P Cold Greedy (micro / macro / E2E)** | **713.1** / **765.3** / **566.5** | 655.2 / 708.6 / 528.0 | 638.6 / 696.1 / 527.3 | 633.8 / 684.0 / 509.1 |
+| **16P Cold Sample (micro / macro / E2E)** | **669.5** / **712.8** / **539.9** | 634.9 / 698.5 / 515.5 | 631.3 / 694.1 / 523.0 | 598.6 / 652.3 / 485.9 |
+| **16P Greedy Prose / Code / JSON** | **516.5** / **715.9** / **904.4** | 472.0 / 695.3 / 876.8 | 442.8 / 683.5 / 894.1 | 464.4 / 659.0 / 861.7 |
+| **16P Greedy Edit / Sample Edit** | 1,036.5 / 968.5 | **1,038.5** / **1,163.5** (**+20.1%**) | 1,016.5 / **1,163.8** (**+20.2%**) | 971.0 / **979.9** |
+| **16P Sample JSON** | 917.0 | **938.6** (+2.4%) | 844.3 | 824.8 |
+| **16P Greedy Long 8K / 16K Prefill** | **30,335** / **28,030** | 25,042 / 22,572 | 28,271 / 25,032 | 23,569 / 21,336 |
+| **HTTP Prefill `4.6K / 9.3K / 18.5K / 36.9K / 63.4K`** | **32.0K / 32.5K / 31.0K / 29.4K / 28.8K** | 24.0K / 25.7K / 22.5K / 19.6K / 17.9K | 26.5K / 28.8K / 24.8K / 21.1K / 19.4K | 23.5K / 24.1K / 21.3K / 18.5K / 17.2K |
+| **Idle Server VRAM** | **21,378 MiB (20.9 GiB)** | 27,140 MiB (26.5 GiB) | 27,140 MiB (26.5 GiB) | 27,750 MiB (27.1 GiB) |
 
 ### 2.5 Mandatory A2A Methodology, Parity & Spill Disclosures
 

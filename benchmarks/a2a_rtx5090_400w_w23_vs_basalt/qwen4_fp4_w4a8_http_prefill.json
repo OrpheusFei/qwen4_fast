@@ -1,0 +1,36 @@
+{
+  "label": "qwen4_fp4_w4a8",
+  "model_id": "qwen4-35b-a3b",
+  "results": [
+    {
+      "reps": 64,
+      "prompt_tokens": 4651,
+      "wall_s": 0.1936,
+      "prefill_tok_s": 24020.1
+    },
+    {
+      "reps": 128,
+      "prompt_tokens": 9260,
+      "wall_s": 0.3598,
+      "prefill_tok_s": 25739.7
+    },
+    {
+      "reps": 256,
+      "prompt_tokens": 18476,
+      "wall_s": 0.8196,
+      "prefill_tok_s": 22543.9
+    },
+    {
+      "reps": 512,
+      "prompt_tokens": 36908,
+      "wall_s": 1.8879,
+      "prefill_tok_s": 19550.1
+    },
+    {
+      "reps": 880,
+      "prompt_tokens": 63404,
+      "wall_s": 3.5342,
+      "prefill_tok_s": 17940.2
+    }
+  ]
+}
