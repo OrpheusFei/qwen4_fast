@@ -51,11 +51,15 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 ---
 
 <p align="center">
-  <img src="assets/qwen4_fast_gpu_bars.gif" alt="Qwen4-35B-A3B Home GPU Decode Speed vs Stock llama.cpp" width="100%" />
+  <img src="assets/qwen4_fast_a2a_strata.gif" alt="5-Card Apples-to-Apples vs Official Strata v0.2.29 — Same Weights, Same Machine (v0.3.1)" width="100%" />
 </p>
 
 <p align="center">
   <img src="assets/a2a_rtx3090_code_1x.gif" alt="qwen4_fast vs Strata v0.2.29 — 1.0x real-time side-by-side coding on 1x RTX 3090 (identical UD-IQ4_XS weights)" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/qwen4_fast_gpu_bars.gif" alt="Qwen4-35B-A3B Home GPU &amp; Apple Silicon Decode Speed vs Stock llama.cpp" width="100%" />
 </p>
 
 <details>
@@ -100,6 +104,10 @@ Both engines tokenized `standard-v1` identically (`48 / 4,064 / 16,358` perf tok
 <summary><b>Honest Blackwell-only comparison: <code>Basalt v0.7.2</code> (<code>NVFP4</code>) vs <code>qwen4_fast</code> (<code>sm_120a</code> <code>--fp4</code> / <code>--fp6</code>) on RTX 5090 575 W + full disclosures</b></summary>
 
 Measured on the exact same **RTX 5090 32 GB (575 W, Ryzen 9 7945HX, PCIe Gen5 x16, CUDA 13.0 / `V13.0.88`)**. Raw receipts: [`benchmarks/a2a_rtx5090_nvfp4_vs_basalt/`](benchmarks/a2a_rtx5090_nvfp4_vs_basalt/).
+
+<p align="center">
+  <img src="assets/chart_engine_comparison.png" alt="Honest RTX 5090 575 W Benchmark: Basalt v0.7.2 NVFP4 vs qwen4_fast --fp4 and --fp6" width="100%" />
+</p>
 
 | Metric | `Basalt v0.7.2` (`NVFP4`, `10.7 GiB` PLE) | `qwen4_fast --fp4` (`NVFP4`, `19.07 GiB` PLE) | `qwen4_fast --fp6` (`MXFP6` + exact BF16 `lm_head`) |
 |---|---|---|---|
@@ -146,6 +154,10 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 ---
 
 ## Quality & KLD
+
+<p align="center">
+  <img src="assets/chart_vram_accuracy.png" alt="Head-to-Head Accuracy vs Strata v0.2.29 and Standalone qwen4_fast Dual-Track KLD vs BF16" width="100%" />
+</p>
 
 ### Head-to-Head Accuracy vs `Strata v0.2.29` (Same Quant, Same Machine, `temp=0.0`)
 
