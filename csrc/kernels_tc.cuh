@@ -4480,7 +4480,7 @@ __global__ void k_jm_lmhead_exact_bf16_verify(
                 }
             }
             float s = warp_reduce_sum(acc);
-            if (lane == 0 && s > best_v) { best_v = s; best_i = row; }
+            if (lane == 0 && (s > best_v || (s == best_v && row < best_i))) { best_v = s; best_i = row; }
         }
     }
 
@@ -4490,7 +4490,7 @@ __global__ void k_jm_lmhead_exact_bf16_verify(
     __syncthreads();
     if (tid == 0) {
         float fv = sv[0]; int fi = si[0];
-        for (int w = 1; w < 4; ++w) { if (sv[w] > fv) { fv = sv[w]; fi = si[w]; } }
+        for (int w = 1; w < 4; ++w) { if (sv[w] > fv || (sv[w] == fv && si[w] < fi)) { fv = sv[w]; fi = si[w]; } }
         part_val[b * gridDim.y + blk] = fv;
         part_id[b * gridDim.y + blk]  = fi;
     }

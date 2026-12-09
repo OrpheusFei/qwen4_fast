@@ -166,4 +166,30 @@ static constexpr int DF_SEL_TOPK       = 16;
 static constexpr float RMS_NORM_EPS  = 1e-6f;
 static constexpr float ROPE_THETA    = 10000000.0f;
 
+// Wave 24D: Compact 192-byte GPU-resident B=8 Lattice-DDTree specification (pre-order DFS!)
+struct alignas(16) TreeSpecIQ {
+    int8_t   parent[8];       // parent DFS index (-1 for root 0)
+    int8_t   depth[8];        // depth from root 0 (0..7)
+    int8_t   branch_slot[8];  // >=0 (0..2) iff node has >=2 children (SMEM GDN snapshot slot)
+    int8_t   is_linear;       // 1 iff linear chain 0->1->...->7 (enables zero-overhead fast path)
+    int8_t   n_leaves;        // number of leaves (1..7)
+    int8_t   _pad[6];
+    uint16_t mask[8];         // ancestor bitmask (bit a set iff a is ancestor of b or a == b)
+    int8_t   anc[8][8];       // anc[b][d] = DFS node at depth d on path root..b (0 <= d <= depth[b])
+    int8_t   ple_prev[8][2];  // [0]=t-2, [1]=t-1 (<0: prev_toks[2+idx]; >=0: token_ids[idx])
+    int8_t   gdn_anc[8][3];   // lags 3,2,1 (<0: conv_state[3+idx]; >=0: preconv[idx]) -> index 3+idx in [0..10]
+    int8_t   ple_anc[8][3];   // lags 9,6,3 (<0: conv_state[9+idx]; >=0: gv_normed[idx]) -> index 9+idx in [0..16]
+    int8_t   leaf_id[8];      // leaf_id[0..n_leaves-1] = DFS index of each leaf
+    int8_t   node_leaf[8];    // node_leaf[b] = owning leaf index in [0..n_leaves-1]
+};
+static_assert(sizeof(TreeSpecIQ) == 192, "TreeSpecIQ size mismatch");
+
+// Wave 24D: Full-context suffix match hint for Suffix-Grafted Lattice-DDTree
+struct alignas(16) SuffixHintIQ {
+    int64_t tok[7];           // up to 7 continuation tokens after longest suffix match
+    int32_t match_len;        // matched suffix length (0 = none)
+    int32_t _pad;
+};
+static_assert(sizeof(SuffixHintIQ) == 64, "SuffixHintIQ size mismatch");
+
 } // namespace q4iq

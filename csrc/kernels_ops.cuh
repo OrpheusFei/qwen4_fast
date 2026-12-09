@@ -613,7 +613,8 @@ __global__ void k_ple_uva_hash_and_gather(
     __nv_bfloat16* __restrict__ ple_embed_out,     // [B, 2048]
     int B,
     uint8_t* __restrict__ ple_mxfp8_w = nullptr,   // optional inline MXFP8 [B, 2048]!
-    uint8_t* __restrict__ ple_mxfp8_s = nullptr    // optional inline MXFP8 [B, 64]
+    uint8_t* __restrict__ ple_mxfp8_s = nullptr,   // optional inline MXFP8 [B, 64]
+    const TreeSpec* __restrict__ ts = nullptr      // Wave 24: optional tree topology
 ) {
     int b = blockIdx.x;
     int h = blockIdx.y; // 0..15 (0..7 = bigram, 8..15 = trigram)
@@ -621,10 +622,16 @@ __global__ void k_ple_uva_hash_and_gather(
 
     // Build [t_{-2}, t_{-1}, token_ids[0..B-1]] with EOS boundary reset identically to HF!
     int64_t t0 = token_ids[b];
-    int64_t t1 = (b >= 1) ? token_ids[b - 1] : prev_ctx[1];
-    int64_t t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_ctx[1] : prev_ctx[0]);
-    if (b == 1) t2 = prev_ctx[1];
-    else if (b == 0) t2 = prev_ctx[0];
+    int64_t t1, t2;
+    if (ts != nullptr) {
+        int i1 = (int)ts->ple_prev[b][1];
+        int i2 = (int)ts->ple_prev[b][0];
+        t1 = (i1 >= 0) ? token_ids[i1] : prev_ctx[2 + i1];
+        t2 = (i2 >= 0) ? token_ids[i2] : prev_ctx[2 + i2];
+    } else {
+        t1 = (b >= 1) ? token_ids[b - 1] : prev_ctx[1];
+        t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_ctx[1] : prev_ctx[0]);
+    }
 
     if (t1 == PLE_EOS_TOKEN_ID) {
         t2 = PLE_EOS_TOKEN_ID;
@@ -757,7 +764,9 @@ __global__ void k_ple_dilated_conv_add(
     const __nv_bfloat16* __restrict__ conv_w,       // [8192, 4]
     __nv_bfloat16* __restrict__ conv_state,         // [9, 8192] (old state t-9..t-1)
     __nv_bfloat16* __restrict__ conv_state_out,     // [9, 8192] (updated state, can alias conv_state if B==commit)
-    int B, int commit_n
+    int B, int commit_n,
+    const TreeSpec* __restrict__ ts = nullptr,      // Wave 24: tree topology for verify
+    const int8_t* __restrict__ commit_path = nullptr // Wave 24: accepted path for commit
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x; // 0..8191
     if (c >= HC_DIM) return;
@@ -767,17 +776,29 @@ __global__ void k_ple_dilated_conv_add(
     float w2 = __bfloat162float(conv_w[c * 4 + 2]);
     float w3 = __bfloat162float(conv_w[c * 4 + 3]);
 
-    // Load 9-slot history + up to 16 new values into registers!
-    float buf[9 + 16];
+    // Load 9-slot history + up to 8 new values into bank-conflict-free SMEM (STACK: 0!)
+    __shared__ float s_buf[9 + 8][256];
+    const int lx = threadIdx.x;
     #pragma unroll
-    for (int i = 0; i < 9; ++i) buf[i] = __bfloat162float(conv_state[(size_t)i * HC_DIM + c]);
-    for (int b = 0; b < B; ++b) buf[9 + b] = __bfloat162float(gv_normed[(size_t)b * HC_DIM + c]);
+    for (int i = 0; i < 9; ++i) s_buf[i][lx] = __bfloat162float(conv_state[(size_t)i * HC_DIM + c]);
+    for (int b = 0; b < B; ++b) {
+        int src_b = (commit_path != nullptr && hyper_io == nullptr) ? (int)commit_path[b] : b;
+        s_buf[9 + b][lx] = __bfloat162float(gv_normed[(size_t)src_b * HC_DIM + c]);
+    }
 
-    // Dilated causal conv: taps at idx-9, idx-6, idx-3, idx (weight 0..3)
+    // Dilated causal conv: taps at lag 9, 6, 3, 0 (weight 0..3)
     if (hyper_io != nullptr) {
+        const bool use_tree = (ts != nullptr) && (!ts->is_linear);
         for (int b = 0; b < B; ++b) {
-            int idx = 9 + b;
-            float acc = w0 * buf[idx - 9] + w1 * buf[idx - 6] + w2 * buf[idx - 3] + w3 * buf[idx];
+            int i0, i1, i2, i3 = 9 + b;
+            if (use_tree) {
+                i0 = 9 + (int)ts->ple_anc[b][0];
+                i1 = 9 + (int)ts->ple_anc[b][1];
+                i2 = 9 + (int)ts->ple_anc[b][2];
+            } else {
+                i0 = i3 - 9; i1 = i3 - 6; i2 = i3 - 3;
+            }
+            float acc = w0 * s_buf[i0][lx] + w1 * s_buf[i1][lx] + w2 * s_buf[i2][lx] + w3 * s_buf[i3][lx];
             float conv_out = silu_f32(acc);
             float gv = __bfloat162float(gated_val[(size_t)b * HC_DIM + c]);
             float h  = __bfloat162float(hyper_io[(size_t)b * HC_DIM + c]);
@@ -788,7 +809,7 @@ __global__ void k_ple_dilated_conv_add(
     // Write back committed state (last 9 elements up to 9 + commit_n)
     if (commit_n > 0 && conv_state_out != nullptr) {
         for (int i = 0; i < 9; ++i) {
-            conv_state_out[(size_t)i * HC_DIM + c] = __float2bfloat16(buf[commit_n + i]);
+            conv_state_out[(size_t)i * HC_DIM + c] = __float2bfloat16(s_buf[commit_n + i][lx]);
         }
     }
 }
@@ -806,7 +827,8 @@ __global__ void k_gdn_conv1d_silu(
     __nv_bfloat16* __restrict__ preconv_save, // optional [B, 8192] saved pre-conv input for exact rollback
     int B, int commit_n,
     __nv_bfloat16* __restrict__ conv_state_bk = nullptr, // optional [3, 8192]
-    const float* __restrict__ qkvz_part2 = nullptr       // optional [B, 12288, 2] FP32 from 2-split gdn.qkvz!
+    const float* __restrict__ qkvz_part2 = nullptr,      // optional [B, 12288, 2] FP32 from 2-split gdn.qkvz!
+    const TreeSpec* __restrict__ ts = nullptr            // Wave 24: tree topology for verify
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GDN_CONV_DIM) return;
@@ -825,10 +847,11 @@ __global__ void k_gdn_conv1d_silu(
         conv_state_bk[2 * GDN_CONV_DIM + c] = cs2;
     }
 
-    float buf[3 + 16];
-    buf[0] = __bfloat162float(cs0);
-    buf[1] = __bfloat162float(cs1);
-    buf[2] = __bfloat162float(cs2);
+    __shared__ float s_buf[3 + 8][256]; // 11 KB bank-conflict-free SMEM (STACK: 0!)
+    const int lx = threadIdx.x;
+    s_buf[0][lx] = __bfloat162float(cs0);
+    s_buf[1][lx] = __bfloat162float(cs1);
+    s_buf[2][lx] = __bfloat162float(cs2);
     PDL_WAIT();
     for (int b = 0; b < B; ++b) {
         __nv_bfloat16 raw;
@@ -839,17 +862,25 @@ __global__ void k_gdn_conv1d_silu(
             raw = qkvz[(size_t)b * 12288 + c];
         }
         if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_CONV_DIM + c] = raw;
-        buf[3 + b] = __bfloat162float(raw);
+        s_buf[3 + b][lx] = __bfloat162float(raw);
     }
+    const bool use_tree = (ts != nullptr) && (!ts->is_linear);
     for (int b = 0; b < B; ++b) {
-        int idx = 3 + b;
-        float acc = w0 * buf[idx - 3] + w1 * buf[idx - 2] + w2 * buf[idx - 1] + w3 * buf[idx];
+        int i0, i1, i2, i3 = 3 + b;
+        if (use_tree) {
+            i0 = 3 + (int)ts->gdn_anc[b][0];
+            i1 = 3 + (int)ts->gdn_anc[b][1];
+            i2 = 3 + (int)ts->gdn_anc[b][2];
+        } else {
+            i0 = i3 - 3; i1 = i3 - 2; i2 = i3 - 1;
+        }
+        float acc = w0 * s_buf[i0][lx] + w1 * s_buf[i1][lx] + w2 * s_buf[i2][lx] + w3 * s_buf[i3][lx];
         qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(acc));
     }
     if (commit_n > 0 && conv_state_out != nullptr) {
-        conv_state_out[0 * GDN_CONV_DIM + c] = __float2bfloat16(buf[commit_n + 0]);
-        conv_state_out[1 * GDN_CONV_DIM + c] = __float2bfloat16(buf[commit_n + 1]);
-        conv_state_out[2 * GDN_CONV_DIM + c] = __float2bfloat16(buf[commit_n + 2]);
+        conv_state_out[0 * GDN_CONV_DIM + c] = __float2bfloat16(s_buf[commit_n + 0][lx]);
+        conv_state_out[1 * GDN_CONV_DIM + c] = __float2bfloat16(s_buf[commit_n + 1][lx]);
+        conv_state_out[2 * GDN_CONV_DIM + c] = __float2bfloat16(s_buf[commit_n + 2][lx]);
     }
     PDL_LAUNCH_DEPENDENTS();
 }
@@ -873,12 +904,13 @@ __global__ void k_gdn_conv_state_commit(
     conv_state_out[2 * GDN_CONV_DIM + c] = h[acc_len + 2];
 }
 
-// Wave 17: Batched 1-Kernel GDN conv_state commit for ALL 30 GDN layers at once (-55 us on commit+rb!)
+// Wave 17+24: Batched 1-Kernel GDN conv_state commit for ALL 30 GDN layers at once (supports tree commit_path!)
 // Grid: dim3(GDN_CONV_DIM / 256 = 32, 30), Block: (256)
 __global__ void k_gdn_conv_state_commit_all30(
     __nv_bfloat16* const* __restrict__ conv_states,   // [30] -> [3, 8192]
     __nv_bfloat16* const* __restrict__ preconv_saves, // [30] -> [MAX_B, 8192]
-    int acc_len
+    int acc_len,
+    const int8_t* __restrict__ commit_path = nullptr  // Wave 24: optional accepted tree path
 ) {
     int c  = blockIdx.x * blockDim.x + threadIdx.x;
     int gi = blockIdx.y;
@@ -889,7 +921,10 @@ __global__ void k_gdn_conv_state_commit_all30(
     h[0] = cs[0 * GDN_CONV_DIM + c];
     h[1] = cs[1 * GDN_CONV_DIM + c];
     h[2] = cs[2 * GDN_CONV_DIM + c];
-    for (int b = 0; b < acc_len; ++b) h[3 + b] = ps[(size_t)b * GDN_CONV_DIM + c];
+    for (int b = 0; b < acc_len; ++b) {
+        int src_b = (commit_path != nullptr) ? (int)commit_path[b] : b;
+        h[3 + b] = ps[(size_t)src_b * GDN_CONV_DIM + c];
+    }
     cs[0 * GDN_CONV_DIM + c] = h[acc_len + 0];
     cs[1 * GDN_CONV_DIM + c] = h[acc_len + 1];
     cs[2 * GDN_CONV_DIM + c] = h[acc_len + 2];
@@ -1030,8 +1065,10 @@ __global__ void k_fused_gdn_recurrent(
 // ============================================================================
 // 6b. ULTRA-FAST TRANSPOSED GATED DELTANET RECURRENT KERNEL v2 (B = 1..16)
 //     Wave 17: 2x OCCUPANCY! Grid (32 V-heads, 16 V-tiles = 512 CTAs), Block (128 = 4 warps)!
-//     8 v-cols x 16 k-lanes -> ONLY 8 S regs/thread (2x warps/SM!), 1 load/thread q/k, hoisted SMEM ba!
+//     Wave 24: SMEM-Snapshot Tree-GDN (TREE_MODE=true): 12 KB s_branch_S[3][8][128],
+//              0 bank conflicts, 0 extra barriers, 0 extra regs, 0-ULP bit-exact vs nospec!
 // ============================================================================
+template<bool TREE_MODE = false>
 __global__ void k_fused_gdn_recurrent_v2(
     const __nv_bfloat16* __restrict__ qkvz,      // [B, 12288]
     const __nv_bfloat16* __restrict__ ba,        // [B, 64] (used if ba_part16 == nullptr)
@@ -1043,7 +1080,9 @@ __global__ void k_fused_gdn_recurrent_v2(
     __nv_bfloat16* __restrict__ core_out,        // [B, 4096]
     int B,
     const float* __restrict__ ba_part16 = nullptr, // optional [B, 64, 16] FP32 deterministic splits!
-    __nv_bfloat16* __restrict__ ba_save = nullptr  // optional [B, 64] save reduced BF16 for rollback!
+    __nv_bfloat16* __restrict__ ba_save = nullptr, // optional [B, 64] save reduced BF16 for rollback!
+    const TreeSpec* __restrict__ ts = nullptr,     // Wave 24: tree topology (TREE_MODE=true)
+    const int8_t* __restrict__ commit_path = nullptr // Wave 24: accepted path (TREE_MODE=false commit)
 ) {
     const int vh      = blockIdx.x;        // 0..31
     const int vtile   = blockIdx.y;        // 0..15 -> 8 v-cols
@@ -1080,15 +1119,17 @@ __global__ void k_fused_gdn_recurrent_v2(
     __shared__ float s_decay[16];
     __shared__ float smem_q[4];
     __shared__ float smem_k[4];
+    __shared__ float s_branch_S[TREE_MODE ? 3 : 1][TREE_MODE ? 8 : 1][TREE_MODE ? 128 : 1];
 
     // Prefetch 60 MiB GDN state BEFORE PDL_WAIT to overlap with gdn_conv1d_silu!
     PDL_WAIT();
     // Hoist ALL B tokens' beta & decay computation ONCE before the loop (eliminates redundant ba reads & expf!)
     if (tid < B) {
+        int b_src = (!TREE_MODE && commit_path != nullptr) ? (int)commit_path[tid] : tid;
         float b_raw, a_raw;
         if (ba_part16 != nullptr) {
-            const float4* bp = reinterpret_cast<const float4*>(ba_part16 + ((size_t)tid * 64 + vh) * 16);
-            const float4* ap = reinterpret_cast<const float4*>(ba_part16 + ((size_t)tid * 64 + 32 + vh) * 16);
+            const float4* bp = reinterpret_cast<const float4*>(ba_part16 + ((size_t)b_src * 64 + vh) * 16);
+            const float4* ap = reinterpret_cast<const float4*>(ba_part16 + ((size_t)b_src * 64 + 32 + vh) * 16);
             float bs = 0.0f, as = 0.0f;
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -1105,8 +1146,8 @@ __global__ void k_fused_gdn_recurrent_v2(
                 ba_save[tid * 64 + 32 + vh] = a_bf;
             }
         } else {
-            b_raw = __bfloat162float(ba[tid * 64 + vh]);
-            a_raw = __bfloat162float(ba[tid * 64 + 32 + vh]);
+            b_raw = __bfloat162float(ba[b_src * 64 + vh]);
+            a_raw = __bfloat162float(ba[b_src * 64 + 32 + vh]);
         }
         s_beta[tid] = sigmoid_f32(b_raw);
         float sp_in = a_raw + dtb;
@@ -1114,9 +1155,21 @@ __global__ void k_fused_gdn_recurrent_v2(
         s_decay[tid] = __expf(nA * sp);
     }
 
+    const bool gdn_tree = TREE_MODE && (ts != nullptr) && (!ts->is_linear);
     for (int b = 0; b < B; ++b) {
         if (b > 0) __syncthreads();
-        const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
+        if constexpr (TREE_MODE) {
+            if (gdn_tree && b > 0) {
+                int par = (int)ts->parent[b];
+                if (par != b - 1) {
+                    int slot = (int)ts->branch_slot[par];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) S[j] = s_branch_S[slot][j][tid];
+                }
+            }
+        }
+        int b_src = (!TREE_MODE && commit_path != nullptr) ? (int)commit_path[b] : b;
+        const __nv_bfloat16* row = qkvz + (size_t)b_src * 12288;
         float qv = __bfloat162float(row[kh * 128 + tid]);
         float kv = __bfloat162float(row[2048 + kh * 128 + tid]);
         s_q[tid] = qv;
@@ -1176,6 +1229,16 @@ __global__ void k_fused_gdn_recurrent_v2(
         out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
         out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
         out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
+
+        if constexpr (TREE_MODE) {
+            if (gdn_tree) {
+                int slot = (int)ts->branch_slot[b];
+                if (slot >= 0) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) s_branch_S[slot][j][tid] = S[j];
+                }
+            }
+        }
 
         if (k_lane == 0 && core_out != nullptr) {
             core_out[(size_t)b * GDN_VAL_DIM + vh * 128 + v_idx] = __float2bfloat16(out_v);

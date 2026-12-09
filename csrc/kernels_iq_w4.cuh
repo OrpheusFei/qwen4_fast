@@ -2001,7 +2001,8 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     float* __restrict__ part_O,
     float* __restrict__ part_m,
     float* __restrict__ part_l,
-    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits
+    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
 ) {
     int b  = blockIdx.x;
     int kh = blockIdx.y;
@@ -2012,8 +2013,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     int gid = lane >> 2;
     int gth = lane & 3;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    const bool do_tree = (tree_spec != nullptr && !tree_spec->is_linear);
 
-    int valid_len   = base_pos + b + 1;
+    int valid_len   = do_tree ? (base_pos + (int)tree_spec->depth[b] + 1) : (base_pos + b + 1);
     int tail_start  = valid_len & ~3;
     int tail_len    = valid_len - tail_start;
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
@@ -2060,7 +2062,14 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     else pos = tail_start + (idx - n_grp_items * 4);
                 } else pos = idx;
             }
-            s_pos[tid] = (pos >= 0 && pos < valid_len) ? pos : -1;
+            if (pos >= 0 && pos < valid_len) {
+                if (do_tree && pos >= base_pos) {
+                    pos = base_pos + (int)tree_spec->anc[b][pos - base_pos];
+                }
+                s_pos[tid] = pos;
+            } else {
+                s_pos[tid] = -1;
+            }
         }
         __syncthreads();
 
@@ -2203,7 +2212,8 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
 __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
     float* const* __restrict__ conv_states,   // [30] -> [3, 8192]
     float* const* __restrict__ preconv_saves, // [30] -> [max_T, 8192]
-    int acc_len
+    int acc_len,
+    const int8_t* __restrict__ commit_path = nullptr
 ) {
     int c  = blockIdx.x * 256 + threadIdx.x;
     int gi = blockIdx.y;
@@ -2217,20 +2227,22 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_any_iq(
         if (idx == 0) return o0;
         if (idx == 1) return o1;
         if (idx == 2) return o2;
-        return ps[(size_t)(idx - 3) * GDN_QKV_DIM + c];
+        int src = (commit_path != nullptr) ? (int)commit_path[idx - 3] : (idx - 3);
+        return ps[(size_t)src * GDN_QKV_DIM + c];
     };
     cs[0 * GDN_QKV_DIM + c] = get_val(acc_len + 0);
     cs[1 * GDN_QKV_DIM + c] = get_val(acc_len + 1);
     cs[2 * GDN_QKV_DIM + c] = get_val(acc_len + 2);
 }
 
-// High-occupancy 128-block GDN Conv1D (64 or 128 threads/block -> 100% SM saturation!)
+// High-occupancy 128-block GDN Conv1D (64 or 128 threads/block -> 100% SM saturation, Wave 24D tree-aware!)
 __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     __nv_bfloat16* __restrict__ qkvz,       // [B, 12288]
     const float* __restrict__ conv_w,       // [8192, 4] F32
     float* __restrict__ conv_state,         // [3, 8192] F32
     float* __restrict__ preconv_save,       // optional [B, 8192] F32
-    int B, int commit_n
+    int B, int commit_n,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GDN_QKV_DIM) return;
@@ -2238,6 +2250,29 @@ __global__ void __launch_bounds__(128) k_gdn_conv1d_silu_fast_iq(
     float h0 = conv_state[0 * GDN_QKV_DIM + c];
     float h1 = conv_state[1 * GDN_QKV_DIM + c];
     float h2 = conv_state[2 * GDN_QKV_DIM + c];
+
+    __shared__ float s_buf[11][128];
+    if (tree_spec != nullptr && !tree_spec->is_linear && B <= 8) {
+        int tid = threadIdx.x;
+        s_buf[0][tid] = h0;
+        s_buf[1][tid] = h1;
+        s_buf[2][tid] = h2;
+        for (int b = 0; b < B; ++b) {
+            float x = __bfloat162float(qkvz[(size_t)b * 12288 + c]);
+            if (preconv_save != nullptr) preconv_save[(size_t)b * GDN_QKV_DIM + c] = x;
+            s_buf[3 + b][tid] = x;
+        }
+        for (int b = 0; b < B; ++b) {
+            float t3 = s_buf[3 + (int)tree_spec->gdn_anc[b][0]][tid];
+            float t2 = s_buf[3 + (int)tree_spec->gdn_anc[b][1]][tid];
+            float t1 = s_buf[3 + (int)tree_spec->gdn_anc[b][2]][tid];
+            float x  = s_buf[3 + b][tid];
+            float y  = fmaf(t3, w0, fmaf(t2, w1, fmaf(t1, w2, x * w3)));
+            qkvz[(size_t)b * 12288 + c] = __float2bfloat16(silu_f32(y));
+        }
+        return;
+    }
+
     float s0 = h0, s1 = h1, s2 = h2;
 
     for (int b = 0; b < B; ++b) {
@@ -4448,7 +4483,8 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_commit_all30_iq(
     const float* const* __restrict__ ssm_a_ptrs,  // [30] -> [32]
     const float* const* __restrict__ dtb_ptrs,    // [30] -> [32]
     float* const* __restrict__ state_ptrs,        // [30] -> [32, 128, 128]
-    int B
+    int B,
+    const int8_t* __restrict__ commit_path = nullptr
 ) {
     const int vh      = blockIdx.x;
     const int vtile   = blockIdx.y;
@@ -4484,7 +4520,7 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_commit_all30_iq(
         const int chunk = min(8, B - b0);
         if (b0 > 0) __syncthreads();
         for (int bi = wid; bi < chunk; bi += 4) {
-            const int b = b0 + bi;
+            const int b = (commit_path != nullptr) ? (int)commit_path[b0 + bi] : (b0 + bi);
             const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
             uint2 k2 = reinterpret_cast<const uint2*>(row + 2048 + kh * 128)[lane];
             const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&k2);

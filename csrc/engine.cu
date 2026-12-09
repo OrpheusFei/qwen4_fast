@@ -57,6 +57,7 @@
 #include "kernels_w22_qsa.cuh"
 #include "kernels_w23_pf.cuh"
 #include "sampling.cuh"
+#include "kernels_w24_jmeans_topk.cuh"
 
 #define CUBLAS_CHECK(call)                                                        \
     do {                                                                          \
@@ -77,13 +78,19 @@ __global__ void k_set_spec_step_args(
     int* d_pos_commit, int prev_pos,
     int* d_pos, int new_pos,
     int64_t* d_df_mask_ids, int64_t anchor_tok,
-    int64_t* d_ple_prev_ctx, int64_t ple_a, int64_t ple_b
+    int64_t* d_ple_prev_ctx, int64_t ple_a, int64_t ple_b,
+    int8_t* d_commit_path, uint64_t commit_path_packed,
+    float* d_tree_temp, float eff_tree_temp,
+    q4::SuffixHint* d_suf_hint, q4::SuffixHint suf_val
 ) {
-    *d_pos_commit    = prev_pos;
-    *d_pos           = new_pos;
-    d_df_mask_ids[0] = anchor_tok;
+    *d_pos_commit     = prev_pos;
+    *d_pos            = new_pos;
+    d_df_mask_ids[0]  = anchor_tok;
     d_ple_prev_ctx[0] = ple_a;
     d_ple_prev_ctx[1] = ple_b;
+    *reinterpret_cast<uint64_t*>(d_commit_path) = commit_path_packed;
+    *d_tree_temp      = eff_tree_temp;
+    *d_suf_hint       = suf_val;
 }
 
 #define CUDA_CHECK(call) do {                                            \
@@ -489,6 +496,13 @@ struct Qwen4Engine {
     float jmeans_attn_margin = 1e9f; // Wave 21B: Optional Lazy-V decode margin (enable via --jmeans-margin 16.64!)
     float pf_lazy_margin  = 16.6355f; // Wave 21C: Exact Sink-Seeded Lazy-V prefill margin (<1 FP32 ULP; --no-pf-lazy disables!)
     int  df_vocab_limit   = 32768; // 100%-lossless DFlash2 shortlist + 512 dynamic prompt tokens!
+    // Wave 24: Lattice-DDTree dynamic branching speculative decoding (0-diff lossless!)
+    float tree_temp        = 1.25f; // <= 0 disables tree (exact linear DFlash2 baseline)
+    float tree_temp_sample = -1.0f; // < 0 => auto-scale with sample_cfg.temp; >= 0 => explicit override
+    float tree_decay       = 0.95f; // per-depth discount factor for Lattice-DDTree
+    int   tree_max_width   = 4;     // max children per node (1..16)
+    int   suffix_ngram     = 12;    // Wave 24C: exact verbatim suffix bypass threshold (4..11 grafted into tree!)
+    bool  use_jmeans_sample = true; // Wave 24B: exact jmeans-INT8 Top-64 LM-head for --allow-sampling!
     bool use_pdl          = true;  // Blackwell sm_120a Hardware Programmatic Dependent Launch!
     bool use_l2_pin       = false; // Opt-in --l2pin (off by default: keeps full 96 MiB L2 for GEMMs/MoE!)
     bool quiet_mode       = false;
@@ -509,6 +523,10 @@ struct Qwen4Engine {
     float*   d_lm_fp6_eps = nullptr;
     float2*  d_lm_fp6_bounds = nullptr;
     int*     d_jm_tau_ord = nullptr;
+    // Wave 24B: Exact jmeans-INT8 (2-byte residual activation) Top-64 LM-head buffers (512 MB VRAM!)
+    int8_t*  d_lm_i8_w       = nullptr;
+    float4*  d_lm_i8_meta    = nullptr;
+    float4*  d_jm_x_i8_meta  = nullptr;
     HCWeights hc_mixer;
     TargetLayerWeights layers[NUM_LAYERS];
 
@@ -546,6 +564,10 @@ struct Qwen4Engine {
     void*          d_k_sc[10]   = {nullptr};
     void*          d_v_data[10] = {nullptr};
     void*          d_v_sc[10]   = {nullptr};
+    void**         d_k_data_ptrs = nullptr;
+    void**         d_k_sc_ptrs   = nullptr;
+    void**         d_v_data_ptrs = nullptr;
+    void**         d_v_sc_ptrs   = nullptr;
     float*         d_qsa_split_o  = nullptr;   // [MAX_B, 16, QSA_SPLIT_KV, 256] (31.9 MiB)
     float2*        d_qsa_split_ml = nullptr;   // [MAX_B, 16, QSA_SPLIT_KV]      (255 KiB)
     float*         d_qsa_seed_m   = nullptr;   // [MAX_B, 16] jmeans-Attn Sink+Recent seed lower bounds (512 B!)
@@ -556,6 +578,13 @@ struct Qwen4Engine {
     float*         d_idx_k_sc[10]      = {nullptr}; // [max_groups]
     __nv_bfloat16* d_idx_tail[10]      = {nullptr}; // [3, 128] uncommitted raw K tail
     __nv_bfloat16* d_idx_k_raw_saved[10] = {nullptr}; // [MAX_B, 128] saved raw K for DFlash2 rollback!
+    uint8_t*       d_idx_spec_k_fp8[10] = {nullptr}; // Wave 24: [8, 2, 128] per-node speculative groups
+    float*         d_idx_spec_k_sc[10]  = {nullptr}; // Wave 24: [8, 2] per-node speculative group scales
+    __nv_bfloat16** d_idx_raw_saved_ptrs = nullptr;
+    __nv_bfloat16** d_idx_tail_ptrs      = nullptr;
+    uint8_t**       d_idx_k_fp8_ptrs     = nullptr;
+    float**         d_idx_k_sc_ptrs      = nullptr;
+    const __nv_bfloat16** d_idx_kn_ptrs  = nullptr;
     __nv_bfloat16* d_idx_qk_out        = nullptr;   // [MAX_B, 640]
     uint8_t*       d_idx_q_fp8         = nullptr;   // [MAX_B, 4, 128]
     float*         d_idx_q_sc          = nullptr;   // [MAX_B, 4]
@@ -770,6 +799,12 @@ struct Qwen4Engine {
     __nv_bfloat16* d_df_hproj = nullptr;       // [7, 256]
     int64_t*       d_df_block_ids = nullptr;   // [8] (proposed draft block)
     int64_t*       d_df_mask_ids = nullptr;    // [8] = [anchor, MASK, ..., MASK]
+    // Wave 24: Lattice-DDTree device + pinned host metadata
+    TreeSpec*      d_tree_spec   = nullptr;    // [1] 160 B current tree spec in VRAM
+    TreeSpec*      h_tree_pin    = nullptr;    // [1] 160 B pinned host mirror for zero-stall verify walk
+    int8_t*        d_commit_path = nullptr;    // [8] accepted DFS node indices for overlapped commit
+    float*         d_tree_temp   = nullptr;    // [1] runtime per-step tree temperature (0 = linear)
+    SuffixHint*    d_suf_hint    = nullptr;    // [1] 64 B full-context suffix hint for Suffix-Grafted Tree
     float*         d_df_split_o  = nullptr;    // [8, 16, DF_SPLIT_KV, 128] Wave 20 TC Split-KV
     float2*        d_df_split_ml = nullptr;    // [8, 16, DF_SPLIT_KV]
 
@@ -977,6 +1012,21 @@ struct Qwen4Engine {
         }
         // In-place 64B chunk interleaving of ALL MXFP8 & FP8 weights for ZERO-SHUFFLE LDG.128 MMA (< 3 ms!)
         interleave_fp8_weights_inplace();
+        // Wave 24B: Auto-build 512 MB exact jmeans-INT8 LM-head table for zero-loss Top-64 sampling when VRAM headroom permits!
+        if (enable_sampling && use_jmeans_sample && d_lm_i8_w == nullptr) {
+            size_t free_chk = 0, tot_chk = 0;
+            cudaMemGetInfo(&free_chk, &tot_chk);
+            if (free_chk > 1000ULL * 1024 * 1024) {
+                CUDA_CHECK(cudaMalloc(&d_lm_i8_w,      (size_t)VOCAB_SIZE * HIDDEN_SIZE * sizeof(int8_t)));
+                CUDA_CHECK(cudaMalloc(&d_lm_i8_meta,   (size_t)VOCAB_SIZE * sizeof(float4)));
+                CUDA_CHECK(cudaMalloc(&d_jm_x_i8_meta, (size_t)MAX_B * sizeof(float4)));
+                k_quantize_lmhead_bf16_to_int8_intl<<<VOCAB_SIZE, 128, 0, stream>>>(
+                    lm_head, d_lm_i8_w, d_lm_i8_meta
+                );
+            } else {
+                use_jmeans_sample = false;
+            }
+        }
         reset_state();
         capture_graphs();
         size_t free_b, tot_b;
@@ -1463,16 +1513,38 @@ struct Qwen4Engine {
                 CUDA_CHECK(cudaMalloc(&d_v_sc[i],   (size_t)max_seq * 2 * 8 * sizeof(__half)));
             }
         }
+        CUDA_CHECK(cudaMalloc(&d_k_data_ptrs, 10 * sizeof(void*)));
+        CUDA_CHECK(cudaMalloc(&d_k_sc_ptrs,   10 * sizeof(void*)));
+        CUDA_CHECK(cudaMalloc(&d_v_data_ptrs, 10 * sizeof(void*)));
+        CUDA_CHECK(cudaMalloc(&d_v_sc_ptrs,   10 * sizeof(void*)));
+        CUDA_CHECK(cudaMemcpy(d_k_data_ptrs, d_k_data, 10 * sizeof(void*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_k_sc_ptrs,   d_k_sc,   10 * sizeof(void*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v_data_ptrs, d_v_data, 10 * sizeof(void*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v_sc_ptrs,   d_v_sc,   10 * sizeof(void*), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc(&d_qsa_split_o,  (size_t)MAX_B * 16 * QSA_SPLIT_KV * 256 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_qsa_split_ml, (size_t)MAX_B * 16 * QSA_SPLIT_KV * sizeof(float2)));
         CUDA_CHECK(cudaMalloc(&d_qsa_seed_m,   (size_t)MAX_B * 16 * sizeof(float)));
         if (qsa_sparse && kv_mode != 0) {
+            const __nv_bfloat16* h_idx_kn[10];
             for (int i = 0; i < 10; ++i) {
                 CUDA_CHECK(cudaMalloc(&d_idx_k_fp8[i],       (size_t)max_groups * QSA_INDEX_HEAD_DIM * sizeof(uint8_t)));
                 CUDA_CHECK(cudaMalloc(&d_idx_k_sc[i],        (size_t)max_groups * sizeof(float)));
                 CUDA_CHECK(cudaMalloc(&d_idx_tail[i],        3 * QSA_INDEX_HEAD_DIM * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMalloc(&d_idx_k_raw_saved[i], MAX_B * QSA_INDEX_HEAD_DIM * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMalloc(&d_idx_spec_k_fp8[i],  (size_t)8 * 2 * QSA_INDEX_HEAD_DIM * sizeof(uint8_t)));
+                CUDA_CHECK(cudaMalloc(&d_idx_spec_k_sc[i],   (size_t)8 * 2 * sizeof(float)));
+                h_idx_kn[i] = layers[i * 4 + 3].idx_kn;
             }
+            CUDA_CHECK(cudaMalloc(&d_idx_raw_saved_ptrs, 10 * sizeof(__nv_bfloat16*)));
+            CUDA_CHECK(cudaMalloc(&d_idx_tail_ptrs,      10 * sizeof(__nv_bfloat16*)));
+            CUDA_CHECK(cudaMalloc(&d_idx_k_fp8_ptrs,     10 * sizeof(uint8_t*)));
+            CUDA_CHECK(cudaMalloc(&d_idx_k_sc_ptrs,      10 * sizeof(float*)));
+            CUDA_CHECK(cudaMalloc(&d_idx_kn_ptrs,        10 * sizeof(const __nv_bfloat16*)));
+            CUDA_CHECK(cudaMemcpy(d_idx_raw_saved_ptrs, d_idx_k_raw_saved, 10 * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_idx_tail_ptrs,      d_idx_tail,        10 * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_idx_k_fp8_ptrs,     d_idx_k_fp8,       10 * sizeof(uint8_t*),       cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_idx_k_sc_ptrs,      d_idx_k_sc,        10 * sizeof(float*),         cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_idx_kn_ptrs,        h_idx_kn,          10 * sizeof(const __nv_bfloat16*), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMalloc(&d_idx_qk_out, MAX_B * 640 * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_idx_q_fp8,  MAX_B * 4 * QSA_INDEX_HEAD_DIM * sizeof(uint8_t)));
             CUDA_CHECK(cudaMalloc(&d_idx_q_sc,   MAX_B * 4 * sizeof(float)));
@@ -1659,6 +1731,11 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMalloc(&d_df_hproj,      7 * DFLASH_SEL_RANK * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_df_block_ids,  8 * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_df_mask_ids,   8 * sizeof(int64_t)));
+        CUDA_CHECK(cudaMalloc(&d_tree_spec,     sizeof(TreeSpec)));
+        CUDA_CHECK(cudaHostAlloc(&h_tree_pin,   sizeof(TreeSpec), cudaHostAllocDefault));
+        CUDA_CHECK(cudaMalloc(&d_commit_path,   8 * sizeof(int8_t)));
+        CUDA_CHECK(cudaMalloc(&d_tree_temp,     sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_suf_hint,      sizeof(SuffixHint)));
     }
 
     void reset_state() {
@@ -1699,6 +1776,11 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMemsetAsync(d_done_ba,     0, 4 * sizeof(int), stream));
         CUDA_CHECK(cudaMemsetAsync(d_done_router, 0, 16 * sizeof(int), stream));
         CUDA_CHECK(cudaMemsetAsync(d_done_sh,     0, 17 * sizeof(int), stream));
+        int8_t lin_path[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        CUDA_CHECK(cudaMemcpyAsync(d_commit_path, lin_path, sizeof(lin_path), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &tree_temp, sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHint), stream));
+        k_set_linear_tree_spec<<<1, 1, 0, stream>>>(d_tree_spec);
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -1731,26 +1813,32 @@ struct Qwen4Engine {
         graph_df_draft = capture_one([&]() {
             dflash2_draft_block_dev(d_pos);
         });
-        // 4. MEGA-GRAPH: DFlash2 Draft Block + B=8 Target Verify in ONE launch!
+        // 4. MEGA-GRAPH: DFlash2 Draft Block + Overlapped D2H(block+TreeSpec) + B=8 Target Verify in ONE launch!
         graph_draft_verify = capture_one([&]() {
             dflash2_draft_block_dev(d_pos);
+            CUDA_CHECK(cudaEventRecord(ev_rb_fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
+            CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_df_block_ids, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
+            CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpec), cudaMemcpyDeviceToHost, stream_aux));
             forward_target<8>(d_df_block_ids, 8, d_pos, true, true, true);
+            CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
         });
         // 5. Commit-only (for exact ~57us ingest profiling), Commit+StateUpdate, and
-        //    WAVE 12+13 ZERO-STALL MEGA-GRAPH:
+        //    WAVE 12+13+24 ZERO-STALL MEGA-GRAPH:
         //    Because verify is READ-ONLY on GDN/PLE states (3x less L2/GDDR7 traffic!),
         //    in-place state commit for ALL acc=1..8 runs on stream_aux 100% OVERLAPPED
         //    behind [Append Context + Draft Block] on stream -> ZERO visible state-update cost!
         for (int acc = 1; acc <= 8; ++acc) {
             graph_commit_only[acc] = capture_one([&]() {
-                dflash2_append_context<8>(acc, d_pos_commit);
+                dflash2_append_context<8>(acc, d_pos_commit, true);
             });
             graph_commit_rb[acc] = capture_one([&]() {
                 CUDA_CHECK(cudaEventRecord(ev_rb_fork, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
                 rollback_states_device_only(acc, stream_aux, true);
                 CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
-                dflash2_append_context<8>(acc, d_pos_commit);
+                dflash2_append_context<8>(acc, d_pos_commit, true);
                 CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
             });
             graph_commit_draft_verify[acc] = capture_one([&]() {
@@ -1758,10 +1846,16 @@ struct Qwen4Engine {
                 CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
                 rollback_states_device_only(acc, stream_aux, true);
                 CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
-                dflash2_append_context<8>(acc, d_pos_commit);
+                dflash2_append_context<8>(acc, d_pos_commit, true);
                 dflash2_draft_block_dev(d_pos);
                 CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
+                CUDA_CHECK(cudaEventRecord(ev_rb_fork, stream));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
+                CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_df_block_ids, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
+                CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpec), cudaMemcpyDeviceToHost, stream_aux));
                 forward_target<8>(d_df_block_ids, 8, d_pos, true, true, true, true);
+                CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
             });
         }
         // 6. Wave 22b: Zero-overhead short-context graphs (total_len <= 2051 -> literal 0.000 ms QSA indexer overhead!)
@@ -1774,7 +1868,13 @@ struct Qwen4Engine {
             });
             graph_draft_verify_short = capture_one([&]() {
                 dflash2_draft_block_dev(d_pos);
+                CUDA_CHECK(cudaEventRecord(ev_rb_fork, stream));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
+                CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_df_block_ids, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
+                CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpec), cudaMemcpyDeviceToHost, stream_aux));
                 forward_target<8>(d_df_block_ids, 8, d_pos, true, true, true, false);
+                CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
             });
             for (int acc = 1; acc <= 8; ++acc) {
                 graph_commit_rb_short[acc] = capture_one([&]() {
@@ -1782,7 +1882,7 @@ struct Qwen4Engine {
                     CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
                     rollback_states_device_only(acc, stream_aux, false);
                     CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
-                    dflash2_append_context<8>(acc, d_pos_commit);
+                    dflash2_append_context<8>(acc, d_pos_commit, true);
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
                 });
                 graph_commit_draft_verify_short[acc] = capture_one([&]() {
@@ -1790,10 +1890,16 @@ struct Qwen4Engine {
                     CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
                     rollback_states_device_only(acc, stream_aux, false);
                     CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
-                    dflash2_append_context<8>(acc, d_pos_commit);
+                    dflash2_append_context<8>(acc, d_pos_commit, true);
                     dflash2_draft_block_dev(d_pos);
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
+                    CUDA_CHECK(cudaEventRecord(ev_rb_fork, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_rb_fork, 0));
+                    CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_df_block_ids, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
+                    CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpec), cudaMemcpyDeviceToHost, stream_aux));
                     forward_target<8>(d_df_block_ids, 8, d_pos, true, true, true, false);
+                    CUDA_CHECK(cudaEventRecord(ev_rb_join, stream_aux));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_rb_join, 0));
                 });
             }
         }
@@ -1972,56 +2078,63 @@ struct Qwen4Engine {
         }
     }
 
-    // Wave 19/21: Head-Major Multi-precision QSA KV Append & Split-KV FlashDecoding Dispatchers
+    // Wave 19/21/24: Head-Major Multi-precision QSA KV Append & Split-KV FlashDecoding Dispatchers
     void dispatch_qsa_kvappend(
         int qsa_i, const __nv_bfloat16* qkv, const __nv_bfloat16* qn, const __nv_bfloat16* kn,
-        __nv_bfloat16* q_rot, __nv_bfloat16* gate, const int* d_sp, int sp_imm, int B
+        __nv_bfloat16* q_rot, __nv_bfloat16* gate, const int* d_sp, int sp_imm, int B,
+        const TreeSpec* ts = nullptr
     ) {
         if (kv_mode == 0) {
             k_qsa_qknorm_rope_kvappend_v2<0><<<dim3(B, 18), 256, 0, stream>>>(
-                qkv, qn, kn, q_rot, gate, d_k_data[qsa_i], nullptr, d_v_data[qsa_i], nullptr, d_sp, sp_imm, max_seq
+                qkv, qn, kn, q_rot, gate, d_k_data[qsa_i], nullptr, d_v_data[qsa_i], nullptr, d_sp, sp_imm, max_seq, ts
             );
         } else if (kv_mode == 1) {
             k_qsa_qknorm_rope_kvappend_v2<1><<<dim3(B, 18), 256, 0, stream>>>(
-                qkv, qn, kn, q_rot, gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i], d_sp, sp_imm, max_seq
+                qkv, qn, kn, q_rot, gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i], d_sp, sp_imm, max_seq, ts
             );
         } else {
             k_qsa_qknorm_rope_kvappend_v2<2><<<dim3(B, 18), 256, 0, stream>>>(
-                qkv, qn, kn, q_rot, gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i], d_sp, sp_imm, max_seq
+                qkv, qn, kn, q_rot, gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i], d_sp, sp_imm, max_seq, ts
             );
         }
     }
 
     template<int B_T>
-    void dispatch_qsa_splitkv(int qsa_i, int B, const int* d_sp, bool sparse_qsa = true) {
-        // Wave 22b: Native Qwen4 QSA Top-2048 Sparse Attention (high-occupancy 510/680-CTA scorer + 64-split KV!)
+    void dispatch_qsa_splitkv(int qsa_i, int B, const int* d_sp, bool sparse_qsa = true, const TreeSpec* ts = nullptr) {
+        // Wave 22b+24: Native Qwen4 QSA Top-2048 Sparse Attention (supports Lattice-DDTree!)
         if (sparse_qsa && qsa_sparse && kv_mode != 0) {
             constexpr int IDX_SPLITS = (B_T > 1) ? 510 : 680;
             k_qsa_idx_score_fp8tc<B_T><<<dim3(IDX_SPLITS, 1), (B_T > 1) ? 256 : 128, 0, stream>>>(
                 d_idx_q_fp8, d_idx_q_sc, d_idx_k_fp8[qsa_i], d_idx_k_sc[qsa_i],
-                d_idx_scores, d_idx_hist, d_sp, -1, 0, B, max_groups
+                d_idx_scores, d_idx_hist, d_sp, -1, 0, B, max_groups, ts
             );
+            if (ts != nullptr) {
+                k_qsa_idx_score_spec_tail<<<1, 256, 0, stream>>>(
+                    d_idx_q_fp8, d_idx_q_sc, d_idx_spec_k_fp8[qsa_i], d_idx_spec_k_sc[qsa_i],
+                    d_idx_scores, d_idx_hist, d_sp, ts, B, max_groups
+                );
+            }
             k_qsa_idx_find_cut<<<B, 256, 0, stream>>>(
-                d_idx_hist, d_idx_meta, d_idx_topk_g, d_sp, -1, 0, B, false
+                d_idx_hist, d_idx_meta, d_idx_topk_g, d_sp, -1, 0, B, false, ts
             );
             k_qsa_idx_collect<<<dim3(64, B), 256, 0, stream>>>(
                 d_idx_scores, d_idx_meta, d_idx_topk_g, d_idx_tie_g, d_idx_tie_v,
-                d_sp, -1, 0, max_groups
+                d_sp, -1, 0, max_groups, ts
             );
             k_qsa_idx_finalize_top512<<<B, 256, 0, stream>>>(
                 d_idx_scores, d_idx_meta, d_idx_topk_g, d_idx_tie_g, d_idx_tie_v,
-                d_sp, -1, 0, max_groups
+                d_sp, -1, 0, max_groups, ts
             );
             dim3 sgrid(2, QSA_SPARSE_SPLITS, B);
             if (kv_mode == 1) {
                 k_qsa_sparse_splitkv_fp8tc<1><<<sgrid, 128, 0, stream>>>(
                     d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                    d_idx_topk_g, d_qsa_split_o, d_qsa_split_ml, d_sp, max_seq
+                    d_idx_topk_g, d_qsa_split_o, d_qsa_split_ml, d_sp, max_seq, ts
                 );
             } else {
                 k_qsa_sparse_splitkv_fp8tc<2><<<sgrid, 128, 0, stream>>>(
                     d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                    d_idx_topk_g, d_qsa_split_o, d_qsa_split_ml, d_sp, max_seq
+                    d_idx_topk_g, d_qsa_split_o, d_qsa_split_ml, d_sp, max_seq, ts
                 );
             }
             launch_pdl(use_pdl, k_qsa_sparse_reduce_w22, dim3(B, 16), dim3(256), 0, stream,
@@ -2041,19 +2154,19 @@ struct Qwen4Engine {
             if (jmeans_attn_margin < 1e6f) {
                 if (kv_mode == 1) {
                     k_qsa_seed_bounds<1><<<dim3(2, B), 256, 0, stream>>>(
-                        d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_qsa_seed_m, d_sp, B, max_seq
+                        d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_qsa_seed_m, d_sp, B, max_seq, ts
                     );
                     k_qsa_splitkv_stage1_fp8tc_v2<1, B_T><<<grid, (B_T > 1) ? 256 : 128, 0, stream>>>(
                         d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                        d_qsa_seed_m, d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, jmeans_attn_margin
+                        d_qsa_seed_m, d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, jmeans_attn_margin, ts
                     );
                 } else {
                     k_qsa_seed_bounds<2><<<dim3(2, B), 256, 0, stream>>>(
-                        d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_qsa_seed_m, d_sp, B, max_seq
+                        d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_qsa_seed_m, d_sp, B, max_seq, ts
                     );
                     k_qsa_splitkv_stage1_fp8tc_v2<2, B_T><<<grid, (B_T > 1) ? 256 : 128, 0, stream>>>(
                         d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                        d_qsa_seed_m, d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, jmeans_attn_margin
+                        d_qsa_seed_m, d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, jmeans_attn_margin, ts
                     );
                 }
             } else {
@@ -2062,12 +2175,12 @@ struct Qwen4Engine {
                 if (kv_mode == 1) {
                     k_qsa_splitkv_stage1_fp8tc_v3<1, B_T><<<grid, threads, 0, stream>>>(
                         d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                        d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq
+                        d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, ts
                     );
                 } else {
                     k_qsa_splitkv_stage1_fp8tc_v3<2, B_T><<<grid, threads, 0, stream>>>(
                         d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                        d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq
+                        d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, ts
                     );
                 }
             }
@@ -2085,17 +2198,17 @@ struct Qwen4Engine {
             if (kv_mode == 0) {
                 k_qsa_splitkv_stage1<0, B_T><<<grid, threads, 0, stream>>>(
                     d_q_rot, d_k_data[qsa_i], nullptr, d_v_data[qsa_i], nullptr,
-                    d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq
+                    d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, ts
                 );
             } else if (kv_mode == 1) {
                 k_qsa_splitkv_stage1<1, B_T><<<grid, threads, 0, stream>>>(
                     d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                    d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq
+                    d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, ts
                 );
             } else {
                 k_qsa_splitkv_stage1<2, B_T><<<grid, threads, 0, stream>>>(
                     d_q_rot, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                    d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq
+                    d_qsa_split_o, d_qsa_split_ml, d_sp, B, max_seq, ts
                 );
             }
             launch_pdl(use_pdl, k_qsa_splitkv_reduce_w21_dyn<QSA_SPLIT_KV, 16>, dim3(B, 16), dim3(256), 0, stream,
@@ -3107,13 +3220,7 @@ struct Qwen4Engine {
             }
             run_hc_mix<1>(hc_mixer, 1, false, false);
             if (enable_sampling) {
-                k_tc_lmhead_logits_bf16<<<510, 128, 0, stream>>>(d_x_in, lm_head, d_sample_logits, 1);
-                q4_sample::k_logits_topk64_stage1<<<dim3(q4_sample::SAMPLE_TOPK_PARTS, 1), 256, 0, stream>>>(
-                    d_sample_logits, d_topk_part_v, d_topk_part_i
-                );
-                q4_sample::k_logits_topk64_stage2<<<1, 256, 0, stream>>>(
-                    d_topk_part_v, d_topk_part_i, d_topk_v, d_topk_i, d_tok_out
-                );
+                dispatch_sampled_lmhead(1);
             } else if (target_jmeans_lm) {
                 k_jm_quant_and_preseed_bf16<<<1, 256, 0, stream>>>(
                     d_x_in, lm_head, nullptr, nullptr,
@@ -3165,6 +3272,43 @@ struct Qwen4Engine {
         }
     }
 
+    void dispatch_sampled_lmhead(int B) {
+        if (use_jmeans_sample && d_lm_i8_w != nullptr) {
+            const int JM_BLOCKS = (B == 1) ? 510 : 680;
+            int8_t* d_x_i8_hi = reinterpret_cast<int8_t*>(d_x_mxfp8_w);
+            int8_t* d_x_i8_lo = reinterpret_cast<int8_t*>(d_x_mxfp8_w) + (size_t)MAX_B * HIDDEN_SIZE;
+            k_quant_act_int8_2byte_with_norms<<<B, 256, 0, stream>>>(
+                d_x_in, d_x_i8_hi, d_x_i8_lo, d_jm_x_i8_meta, d_jm_surv_cnt
+            );
+            launch_pdl(use_pdl, k_tc_lmhead_jmeans_int8_lb_ub, dim3(JM_BLOCKS), dim3(128), 0, stream,
+                (const int8_t*)d_x_i8_hi, (const int8_t*)d_x_i8_lo, (const float4*)d_jm_x_i8_meta,
+                (const int8_t*)d_lm_i8_w, (const float4*)d_lm_i8_meta,
+                reinterpret_cast<uint32_t*>(d_sample_logits), B
+            );
+            k_jm_lb_topk64_stage1<<<dim3(q4_sample::SAMPLE_TOPK_PARTS, B), 256, 0, stream>>>(
+                reinterpret_cast<const uint32_t*>(d_sample_logits), d_topk_part_v
+            );
+            k_jm_lb_tau64_stage2<<<B, 256, 0, stream>>>(d_topk_part_v, d_jm_tau, d_jm_surv_cnt);
+            k_jm_topk64_prune<<<dim3((VOCAB_SIZE + 1023) / 1024, B), 256, 0, stream>>>(
+                reinterpret_cast<const uint32_t*>(d_sample_logits), d_jm_tau, d_jm_surv_ids, d_jm_surv_cnt
+            );
+            k_jm_exact_bf16_verify_topk64<<<dim3(B, q4_sample::SAMPLE_TOPK_PARTS), 256, 0, stream>>>(
+                d_x_in, lm_head, d_jm_surv_ids, d_jm_surv_cnt, d_topk_part_v, d_topk_part_i
+            );
+            q4_sample::k_logits_topk64_stage2<<<B, 256, 0, stream>>>(
+                d_topk_part_v, d_topk_part_i, d_topk_v, d_topk_i, d_tok_out
+            );
+        } else {
+            k_tc_lmhead_logits_bf16<<<510, 128, 0, stream>>>(d_x_in, lm_head, d_sample_logits, B);
+            q4_sample::k_logits_topk64_stage1<<<dim3(q4_sample::SAMPLE_TOPK_PARTS, B), 256, 0, stream>>>(
+                d_sample_logits, d_topk_part_v, d_topk_part_i
+            );
+            q4_sample::k_logits_topk64_stage2<<<B, 256, 0, stream>>>(
+                d_topk_part_v, d_topk_part_i, d_topk_v, d_topk_i, d_tok_out
+            );
+        }
+    }
+
     // Core target forward pass for B tokens (UNIFIED zero-atomic kernels for BOTH B=1 and B=8 -> 0-diff parity!)
     template<int B_T>
     void forward_target(
@@ -3184,6 +3328,7 @@ struct Qwen4Engine {
         );
 
         int gdn_i = 0, qsa_i = 0;
+        const TreeSpec* ts_ptr = (B_T > 1 && save_backup) ? d_tree_spec : nullptr;
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = layers[l];
 
@@ -3191,7 +3336,8 @@ struct Qwen4Engine {
             if (l == PLE_LAYER_IDX) {
                 k_ple_uva_hash_and_gather<<<dim3(B, PLE_NGRAM_HEADS), PLE_HEAD_DIM, 0, stream>>>(
                     d_tokens, d_ple_prev_ctx, ple_mult, ple_offs, ple_vsizes,
-                    ple_host.d_ptr, ple_wscale, d_ple_emb, B
+                    ple_host.d_ptr, ple_wscale, d_ple_emb, B,
+                    nullptr, nullptr, ts_ptr
                 );
                 k_tc_bf16_gemm_b8<4><<<HC_DIM / 64, 128, 0, stream>>>(
                     d_ple_emb, ple_key_proj, d_ple_k, B, HC_DIM, PLE_EMBED_DIM, false
@@ -3207,7 +3353,8 @@ struct Qwen4Engine {
                 // Read-only verify when save_backup=true (commit_n=0); committed in-place overlapped on stream_aux!
                 k_ple_dilated_conv_add<<<HC_DIM / 256, 256, 0, stream>>>(
                     d_hyper, d_ple_gv, d_ple_gvn, ple_conv1d,
-                    d_ple_conv_state, save_backup ? nullptr : d_ple_conv_state, B, save_backup ? 0 : B
+                    d_ple_conv_state, save_backup ? nullptr : d_ple_conv_state, B, save_backup ? 0 : B,
+                    ts_ptr, nullptr
                 );
                 // Now normalize updated d_hyper with L1.ahc.norm (+ inline MXFP8 when FP8 HC!)
                 k_grouped_rmsnorm_2048<<<dim3(B, 4), 256, 0, stream>>>(
@@ -3288,19 +3435,30 @@ struct Qwen4Engine {
                     qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gdn_i],
                     save_backup ? (__nv_bfloat16*)nullptr : d_gdn_conv_state[gdn_i],
                     save_backup ? d_gdn_preconv_saved[gdn_i] : (__nv_bfloat16*)nullptr,
-                    B, save_backup ? 0 : B, (__nv_bfloat16*)nullptr, (const float*)nullptr
+                    B, save_backup ? 0 : B, (__nv_bfloat16*)nullptr, (const float*)nullptr, ts_ptr
                 );
                 if (!w21_1stream) {
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
                 }
 
-                // Read-only 60 MiB GDN state during verify; PDL prefetches state while conv1d finishes!
-                launch_pdl(use_pdl, k_fused_gdn_recurrent_v2, dim3(32, 16), dim3(128), 0, stream,
-                    (const __nv_bfloat16*)qkvz_buf, (const __nv_bfloat16*)ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                    (const float*)d_gdn_state[gdn_i],
-                    save_backup ? (float*)nullptr : d_gdn_state[gdn_i],
-                    (float*)nullptr, d_core_out, B, (const float*)nullptr, (__nv_bfloat16*)nullptr
-                );
+                // Read-only 60 MiB GDN state during verify; Wave 24 SMEM-snapshot Tree-GDN when ts_ptr != nullptr!
+                if (ts_ptr != nullptr) {
+                    launch_pdl(use_pdl, k_fused_gdn_recurrent_v2<true>, dim3(32, 16), dim3(128), 0, stream,
+                        (const __nv_bfloat16*)qkvz_buf, (const __nv_bfloat16*)ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        (const float*)d_gdn_state[gdn_i],
+                        (float*)nullptr,
+                        (float*)nullptr, d_core_out, B, (const float*)nullptr, (__nv_bfloat16*)nullptr,
+                        ts_ptr, (const int8_t*)nullptr
+                    );
+                } else {
+                    launch_pdl(use_pdl, k_fused_gdn_recurrent_v2<false>, dim3(32, 16), dim3(128), 0, stream,
+                        (const __nv_bfloat16*)qkvz_buf, (const __nv_bfloat16*)ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        (const float*)d_gdn_state[gdn_i],
+                        save_backup ? (float*)nullptr : d_gdn_state[gdn_i],
+                        (float*)nullptr, d_core_out, B, (const float*)nullptr, (__nv_bfloat16*)nullptr,
+                        (const TreeSpec*)nullptr, (const int8_t*)nullptr
+                    );
+                }
                 if (attn_mode == 2 && w21_fused_nvfp4) {
                     launch_pdl(use_pdl, k_gdn_rmsnorm_gated_w21, dim3(B, 32), dim3(128), 0, stream,
                         d_core_out, (const __nv_bfloat16*)qkvz_buf, lw.gdn_norm,
@@ -3375,7 +3533,7 @@ struct Qwen4Engine {
                 }
                 dispatch_qsa_kvappend(
                     qsa_i, d_qkvz, lw.attn_q_norm, lw.attn_k_norm,
-                    d_q_rot, d_attn_gate, d_start_pos, -1, B
+                    d_q_rot, d_attn_gate, d_start_pos, -1, B, ts_ptr
                 );
                 if (use_idx) {
                     if (!w21_1stream) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
@@ -3383,7 +3541,10 @@ struct Qwen4Engine {
                         d_idx_qk_out, lw.idx_qn, lw.idx_kn, d_idx_tail[qsa_i],
                         d_idx_q_fp8, d_idx_q_sc, d_idx_k_fp8[qsa_i], d_idx_k_sc[qsa_i],
                         save_backup ? d_idx_k_raw_saved[qsa_i] : nullptr,
-                        d_idx_hist, d_idx_meta, d_start_pos, -1, B
+                        d_idx_hist, d_idx_meta, d_start_pos, -1, B,
+                        ts_ptr,
+                        (ts_ptr != nullptr) ? d_idx_spec_k_fp8[qsa_i] : nullptr,
+                        (ts_ptr != nullptr) ? d_idx_spec_k_sc[qsa_i]  : nullptr
                     );
                     if (!save_backup) {
                         k_qsa_idx_update_tail<<<1, 128, 0, stream>>>(
@@ -3391,7 +3552,7 @@ struct Qwen4Engine {
                         );
                     }
                 }
-                dispatch_qsa_splitkv<B_T>(qsa_i, B, d_start_pos, sparse_qsa);
+                dispatch_qsa_splitkv<B_T>(qsa_i, B, d_start_pos, sparse_qsa, ts_ptr);
                 if (attn_mode == 1) {
                     launch_pdl(use_pdl, k_tc_mxfp6_splitk_noatomic_b8<1024>, dim3(HIDDEN_SIZE / 16, 4), dim3(128), 0, stream,
                         (const uint8_t*)d_x_mxfp8_w, (const uint8_t*)d_x_mxfp8_s,
@@ -3546,15 +3707,9 @@ struct Qwen4Engine {
         if (run_lm_head) {
             // Final HC Mixer -> d_x_in [B, 2048]
             run_hc_mix<B_T>(hc_mixer, B, false, false);
-            // Target LM-Head Argmax -> d_tok_out [B] (UNIFIED B=1 & B=8!)
+            // Target LM-Head Argmax / Top-64 -> d_tok_out [B] (UNIFIED B=1 & B=8!)
             if (enable_sampling) {
-                k_tc_lmhead_logits_bf16<<<510, 128, 0, stream>>>(d_x_in, lm_head, d_sample_logits, B);
-                q4_sample::k_logits_topk64_stage1<<<dim3(q4_sample::SAMPLE_TOPK_PARTS, B), 256, 0, stream>>>(
-                    d_sample_logits, d_topk_part_v, d_topk_part_i
-                );
-                q4_sample::k_logits_topk64_stage2<<<B, 256, 0, stream>>>(
-                    d_topk_part_v, d_topk_part_i, d_topk_v, d_topk_i, d_tok_out
-                );
+                dispatch_sampled_lmhead(B);
             } else if (target_jmeans_lm) {
                 const int JM_BLOCKS = (B == 1) ? 510 : 680; // B=1: 3x170 waves; B=8: 4x170 waves for fast tau convergence!
                 k_jm_quant_and_preseed_bf16<<<B, 256, 0, stream>>>(
@@ -3625,44 +3780,65 @@ struct Qwen4Engine {
     }
 
     // Device-only in-place state commit (100% CUDA-Graph capturable!): advances PLE conv +
-    // 30 GDN conv/recurrent states in-place by exact `acc_len` (1..8) tokens on stream_aux,
-    // 100% overlapped behind DFlash2 drafting (ZERO backup buffers, ZERO visible latency)!
+    // 30 GDN conv/recurrent states + 10 QSA KV/indexer states along accepted tree path d_commit_path[0..acc_len-1]
+    // on stream_aux, 100% overlapped behind DFlash2 drafting (ZERO backup buffers, ZERO visible latency)!
     void rollback_states_device_only(int acc_len, cudaStream_t rb_stream = nullptr, bool do_qsa_idx = true) {
         if (!rb_stream) rb_stream = stream;
-        // 1. Advance PLE conv state in-place by `acc_len` steps (skip hyper_io write!)
+        // 1. Advance PLE conv state in-place along accepted path (skip hyper_io write!)
         k_ple_dilated_conv_add<<<HC_DIM / 256, 256, 0, rb_stream>>>(
             nullptr, d_ple_gv, d_ple_gvn, ple_conv1d,
-            d_ple_conv_state, d_ple_conv_state, acc_len, acc_len
+            d_ple_conv_state, d_ple_conv_state, acc_len, acc_len, nullptr, d_commit_path
         );
 
-        // 2. Advance all 30 GDN conv states in ONE batched kernel (-55 us!) + 30x 128-thread recurrent!
+        // 2. Advance all 30 GDN conv states in ONE batched kernel + 30x 128-thread recurrent along accepted path!
         k_gdn_conv_state_commit_all30<<<dim3(GDN_CONV_DIM / 256, 30), 256, 0, rb_stream>>>(
-            d_gdn_conv_state_ptrs, d_gdn_preconv_saved_ptrs, acc_len
+            d_gdn_conv_state_ptrs, d_gdn_preconv_saved_ptrs, acc_len, d_commit_path
         );
         int gdn_i = 0;
         for (int l = 0; l < NUM_LAYERS; ++l) {
             if (layers[l].is_full_attn) continue;
-            k_fused_gdn_recurrent_v2<<<dim3(32, 16), 128, 0, rb_stream>>>(
+            k_fused_gdn_recurrent_v2<false><<<dim3(32, 16), 128, 0, rb_stream>>>(
                 d_gdn_qkvz_saved[gdn_i], d_gdn_ba_saved[gdn_i],
                 layers[l].gdn_neg_A, layers[l].gdn_dt_bias,
-                d_gdn_state[gdn_i], d_gdn_state[gdn_i], nullptr, nullptr, acc_len
+                d_gdn_state[gdn_i], d_gdn_state[gdn_i], nullptr, nullptr, acc_len,
+                nullptr, nullptr, nullptr, d_commit_path
             );
             gdn_i++;
         }
-        // 3. Wave 22: Commit exact accepted tokens into QSA indexer group-4 tail [3, 128] (100% overlapped!)
-        if (do_qsa_idx && qsa_sparse && kv_mode != 0) {
-            for (int qi = 0; qi < 10; ++qi) {
-                k_qsa_idx_update_tail<<<1, 128, 0, rb_stream>>>(
-                    d_idx_k_raw_saved[qi], d_idx_tail[qi], d_pos_commit, -1, acc_len, QSA_INDEX_HEAD_DIM
+        // 3. Wave 24: Race-free in-place QSA KV cache compaction along accepted tree path (0 work when linear!)
+        if (acc_len > 1) {
+            if (kv_mode == 0) {
+                k_qsa_kv_compact_commit<0><<<dim3(10, 2), 256, 0, rb_stream>>>(
+                    d_k_data_ptrs, d_k_sc_ptrs, d_v_data_ptrs, d_v_sc_ptrs, d_pos_commit, d_commit_path, acc_len, max_seq
+                );
+            } else if (kv_mode == 1) {
+                k_qsa_kv_compact_commit<1><<<dim3(10, 2), 256, 0, rb_stream>>>(
+                    d_k_data_ptrs, d_k_sc_ptrs, d_v_data_ptrs, d_v_sc_ptrs, d_pos_commit, d_commit_path, acc_len, max_seq
+                );
+            } else {
+                k_qsa_kv_compact_commit<2><<<dim3(10, 2), 256, 0, rb_stream>>>(
+                    d_k_data_ptrs, d_k_sc_ptrs, d_v_data_ptrs, d_v_sc_ptrs, d_pos_commit, d_commit_path, acc_len, max_seq
                 );
             }
+        }
+        // 4. Wave 22+24: Commit exact accepted path into QSA indexer groups + tail [3, 128] (100% overlapped!)
+        if (do_qsa_idx && qsa_sparse && kv_mode != 0) {
+            k_qsa_idx_commit_tree<<<10, 128, 0, rb_stream>>>(
+                d_idx_raw_saved_ptrs, d_idx_tail_ptrs, d_idx_k_fp8_ptrs, d_idx_k_sc_ptrs, d_idx_kn_ptrs,
+                d_pos_commit, d_commit_path, acc_len
+            );
         }
     }
 
     // DFlash2: Append committed target aux hidden states [N, 10240] into DFlash2's 5-layer KV cache
-    // Wave 15: ZERO-ATOMIC 10-split df_fc + fused RMSNorm/MXFP8 + 5x 4-split ctx_kv (ZERO f32_to_bf16!)
+    // Wave 15+24: Optional race-free in-place tree gather along d_commit_path[0..N-1] (< 1 us)!
     template<int B_T>
-    void dflash2_append_context(int N, const int* d_start_pos) {
+    void dflash2_append_context(int N, const int* d_start_pos, bool gather_tree = false) {
+        if (gather_tree && N > 1) {
+            k_gather_aux_hidden_inplace<<<((5 * HIDDEN_SIZE) / 8 + 255) / 256, 256, 0, stream>>>(
+                d_aux_hidden, d_commit_path, N
+            );
+        }
         if (dflash_use_fp8) {
             k_quant_act_mxfp8<<<dim3(N, (5 * HIDDEN_SIZE) / 128), 128, 0, stream>>>(
                 d_aux_hidden, d_x_mxfp8_w, d_x_mxfp8_s, 5 * HIDDEN_SIZE
@@ -3858,15 +4034,18 @@ struct Qwen4Engine {
                 (const uint8_t*)df_sel_hproj_fp8, (const float*)df_sel_hproj_sc,
                 d_df_part, (__nv_bfloat16*)nullptr, 7, DFLASH_SEL_RANK, HIDDEN_SIZE
             );
-            launch_pdl(use_pdl, k_dflash2_selector_greedy, dim3(1), dim3(512), 0, stream,
+            launch_pdl(use_pdl, k_dflash2_selector_tree, dim3(1), dim3(512), 0, stream,
                 (const int64_t*)d_df_mask_ids, (const int64_t*)d_df_cand_i, (const float*)d_df_cand_v,
-                (const __nv_bfloat16*)nullptr, df_sel_pred_cb, df_sel_succ_cb, d_df_block_ids, (const float*)d_df_part
+                (const __nv_bfloat16*)nullptr, df_sel_pred_cb, df_sel_succ_cb, d_df_block_ids,
+                d_tree_spec, (const float*)d_tree_temp, tree_decay, tree_max_width, (const float*)d_df_part,
+                (const SuffixHint*)d_suf_hint
             );
         } else {
             launch_bf16_gemm<8>(prop_h, df_sel_hproj, d_df_hproj, 7, DFLASH_SEL_RANK, HIDDEN_SIZE);
-            k_dflash2_selector_greedy<<<1, 512, 0, stream>>>(
+            k_dflash2_selector_tree<<<1, 512, 0, stream>>>(
                 d_df_mask_ids, d_df_cand_i, d_df_cand_v, d_df_hproj,
-                df_sel_pred_cb, df_sel_succ_cb, d_df_block_ids
+                df_sel_pred_cb, df_sel_succ_cb, d_df_block_ids,
+                d_tree_spec, d_tree_temp, tree_decay, tree_max_width, nullptr, d_suf_hint
             );
         }
     }
@@ -4102,21 +4281,46 @@ struct Qwen4Engine {
         int suffix_hits = 0;
         int pending_acc = 0;
         int pending_pos = 0;
+        uint64_t pending_path_packed = 0x0706050403020100ULL;
+        const float eff_tree_temp = (tree_temp <= 0.0f)
+            ? 0.0f
+            : (use_sampling
+                ? ((tree_temp_sample >= 0.0f) ? tree_temp_sample : std::max(tree_temp, sample_cfg.temp * 1.25f))
+                : tree_temp);
         auto t0 = std::chrono::high_resolution_clock::now();
 
         while ((int)gen.size() < max_new_tokens && !stop_ids.count(anchor_tok)) {
-            // Check 4-gram suffix match over [hist..., anchor_tok] (< 2 us!)
+            // Wave 24C: Full-context longest suffix match (4..16-gram) over [hist..., anchor_tok]!
+            //   - match_len >= suffix_ngram (default 12): exact verbatim 0-draft bypass!
+            //   - 4 <= match_len < suffix_ngram: grafted into Lattice-DDTree (cures 2K DFlash2 window blindness!)
             bool did_suffix = false;
-            if (use_suffix && hist.size() >= 12) {
-                int n = (int)hist.size();
-                int64_t t3 = anchor_tok, t2 = hist[n - 1], t1 = hist[n - 2], t0_s = hist[n - 3];
-                int min_i = std::max(3, n - 65536);
+            SuffixHint suf_hint{};
+            suf_hint.match_len = 0;
+            if (use_suffix && (int)hist.size() >= 12) {
+                const int n = (int)hist.size();
+                const int min_i = std::max(3, n - 65536);
+                int best_ml = 0, best_i = -1;
                 for (int i = n - 8; i >= min_i; --i) {
-                    if (hist[i] == t3 && hist[i - 1] == t2 && hist[i - 2] == t1 && hist[i - 3] == t0_s) {
+                    if (hist[i] == anchor_tok && hist[i - 1] == hist[n - 1] &&
+                        hist[i - 2] == hist[n - 2] && hist[i - 3] == hist[n - 3]) {
+                        int max_ml = std::min(16, std::min(i + 1, n));
+                        int ml = 4;
+                        while (ml < max_ml && hist[i - ml] == hist[n - ml]) ml++;
+                        if (ml > best_ml) {
+                            best_ml = ml;
+                            best_i  = i;
+                            if (suffix_ngram >= 4 && best_ml >= suffix_ngram) break;
+                        }
+                    }
+                }
+                if (best_i >= 0) {
+                    if (suffix_ngram >= 4 && best_ml >= suffix_ngram) {
                         h_tok_pin[0] = anchor_tok;
-                        for (int k = 1; k < 8; ++k) h_tok_pin[k] = hist[i + k];
+                        for (int k = 1; k < 8; ++k) h_tok_pin[k] = hist[best_i + k];
                         did_suffix = true;
-                        break;
+                    } else if (best_ml >= 6) {
+                        suf_hint.match_len = best_ml;
+                        for (int k = 0; k < 7; ++k) suf_hint.tok[k] = hist[best_i + 1 + k];
                     }
                 }
             }
@@ -4127,20 +4331,24 @@ struct Qwen4Engine {
 
             if (did_suffix) {
                 k_set_spec_step_args<<<1, 1, 0, stream>>>(
-                    d_pos_commit, pending_pos, d_pos, pos, d_df_mask_ids, anchor_tok, d_ple_prev_ctx, ple_a, ple_b
+                    d_pos_commit, pending_pos, d_pos, pos, d_df_mask_ids, anchor_tok, d_ple_prev_ctx, ple_a, ple_b,
+                    d_commit_path, pending_path_packed, d_tree_temp, eff_tree_temp, d_suf_hint, suf_hint
                 );
                 if (pending_acc > 0) {
                     CUDA_CHECK(cudaGraphLaunch(use_short_graph ? graph_commit_rb_short[pending_acc] : graph_commit_rb[pending_acc], stream));
                 }
+                k_set_linear_tree_spec<<<1, 1, 0, stream>>>(d_tree_spec);
                 CUDA_CHECK(cudaMemcpyAsync(d_df_block_ids, h_tok_pin, 8 * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaGraphLaunch(use_short_graph ? graph_b8_verify_short : graph_b8_verify, stream));
+                memcpy(h_pred_pin, h_tok_pin, 8 * sizeof(int64_t));
                 suffix_hits++;
             } else {
-                // WAVE 12 ZERO-STALL MEGA-GRAPH:
-                //   Step 0: draft + verify in ONE launch
-                //   Step 1..N: rollback (stream_aux) || [append_context + draft (stream)] -> verify in ONE launch!
+                // WAVE 12+24 ZERO-STALL MEGA-GRAPH:
+                //   Step 0: Suffix-Grafted Lattice-DDTree draft + overlapped D2H(block+TreeSpec) + tree verify in ONE launch
+                //   Step 1..N: tree rollback/compact (stream_aux) || [tree append_context + draft (stream)] -> overlapped D2H -> tree verify!
                 k_set_spec_step_args<<<1, 1, 0, stream>>>(
-                    d_pos_commit, pending_pos, d_pos, pos, d_df_mask_ids, anchor_tok, d_ple_prev_ctx, ple_a, ple_b
+                    d_pos_commit, pending_pos, d_pos, pos, d_df_mask_ids, anchor_tok, d_ple_prev_ctx, ple_a, ple_b,
+                    d_commit_path, pending_path_packed, d_tree_temp, eff_tree_temp, d_suf_hint, suf_hint
                 );
                 if (pending_acc > 0) {
                     CUDA_CHECK(cudaGraphLaunch(use_short_graph ? graph_commit_draft_verify_short[pending_acc] : graph_commit_draft_verify[pending_acc], stream));
@@ -4149,8 +4357,7 @@ struct Qwen4Engine {
                 }
             }
 
-            // Read proposed block & target predictions (pinned DMA)
-            CUDA_CHECK(cudaMemcpyAsync(h_pred_pin,     d_df_block_ids, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+            // Note: h_pred_pin[0..7] & h_tree_pin were ALREADY DMA'd overlapped inside the Mega-Graph!
             if (use_sampling) {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)8 * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)8 * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
@@ -4160,53 +4367,64 @@ struct Qwen4Engine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             const int64_t* block_toks   = h_pred_pin;
-            int acc_len = 1;
+            const int64_t* target_preds = h_pred_pin + 8;
+            const bool is_lin = (eff_tree_temp <= 0.0f) || did_suffix || (h_tree_pin->is_linear != 0);
+            int acc_len = 0;
+            int8_t path[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            int64_t accepted_toks[8];
             int64_t next_anchor = 0;
-            if (use_sampling) {
-                // Exact lossless Leviathan et al. (2023) speculative verification against target top-k/top-p/temp dist!
-                bool rejected = false;
-                for (int k = 0; k < 7; ++k) {
+
+            // Exact lossless verification (100.000% 0-diff vs nospec for BOTH temp=0 AND temp>0 with same seed!):
+            // Direct target draw x ~ p_target(cur): since sibling children have distinct token IDs,
+            // Pr(accept child c) = p_target(tok[c]) and Pr(emit bonus y) = p_target(y) IDENTICALLY!
+            int cur = 0;
+            while (true) {
+                path[acc_len] = (int8_t)cur;
+                accepted_toks[acc_len] = block_toks[cur];
+                acc_len++;
+                int64_t target_tok;
+                if (use_sampling) {
                     auto dist = q4_sample::build_sample_dist(
-                        h_topk_v_pin + k * q4_sample::SAMPLE_TOPK,
-                        h_topk_i_pin + k * q4_sample::SAMPLE_TOPK,
+                        h_topk_v_pin + cur * q4_sample::SAMPLE_TOPK,
+                        h_topk_i_pin + cur * q4_sample::SAMPLE_TOPK,
                         sample_cfg
                     );
-                    int64_t rej_tok = 0;
-                    if (q4_sample::spec_verify_sample(dist, block_toks[k + 1], rng, rej_tok)) {
-                        acc_len++;
-                    } else {
-                        next_anchor = rej_tok;
-                        rejected = true;
-                        break;
+                    target_tok = q4_sample::sample_from_dist(dist, rng);
+                } else {
+                    target_tok = target_preds[cur];
+                }
+                int next_child = -1;
+                if (is_lin) {
+                    if (cur + 1 < 8 && block_toks[cur + 1] == target_tok) next_child = cur + 1;
+                } else {
+                    for (int c = cur + 1; c < 8; ++c) {
+                        if (h_tree_pin->parent[c] == cur && block_toks[c] == target_tok) {
+                            next_child = c;
+                            break;
+                        }
                     }
                 }
-                if (!rejected) {
-                    auto dist7 = q4_sample::build_sample_dist(
-                        h_topk_v_pin + 7 * q4_sample::SAMPLE_TOPK,
-                        h_topk_i_pin + 7 * q4_sample::SAMPLE_TOPK,
-                        sample_cfg
-                    );
-                    next_anchor = q4_sample::sample_from_dist(dist7, rng);
+                if (next_child >= 0) {
+                    cur = next_child;
+                } else {
+                    next_anchor = target_tok;
+                    break;
                 }
-            } else {
-                const int64_t* target_preds = h_pred_pin + 8;
-                // Exact lossless greedy verification:
-                while (acc_len < 8 && block_toks[acc_len] == target_preds[acc_len - 1]) {
-                    acc_len++;
-                }
-                next_anchor = target_preds[acc_len - 1];
             }
 
             // Defer commit+rollback to overlap 100% behind next step's DFlash2 draft!
             pending_acc = acc_len;
             pending_pos = pos;
+            uint64_t packed = 0ULL;
+            for (int i = 0; i < 8; ++i) packed |= ((uint64_t)(uint8_t)path[i]) << (i * 8);
+            pending_path_packed = packed;
 
             for (int i = 0; i < acc_len; ++i) {
-                hist.push_back(block_toks[i]);
+                hist.push_back(accepted_toks[i]);
                 if (df_vocab_limit < VOCAB_SIZE && n_extra < 512 &&
-                    block_toks[i] >= df_vocab_limit && block_toks[i] < VOCAB_SIZE &&
-                    seen_extra.insert((int)block_toks[i]).second) {
-                    k_set_int<<<1, 1, 0, stream>>>(d_df_extra_ids + n_extra, (int)block_toks[i]);
+                    accepted_toks[i] >= df_vocab_limit && accepted_toks[i] < VOCAB_SIZE &&
+                    seen_extra.insert((int)accepted_toks[i]).second) {
+                    k_set_int<<<1, 1, 0, stream>>>(d_df_extra_ids + n_extra, (int)accepted_toks[i]);
                     n_extra++;
                     k_set_int<<<1, 1, 0, stream>>>(d_df_num_extra, n_extra);
                 }
@@ -4216,8 +4434,8 @@ struct Qwen4Engine {
             bool hit_stop = false;
             size_t prev_gen_sz = gen.size();
             for (int i = 1; i < acc_len && (int)gen.size() < max_new_tokens; ++i) {
-                gen.push_back(block_toks[i]);
-                if (stop_ids.count(block_toks[i])) { hit_stop = true; break; }
+                gen.push_back(accepted_toks[i]);
+                if (stop_ids.count(accepted_toks[i])) { hit_stop = true; break; }
             }
             if (!hit_stop && (int)gen.size() < max_new_tokens) {
                 gen.push_back(next_anchor);
@@ -4344,8 +4562,12 @@ struct Qwen4Engine {
                 }
             });
             double t_gdn_core = time_fn([&]() {
-                k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, gdn_l.gdn_conv, d_gdn_conv_state[0], (BT > 1) ? nullptr : d_gdn_conv_state[0], nullptr, B, (BT > 1) ? 0 : B, nullptr);
-                k_fused_gdn_recurrent_v2<<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, gdn_l.gdn_neg_A, gdn_l.gdn_dt_bias, d_gdn_state[0], (BT > 1) ? nullptr : d_gdn_state[0], nullptr, d_core_out, B);
+                k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, gdn_l.gdn_conv, d_gdn_conv_state[0], (BT > 1) ? nullptr : d_gdn_conv_state[0], nullptr, B, (BT > 1) ? 0 : B, nullptr, nullptr, (BT > 1) ? d_tree_spec : nullptr);
+                if constexpr (BT > 1) {
+                    k_fused_gdn_recurrent_v2<true><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, gdn_l.gdn_neg_A, gdn_l.gdn_dt_bias, d_gdn_state[0], nullptr, nullptr, d_core_out, B, nullptr, nullptr, d_tree_spec, nullptr);
+                } else {
+                    k_fused_gdn_recurrent_v2<false><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, gdn_l.gdn_neg_A, gdn_l.gdn_dt_bias, d_gdn_state[0], d_gdn_state[0], nullptr, d_core_out, B);
+                }
                 k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, d_qkvz, gdn_l.gdn_norm, (attn_mode != 2) ? d_x_mxfp8_w : nullptr, (attn_mode != 2) ? d_x_mxfp8_s : nullptr);
             });
             double t_qsa_proj = time_fn([&]() {
@@ -4616,8 +4838,12 @@ struct Qwen4Engine {
                 int gi = 0;
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     if (layers[l].is_full_attn) continue;
-                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, layers[l].gdn_conv, d_gdn_conv_state[gi], (BT > 1) ? nullptr : d_gdn_conv_state[gi], nullptr, B, (BT > 1) ? 0 : B, nullptr);
-                    k_fused_gdn_recurrent_v2<<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, layers[l].gdn_neg_A, layers[l].gdn_dt_bias, d_gdn_state[gi], (BT > 1) ? nullptr : d_gdn_state[gi], nullptr, d_core_out, B);
+                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, layers[l].gdn_conv, d_gdn_conv_state[gi], (BT > 1) ? nullptr : d_gdn_conv_state[gi], nullptr, B, (BT > 1) ? 0 : B, nullptr, nullptr, (BT > 1) ? d_tree_spec : nullptr);
+                    if constexpr (BT > 1) {
+                        k_fused_gdn_recurrent_v2<true><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, layers[l].gdn_neg_A, layers[l].gdn_dt_bias, d_gdn_state[gi], nullptr, nullptr, d_core_out, B, nullptr, nullptr, d_tree_spec, nullptr);
+                    } else {
+                        k_fused_gdn_recurrent_v2<false><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, layers[l].gdn_neg_A, layers[l].gdn_dt_bias, d_gdn_state[gi], d_gdn_state[gi], nullptr, d_core_out, B);
+                    }
                     k_gdn_rmsnorm_gated<<<dim3(B, 32), 128, 0, stream>>>(d_core_out, d_qkvz, layers[l].gdn_norm, (attn_mode != 2) ? d_x_mxfp8_w : nullptr, (attn_mode != 2) ? d_x_mxfp8_s : nullptr);
                     gi++;
                 }
@@ -5200,6 +5426,12 @@ int main(int argc, char** argv) {
     float pf_lazy_margin     = 16.6355f;
     bool quiet               = false;
     int  df_vocab            = 32768;
+    float tree_temp          = 1.25f;
+    float tree_temp_sample   = -1.0f;
+    float tree_decay         = 0.95f;
+    int   tree_max_width     = 4;
+    int   suffix_ngram       = 12;
+    bool  use_jmeans_sample  = true;
     bool no_pdl              = false;
     bool l2pin               = false;
     bool do_profile          = false;
@@ -5275,6 +5507,13 @@ int main(int argc, char** argv) {
         else if (a == "--no-w21") { w21_hc_nofence = false; w21_fused_nvfp4 = false; w21_router_nofence = false; w21_340cta = false; w21_1stream = false; w21_qsa_fp8tc = false; w21_pf_v2 = false; }
         else if (a == "--quiet") quiet = true;
         else if (a == "--df-vocab" && i + 1 < argc) df_vocab = atoi(argv[++i]);
+        else if (a == "--tree-temp" && i + 1 < argc) tree_temp = (float)atof(argv[++i]);
+        else if (a == "--tree-temp-sample" && i + 1 < argc) tree_temp_sample = (float)atof(argv[++i]);
+        else if (a == "--tree-decay" && i + 1 < argc) tree_decay = (float)atof(argv[++i]);
+        else if (a == "--tree-max-width" && i + 1 < argc) tree_max_width = atoi(argv[++i]);
+        else if (a == "--no-tree") tree_temp = 0.0f;
+        else if (a == "--suffix-n" && i + 1 < argc) suffix_ngram = atoi(argv[++i]);
+        else if (a == "--no-jmeans-sample") use_jmeans_sample = false;
         else if (a == "--no-pdl") no_pdl = true;
         else if (a == "--no-l2pin") l2pin = false;
         else if (a == "--l2pin") l2pin = true;
@@ -5344,6 +5583,12 @@ int main(int argc, char** argv) {
     eng.jmeans_attn_margin = jmeans_attn_margin;
     eng.pf_lazy_margin   = pf_lazy_margin;
     eng.df_vocab_limit   = df_vocab;
+    eng.tree_temp        = tree_temp;
+    eng.tree_temp_sample = tree_temp_sample;
+    eng.tree_decay       = tree_decay;
+    eng.tree_max_width   = tree_max_width;
+    eng.suffix_ngram     = suffix_ngram;
+    eng.use_jmeans_sample = use_jmeans_sample;
     eng.use_pdl          = !no_pdl;
     eng.use_l2_pin       = l2pin;
     eng.quiet_mode       = quiet;

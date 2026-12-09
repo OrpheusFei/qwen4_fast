@@ -1,0 +1,29 @@
+[w24b_fp4_16p_sampled_dflash2] url=http://127.0.0.1:8093 model=qwen4-35b-a3b prompts=16 temp=1.0 thinking=False manifest=6c54b6d62864
+  warmup 1/1 ok
+  [ 1/16] prose_01_consensus   | ptok=   56 ctok= 512 | ttft= 0.182s | dec= 519.7 tok/s | e2e= 439.4 tok/s | mem=27464 MiB
+  [ 2/16] prose_02_gpu_roofline | ptok=   70 ctok= 512 | ttft= 0.020s | dec= 610.7 tok/s | e2e= 597.4 tok/s | mem=27464 MiB
+  [ 3/16] prose_03_db_mvcc     | ptok=   53 ctok= 512 | ttft= 0.018s | dec= 592.5 tok/s | e2e= 581.4 tok/s | mem=27464 MiB
+  [ 4/16] prose_04_tcp_bbr     | ptok=   70 ctok= 512 | ttft= 0.019s | dec= 524.2 tok/s | e2e= 514.9 tok/s | mem=27464 MiB
+  [ 5/16] code_01_lru_ttl      | ptok=   67 ctok= 512 | ttft= 0.019s | dec= 819.9 tok/s | e2e= 797.1 tok/s | mem=27464 MiB
+  [ 6/16] code_02_bplus_search | ptok=   63 ctok= 512 | ttft= 0.019s | dec= 846.8 tok/s | e2e= 822.5 tok/s | mem=27464 MiB
+  [ 7/16] code_03_streaming_sse | ptok=   70 ctok= 512 | ttft= 0.019s | dec= 658.7 tok/s | e2e= 644.0 tok/s | mem=27464 MiB
+  [ 8/16] code_04_cuda_softmax | ptok=   62 ctok= 512 | ttft= 0.019s | dec= 813.0 tok/s | e2e= 790.9 tok/s | mem=27464 MiB
+  [ 9/16] json_01_incident     | ptok=  222 ctok= 421 | ttft= 0.052s | dec=1394.7 tok/s | e2e=1191.9 tok/s | mem=27464 MiB
+  [10/16] json_02_tool_plan    | ptok=   77 ctok= 512 | ttft= 0.020s | dec= 963.8 tok/s | e2e= 931.2 tok/s | mem=27464 MiB
+  [11/16] edit_01_ratelimiter  | ptok=  571 ctok= 640 | ttft= 0.036s | dec=1342.1 tok/s | e2e=1248.4 tok/s | mem=27464 MiB
+  [12/16] edit_02_async_retry  | ptok=  571 ctok= 640 | ttft= 0.036s | dec=1363.2 tok/s | e2e=1266.7 tok/s | mem=27464 MiB
+  [13/16] long8k_01_bughunt    | ptok=10004 ctok= 512 | ttft= 0.399s | dec= 836.1 tok/s | e2e= 506.9 tok/s | mem=27464 MiB
+  [14/16] long8k_02_audit      | ptok=11076 ctok= 512 | ttft= 0.427s | dec= 874.9 tok/s | e2e= 506.1 tok/s | mem=27466 MiB
+  [15/16] long16k_01_dualbug   | ptok=20434 ctok= 512 | ttft= 0.868s | dec= 717.5 tok/s | e2e= 323.9 tok/s | mem=27466 MiB
+  [16/16] long16k_02_refactor  | ptok=22041 ctok= 512 | ttft= 0.956s | dec= 673.6 tok/s | e2e= 298.7 tok/s | mem=27466 MiB
+
+=== SUMMARY [w24b_fp4_16p_sampled_dflash2] ===
+  Overall : decode=777.3 tok/s (macro 847.0) | e2e=603.8 | ttft_mean=0.194s
+  prose           : decode= 558.9 tok/s (macro  561.8) | ttft=0.02-0.18s | pp=1039 tok/s
+  code            : decode= 776.9 tok/s (macro  784.6) | ttft=0.02-0.02s | pp=3438 tok/s
+  json            : decode=1119.9 tok/s (macro 1179.3) | ttft=0.02-0.05s | pp=4170 tok/s
+  edit            : decode=1352.5 tok/s (macro 1352.6) | ttft=0.04-0.04s | pp=15644 tok/s
+  long_8k         : decode= 855.0 tok/s (macro  855.5) | ttft=0.40-0.43s | pp=25511 tok/s
+  long_16k        : decode= 694.9 tok/s (macro  695.6) | ttft=0.87-0.96s | pp=23287 tok/s
+  long_all_8k_18k : decode= 766.7 tok/s (macro  775.5) | ttft=0.40-0.96s | pp=23980 tok/s
+Saved -> /root/bench_w24/w24b_fp4_16p_sampled_dflash2.json

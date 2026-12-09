@@ -1,0 +1,55 @@
+[serve] Reserved http://127.0.0.1:8093 — loading tokenizer from /root/models/tokenizer-compat...
+[serve] Starting engine: ./qwen4_fast_w24b --model /root/models/nvfp4/qwen4_gpu.q4b --dflash /root/models/nvfp4/dflash2.q4b --ple-dir /root/models/nvfp4/ple_fp8 --fp4 --kv fp8 --max-seq 65536 --serve-stdin
+[engine] Loaded /root/models/nvfp4/qwen4_gpu.q4b: 1097 tensors (23.04 GB) to GPU in 3.12s (7.4 GB/s)
+[engine] Loaded /root/models/nvfp4/dflash2.q4b: 108 tensors (1.05 GB) to GPU in 0.20s (5.3 GB/s)
+[engine] Loaded 128 FP8 PLE shards (20.48 GB) into zero-copy UVA pinned RAM in 8.92s (2.3 GB/s)
+[engine] Engine initialized + CUDA Graphs captured! Context=65536 (FP8 KV: 0.63 GiB, QSA-Top2048, pf_C=4096) | VRAM used: 26.33 / 31.40 GiB (5.07 GiB free)
+[serve] Engine READY (weights resident in VRAM).
+
+=== qwen4_fast ready ===
+  Chat UI  : http://127.0.0.1:8093
+  API / v1 : http://127.0.0.1:8093/v1
+  Telemetry: http://127.0.0.1:8093/v1/telemetry
+  Model ID : qwen4-35b-a3b
+  Backend  : custom (./qwen4_fast_w24b)
+  Context  : 65,536 tok · Mode: dflash2 · reasoning=high
+  Sampling : greedy (legacy/Metal)
+
+[http] 127.0.0.1 - "GET /v1/models HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /v1/models HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=30 comp=2 prefill=1908 tok/s decode=228.9 tok/s accept=3.00x finish=stop
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=56 comp=512 prefill=311 tok/s decode=597.4 tok/s accept=2.73x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=70 comp=512 prefill=3972 tok/s decode=736.7 tok/s accept=3.40x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=53 comp=512 prefill=3398 tok/s decode=653.6 tok/s accept=2.99x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=70 comp=512 prefill=4100 tok/s decode=568.3 tok/s accept=2.62x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=67 comp=512 prefill=3976 tok/s decode=930.5 tok/s accept=4.30x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=63 comp=512 prefill=3829 tok/s decode=879.3 tok/s accept=3.98x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=70 comp=512 prefill=4174 tok/s decode=718.7 tok/s accept=3.29x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=62 comp=512 prefill=3832 tok/s decode=793.1 tok/s accept=3.61x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=222 comp=305 prefill=4558 tok/s decode=1467.6 tok/s accept=7.07x finish=stop
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=77 comp=512 prefill=4433 tok/s decode=948.5 tok/s accept=4.40x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=571 comp=640 prefill=17233 tok/s decode=1401.3 tok/s accept=6.82x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=571 comp=640 prefill=17136 tok/s decode=1302.9 tok/s accept=6.33x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=10004 comp=512 prefill=26296 tok/s decode=882.9 tok/s accept=4.78x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=11076 comp=512 prefill=26993 tok/s decode=815.9 tok/s accept=4.40x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=20434 comp=512 prefill=24482 tok/s decode=770.0 tok/s accept=4.19x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[gen] stream prompt=22041 comp=512 prefill=23875 tok/s decode=993.3 tok/s accept=5.51x finish=length
+
+[serve] Shutting down (signal 15)...

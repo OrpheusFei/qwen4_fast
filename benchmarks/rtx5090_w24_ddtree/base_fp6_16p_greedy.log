@@ -1,0 +1,29 @@
+[base_fp6_16p_greedy] url=http://127.0.0.1:8094 model=qwen4-35b-a3b prompts=16 temp=0.0 thinking=False manifest=6c54b6d62864
+  warmup 1/1 ok
+  [ 1/16] prose_01_consensus   | ptok=   56 ctok= 512 | ttft= 0.178s | dec= 439.4 tok/s | e2e= 381.8 tok/s | mem=27574 MiB
+  [ 2/16] prose_02_gpu_roofline | ptok=   70 ctok= 512 | ttft= 0.020s | dec= 531.9 tok/s | e2e= 521.9 tok/s | mem=27574 MiB
+  [ 3/16] prose_03_db_mvcc     | ptok=   53 ctok= 512 | ttft= 0.018s | dec= 522.7 tok/s | e2e= 514.1 tok/s | mem=27574 MiB
+  [ 4/16] prose_04_tcp_bbr     | ptok=   70 ctok= 512 | ttft= 0.020s | dec= 402.2 tok/s | e2e= 396.8 tok/s | mem=27574 MiB
+  [ 5/16] code_01_lru_ttl      | ptok=   67 ctok= 512 | ttft= 0.020s | dec= 791.8 tok/s | e2e= 770.0 tok/s | mem=27574 MiB
+  [ 6/16] code_02_bplus_search | ptok=   63 ctok= 512 | ttft= 0.019s | dec= 821.2 tok/s | e2e= 798.3 tok/s | mem=27574 MiB
+  [ 7/16] code_03_streaming_sse | ptok=   70 ctok= 512 | ttft= 0.019s | dec= 680.4 tok/s | e2e= 664.5 tok/s | mem=27574 MiB
+  [ 8/16] code_04_cuda_softmax | ptok=   62 ctok= 512 | ttft= 0.019s | dec= 622.4 tok/s | e2e= 609.5 tok/s | mem=27574 MiB
+  [ 9/16] json_01_incident     | ptok=  222 ctok= 364 | ttft= 0.053s | dec=1370.9 tok/s | e2e=1145.0 tok/s | mem=27576 MiB
+  [10/16] json_02_tool_plan    | ptok=   77 ctok= 512 | ttft= 0.020s | dec= 857.2 tok/s | e2e= 831.2 tok/s | mem=27576 MiB
+  [11/16] edit_01_ratelimiter  | ptok=  571 ctok= 640 | ttft= 0.038s | dec=1195.5 tok/s | e2e=1117.7 tok/s | mem=27576 MiB
+  [12/16] edit_02_async_retry  | ptok=  571 ctok= 640 | ttft= 0.038s | dec=1051.8 tok/s | e2e= 991.0 tok/s | mem=27576 MiB
+  [13/16] long8k_01_bughunt    | ptok=10004 ctok= 512 | ttft= 0.453s | dec= 721.9 tok/s | e2e= 441.0 tok/s | mem=27576 MiB
+  [14/16] long8k_02_audit      | ptok=11076 ctok= 512 | ttft= 0.472s | dec= 809.9 tok/s | e2e= 464.1 tok/s | mem=27576 MiB
+  [15/16] long16k_01_dualbug   | ptok=20434 ctok= 512 | ttft= 0.939s | dec= 662.1 tok/s | e2e= 299.2 tok/s | mem=27576 MiB
+  [16/16] long16k_02_refactor  | ptok=22041 ctok= 512 | ttft= 1.034s | dec= 787.3 tok/s | e2e= 304.2 tok/s | mem=27576 MiB
+
+=== SUMMARY [base_fp6_16p_greedy] ===
+  Overall : decode=691.8 tok/s (macro 766.8) | e2e=541.2 | ttft_mean=0.210s
+  prose           : decode= 467.6 tok/s (macro  474.1) | ttft=0.02-0.18s | pp=1053 tok/s
+  code            : decode= 719.9 tok/s (macro  729.0) | ttft=0.02-0.02s | pp=3394 tok/s
+  json            : decode=1015.2 tok/s (macro 1114.1) | ttft=0.02-0.05s | pp=4096 tok/s
+  edit            : decode=1119.1 tok/s (macro 1123.6) | ttft=0.04-0.04s | pp=14948 tok/s
+  long_8k         : decode= 763.3 tok/s (macro  765.9) | ttft=0.45-0.47s | pp=22779 tok/s
+  long_16k        : decode= 719.3 tok/s (macro  724.7) | ttft=0.94-1.03s | pp=21522 tok/s
+  long_all_8k_18k : decode= 740.7 tok/s (macro  745.3) | ttft=0.45-1.03s | pp=21923 tok/s
+Saved -> /root/bench_w24/base_fp6_16p_greedy.json

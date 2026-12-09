@@ -110,12 +110,15 @@ __global__ void k_qsa_qknorm_rope_kvappend_v2(
     void* __restrict__ v_sc,
     const int* __restrict__ d_start_pos,
     int start_pos_imm, // if >= 0, uses immediate start_pos instead of d_start_pos
-    int kv_stride
+    int kv_stride,
+    const TreeSpec* __restrict__ ts = nullptr // Wave 24: RoPE uses depth[b], KV stored at sp + b!
 ) {
     const int b = blockIdx.x;
     const int h = blockIdx.y; // 0..15 = Q, 16..17 = KV
     const int d = threadIdx.x; // 0..255
-    const int pos = ((start_pos_imm >= 0) ? start_pos_imm : d_start_pos[0]) + b;
+    const int sp = (start_pos_imm >= 0) ? start_pos_imm : d_start_pos[0];
+    const int pos = sp + ((ts != nullptr) ? (int)ts->depth[b] : b);
+    const int kv_pos = sp + b;
     const __nv_bfloat16* row = qkv_in + (size_t)b * 9216;
 
     __shared__ float s_buf[256];
@@ -181,7 +184,7 @@ __global__ void k_qsa_qknorm_rope_kvappend_v2(
                              : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
 
-        const size_t tok = (size_t)kvh * kv_stride + pos;
+        const size_t tok = (size_t)kvh * kv_stride + kv_pos;
         if constexpr (KV_MODE == 0) {
             size_t off = tok * 256 + d;
             reinterpret_cast<__nv_bfloat16*>(k_data)[off] = __float2bfloat16(k_rot);
@@ -241,6 +244,65 @@ __global__ void k_qsa_qknorm_rope_kvappend_v2(
     }
 }
 
+// Wave 24: Race-free in-place QSA KV cache compaction along accepted tree path!
+// Guaranteed race-free because DFS topological order ensures commit_path[m] >= m ALWAYS!
+// Grid: dim3(10 /*qsa layers*/, 2 /*kvh*/), Block: 256 (< 1.5 us overlapped on stream_aux!)
+template<int KV_MODE>
+__global__ void k_qsa_kv_compact_commit(
+    void* const* __restrict__ k_data_ptrs, // [10]
+    void* const* __restrict__ k_sc_ptrs,   // [10]
+    void* const* __restrict__ v_data_ptrs, // [10]
+    void* const* __restrict__ v_sc_ptrs,   // [10]
+    const int* __restrict__ d_pos_commit,
+    const int8_t* __restrict__ commit_path,
+    int acc_len,
+    int kv_stride
+) {
+    if (acc_len <= 1) return;
+    const int qi  = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int d   = threadIdx.x; // 0..255
+    const int sp  = d_pos_commit[0];
+    const size_t kvh_off = (size_t)kvh * kv_stride;
+
+    for (int m = 1; m < acc_len; ++m) {
+        int src_b = (int)commit_path[m];
+        if (src_b != m) {
+            size_t tok_dst = kvh_off + (sp + m);
+            size_t tok_src = kvh_off + (sp + src_b);
+            if constexpr (KV_MODE == 0) {
+                reinterpret_cast<__nv_bfloat16*>(k_data_ptrs[qi])[tok_dst * 256 + d] =
+                    reinterpret_cast<const __nv_bfloat16*>(k_data_ptrs[qi])[tok_src * 256 + d];
+                reinterpret_cast<__nv_bfloat16*>(v_data_ptrs[qi])[tok_dst * 256 + d] =
+                    reinterpret_cast<const __nv_bfloat16*>(v_data_ptrs[qi])[tok_src * 256 + d];
+            } else if constexpr (KV_MODE == 1) {
+                reinterpret_cast<uint8_t*>(k_data_ptrs[qi])[tok_dst * 256 + d] =
+                    reinterpret_cast<const uint8_t*>(k_data_ptrs[qi])[tok_src * 256 + d];
+                reinterpret_cast<uint8_t*>(v_data_ptrs[qi])[tok_dst * 256 + d] =
+                    reinterpret_cast<const uint8_t*>(v_data_ptrs[qi])[tok_src * 256 + d];
+                if (d == 0) {
+                    reinterpret_cast<float*>(k_sc_ptrs[qi])[tok_dst] = reinterpret_cast<const float*>(k_sc_ptrs[qi])[tok_src];
+                    reinterpret_cast<float*>(v_sc_ptrs[qi])[tok_dst] = reinterpret_cast<const float*>(v_sc_ptrs[qi])[tok_src];
+                }
+            } else {
+                if (d < 128) {
+                    reinterpret_cast<uint8_t*>(k_data_ptrs[qi])[tok_dst * 128 + d] =
+                        reinterpret_cast<const uint8_t*>(k_data_ptrs[qi])[tok_src * 128 + d];
+                    reinterpret_cast<uint8_t*>(v_data_ptrs[qi])[tok_dst * 128 + d] =
+                        reinterpret_cast<const uint8_t*>(v_data_ptrs[qi])[tok_src * 128 + d];
+                }
+                if (d < 8) {
+                    reinterpret_cast<__half*>(k_sc_ptrs[qi])[tok_dst * 8 + d] =
+                        reinterpret_cast<const __half*>(k_sc_ptrs[qi])[tok_src * 8 + d];
+                    reinterpret_cast<__half*>(v_sc_ptrs[qi])[tok_dst * 8 + d] =
+                        reinterpret_cast<const __half*>(v_sc_ptrs[qi])[tok_src * 8 + d];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // ============================================================================
 // 2. ZERO-SPILL 16-WARP TENSOR-CORE SPLIT-KV FLASHDECODING (B=1 & B=8!)
 //    Grid:  dim3(2 /*kvh*/, QSA_SPLIT_KV=128) = 256 CTAs (1.5 full waves on 170 SMs!)
@@ -260,7 +322,8 @@ __global__ void k_qsa_splitkv_stage1(
     float* __restrict__ split_o,              // [B, 16, QSA_SPLIT_KV, 256]
     float2* __restrict__ split_ml,            // [B, 16, QSA_SPLIT_KV] -> (m, l)
     const int* __restrict__ d_start_pos,
-    int B, int kv_stride
+    int B, int kv_stride,
+    const TreeSpec* __restrict__ ts = nullptr // Wave 24: optional tree attention mask
 ) {
     constexpr int N_QPAIR = (B_T > 1) ? 4 : 1;
     constexpr int N_WARPS = N_QPAIR * 4;
@@ -309,6 +372,7 @@ __global__ void k_qsa_splitkv_stage1(
 
     const int max_t_lo = valid_lo ? (start_pos + b_lo) : -1;
     const int max_t_hi = valid_hi ? (start_pos + b_hi) : -1;
+    const bool is_tree_branch = (B_T > 1) && (ts != nullptr) && (!ts->is_linear);
 
     // Preload Q[16, 64] ONCE into 16 registers -> ZERO Q loads inside the KV loop!
     const __nv_bfloat16* q_lo_ptr = q_in + ((size_t)b_lo_c * 16 + qh) * 256 + d_grp * 64;
@@ -336,14 +400,23 @@ __global__ void k_qsa_splitkv_stage1(
     const int d_loc0 = (lane & 7) * 8;
 
     for (int tb = t_start; tb < t_end; tb += 16) {
-        int n_t = min(16, t_end - tb);
+        const bool tree_tile = is_tree_branch && (tb + 16 > start_pos);
+        const int  n_passes  = tree_tile ? (int)ts->n_leaves : 1;
+        for (int pass = 0; pass < n_passes; ++pass) {
+            const int leaf_b = tree_tile ? (int)ts->leaf_id[pass] : 0;
+            const int pos_p  = tree_tile ? (start_pos + (int)ts->depth[leaf_b]) : (t_end - 1);
+            if (tree_tile && tb > pos_p) continue;
+            int n_t = min(16, (tree_tile ? (pos_p + 1) : t_end) - tb);
         // For B=8: 16 warps load 16 tokens in ONE SINGLE STEP (zero loop)!
         #pragma unroll
         for (int t_loc = warp_id; t_loc < 16; t_loc += N_WARPS) {
             if (t_loc < n_t) {
+                int t_log  = tb + t_loc;
+                int t_phys = (tree_tile && t_log >= start_pos)
+                           ? (start_pos + (int)ts->anc[leaf_b][t_log - start_pos]) : t_log;
                 float kv8[8], vv8[8];
-                load_kv_vec8<KV_MODE>(k_data, k_sc, tb + t_loc, kvh, lane, kv8, kv_stride);
-                load_kv_vec8<KV_MODE>(v_data, v_sc, tb + t_loc, kvh, lane, vv8, kv_stride);
+                load_kv_vec8<KV_MODE>(k_data, k_sc, t_phys, kvh, lane, kv8, kv_stride);
+                load_kv_vec8<KV_MODE>(v_data, v_sc, t_phys, kvh, lane, vv8, kv_stride);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     *reinterpret_cast<__nv_bfloat162*>(&sm.kv.s_k[t_loc][lane * 8 + j * 2]) =
@@ -386,6 +459,10 @@ __global__ void k_qsa_splitkv_stage1(
         __syncthreads();
 
         // 2. Single-warp (d_grp==0) exact 4-warp score reduce + causal mask + online softmax (4x less SFU & LDS!)
+        const bool act_lo = tree_tile ? (valid_lo && (int)ts->node_leaf[b_lo] == pass) : valid_lo;
+        const bool act_hi = tree_tile ? (valid_hi && (int)ts->node_leaf[b_hi] == pass) : valid_hi;
+        const int  lim_lo = tree_tile ? (valid_lo ? (start_pos + (int)ts->depth[b_lo]) : -1) : max_t_lo;
+        const int  lim_hi = tree_tile ? (valid_hi ? (start_pos + (int)ts->depth[b_hi]) : -1) : max_t_hi;
         uint32_t pl0, ph0, pl1, ph1;
         float alpha_lo, alpha_hi;
         if (d_grp == 0) {
@@ -394,14 +471,16 @@ __global__ void k_qsa_splitkv_stage1(
                      + (sm.kv.s_sp[q_pair][2][r][col] + sm.kv.s_sp[q_pair][3][r][col]);
             };
             int kv0 = tb + c0, kv1 = tb + c1, kv2 = tb + c0 + 8, kv3 = tb + c1 + 8;
-            float s00 = (kv0 <= max_t_lo && kv0 < t_end) ? (sum4(grp,     c0)     * SCALE) : -1e30f;
-            float s01 = (kv1 <= max_t_lo && kv1 < t_end) ? (sum4(grp,     c1)     * SCALE) : -1e30f;
-            float s02 = (kv0 <= max_t_hi && kv0 < t_end) ? (sum4(grp + 8, c0)     * SCALE) : -1e30f;
-            float s03 = (kv1 <= max_t_hi && kv1 < t_end) ? (sum4(grp + 8, c1)     * SCALE) : -1e30f;
-            float s10 = (kv2 <= max_t_lo && kv2 < t_end) ? (sum4(grp,     c0 + 8) * SCALE) : -1e30f;
-            float s11 = (kv3 <= max_t_lo && kv3 < t_end) ? (sum4(grp,     c1 + 8) * SCALE) : -1e30f;
-            float s12 = (kv2 <= max_t_hi && kv2 < t_end) ? (sum4(grp + 8, c0 + 8) * SCALE) : -1e30f;
-            float s13 = (kv3 <= max_t_hi && kv3 < t_end) ? (sum4(grp + 8, c1 + 8) * SCALE) : -1e30f;
+            auto vis_lo = [&](int kv, int col) -> bool { return act_lo && (kv <= lim_lo) && (tree_tile ? (col < n_t) : (kv < t_end)); };
+            auto vis_hi = [&](int kv, int col) -> bool { return act_hi && (kv <= lim_hi) && (tree_tile ? (col < n_t) : (kv < t_end)); };
+            float s00 = vis_lo(kv0, c0)     ? (sum4(grp,     c0)     * SCALE) : -1e30f;
+            float s01 = vis_lo(kv1, c1)     ? (sum4(grp,     c1)     * SCALE) : -1e30f;
+            float s02 = vis_hi(kv0, c0)     ? (sum4(grp + 8, c0)     * SCALE) : -1e30f;
+            float s03 = vis_hi(kv1, c1)     ? (sum4(grp + 8, c1)     * SCALE) : -1e30f;
+            float s10 = vis_lo(kv2, c0 + 8) ? (sum4(grp,     c0 + 8) * SCALE) : -1e30f;
+            float s11 = vis_lo(kv3, c1 + 8) ? (sum4(grp,     c1 + 8) * SCALE) : -1e30f;
+            float s12 = vis_hi(kv2, c0 + 8) ? (sum4(grp + 8, c0 + 8) * SCALE) : -1e30f;
+            float s13 = vis_hi(kv3, c1 + 8) ? (sum4(grp + 8, c1 + 8) * SCALE) : -1e30f;
 
             float rmax_lo = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
             float rmax_hi = fmaxf(fmaxf(s02, s03), fmaxf(s12, s13));
@@ -455,14 +534,17 @@ __global__ void k_qsa_splitkv_stage1(
         // 3. Zero-spill PV: ONLY 8 MMAs/warp!
         #pragma unroll
         for (int dt = 0; dt < 8; ++dt) {
-            o[dt][0] *= alpha_lo; o[dt][1] *= alpha_lo;
-            o[dt][2] *= alpha_hi; o[dt][3] *= alpha_hi;
+            float o0 = o[dt][0] * alpha_lo, o1 = o[dt][1] * alpha_lo;
+            float o2 = o[dt][2] * alpha_hi, o3 = o[dt][3] * alpha_hi;
             int dv = dt * 8 + grp;
             uint32_t v0 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][t4 * 2]);
             uint32_t v1 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][8 + t4 * 2]);
-            mma_m16n8k16_bf16(o[dt][0], o[dt][1], o[dt][2], o[dt][3], pl0, ph0, pl1, ph1, v0, v1);
+            mma_m16n8k16_bf16(o0, o1, o2, o3, pl0, ph0, pl1, ph1, v0, v1);
+            if (act_lo) { o[dt][0] = o0; o[dt][1] = o1; }
+            if (act_hi) { o[dt][2] = o2; o[dt][3] = o3; }
         }
         __syncthreads();
+        }
     }
 
     if (d_grp == 0 && t4 == 0) {

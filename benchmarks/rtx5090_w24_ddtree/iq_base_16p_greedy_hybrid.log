@@ -1,0 +1,29 @@
+[iq_base_16p_greedy_hybrid] url=http://127.0.0.1:8097 model=qwen4-35b-a3b prompts=16 temp=0.0 thinking=False manifest=6c54b6d62864
+  warmup 1/1 ok
+  [ 1/16] prose_01_consensus   | ptok=   56 ctok= 512 | ttft= 0.015s | dec= 411.5 tok/s | e2e= 407.4 tok/s | mem=22468 MiB
+  [ 2/16] prose_02_gpu_roofline | ptok=   70 ctok= 512 | ttft= 0.037s | dec= 521.5 tok/s | e2e= 503.4 tok/s | mem=22468 MiB
+  [ 3/16] prose_03_db_mvcc     | ptok=   53 ctok= 512 | ttft= 0.015s | dec= 478.4 tok/s | e2e= 472.5 tok/s | mem=22468 MiB
+  [ 4/16] prose_04_tcp_bbr     | ptok=   70 ctok= 512 | ttft= 0.022s | dec= 425.3 tok/s | e2e= 418.6 tok/s | mem=22468 MiB
+  [ 5/16] code_01_lru_ttl      | ptok=   67 ctok= 512 | ttft= 0.021s | dec= 730.6 tok/s | e2e= 710.4 tok/s | mem=22468 MiB
+  [ 6/16] code_02_bplus_search | ptok=   63 ctok= 512 | ttft= 0.017s | dec= 638.9 tok/s | e2e= 627.2 tok/s | mem=22468 MiB
+  [ 7/16] code_03_streaming_sse | ptok=   70 ctok= 512 | ttft= 0.021s | dec= 538.2 tok/s | e2e= 527.4 tok/s | mem=22468 MiB
+  [ 8/16] code_04_cuda_softmax | ptok=   62 ctok= 512 | ttft= 0.016s | dec= 592.2 tok/s | e2e= 582.3 tok/s | mem=22468 MiB
+  [ 9/16] json_01_incident     | ptok=  222 ctok= 355 | ttft= 0.033s | dec= 939.7 tok/s | e2e= 865.8 tok/s | mem=22468 MiB
+  [10/16] json_02_tool_plan    | ptok=   77 ctok= 512 | ttft= 0.022s | dec= 663.5 tok/s | e2e= 646.5 tok/s | mem=22468 MiB
+  [11/16] edit_01_ratelimiter  | ptok=  571 ctok= 640 | ttft= 0.051s | dec=1456.5 tok/s | e2e=1307.3 tok/s | mem=22468 MiB
+  [12/16] edit_02_async_retry  | ptok=  571 ctok= 640 | ttft= 0.051s | dec=1273.5 tok/s | e2e=1157.9 tok/s | mem=22468 MiB
+  [13/16] long8k_01_bughunt    | ptok=10004 ctok= 512 | ttft= 0.703s | dec= 624.9 tok/s | e2e= 336.7 tok/s | mem=22468 MiB
+  [14/16] long8k_02_audit      | ptok=11076 ctok= 512 | ttft= 0.786s | dec= 608.4 tok/s | e2e= 315.0 tok/s | mem=22468 MiB
+  [15/16] long16k_01_dualbug   | ptok=20434 ctok= 512 | ttft= 1.470s | dec= 581.9 tok/s | e2e= 218.0 tok/s | mem=22468 MiB
+  [16/16] long16k_02_refactor  | ptok=22041 ctok= 512 | ttft= 1.587s | dec= 605.4 tok/s | e2e= 210.6 tok/s | mem=22468 MiB
+
+=== SUMMARY [iq_base_16p_greedy_hybrid] ===
+  Overall : decode=623.6 tok/s (macro 693.2) | e2e=457.1 | ttft_mean=0.304s
+  prose           : decode= 455.1 tok/s (macro  459.2) | ttft=0.01-0.04s | pp=2779 tok/s
+  code            : decode= 617.3 tok/s (macro  625.0) | ttft=0.02-0.02s | pp=3466 tok/s
+  json            : decode= 754.3 tok/s (macro  801.6) | ttft=0.02-0.03s | pp=5417 tok/s
+  edit            : decode=1358.8 tok/s (macro 1365.0) | ttft=0.05-0.05s | pp=11218 tok/s
+  long_8k         : decode= 616.5 tok/s (macro  616.7) | ttft=0.70-0.79s | pp=14160 tok/s
+  long_16k        : decode= 593.4 tok/s (macro  593.6) | ttft=1.47-1.59s | pp=13894 tok/s
+  long_all_8k_18k : decode= 604.8 tok/s (macro  605.1) | ttft=0.70-1.59s | pp=13981 tok/s
+Saved -> /root/bench_w24/iq_base_16p_greedy_hybrid.json

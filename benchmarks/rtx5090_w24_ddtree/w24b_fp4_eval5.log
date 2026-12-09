@@ -1,0 +1,49 @@
+  Loaded /root/models/nvfp4/qwen4_gpu.q4b: 1097 tensors (23.04 GB) to GPU in 3.14s (7.3 GB/s)
+  Loaded /root/models/nvfp4/dflash2.q4b: 108 tensors (1.05 GB) to GPU in 0.20s (5.3 GB/s)
+  Loaded 128 FP8 PLE shards (20.48 GB) into zero-copy UVA pinned RAM in 8.96s (2.3 GB/s)
+  Engine initialized + CUDA Graphs captured! Context=65536 (FP8 KV: 0.63 GiB, QSA-Top2048, pf_C=4096) | VRAM used: 26.33 / 31.40 GiB (5.07 GiB free)
+
+================ PROMPT [code] (40 tokens) ================
+  [NOSPEC]  256 tokens | 380.2 tok/s | prefill=2974.0 tok/s (ttft=0.013s) | first 24 ids: 1005 42835 20538 6330 25 198 262 4071 37 268 20538 4757 318 20682 81491 8672 8 12250 1406 8570 321 198 262 8978
+  [DFLASH2] 256 tokens | 1236.1 tok/s | avg_accept=5.778 | prefill=2902.7 tok/s (ttft=0.014s) | first 24 ids: 1005 42835 20538 6330 25 198 262 4071 37 268 20538 4757 318 20682 81491 8672 8 12250 1406 8570 321 198 262 8978
+  [HYBRID]  256 tokens | 1238.7 tok/s | avg_accept=5.778 | suffix_hits=0/45 | prefill=2906.3 tok/s (ttft=0.014s) | first 24 ids: 1005 42835 20538 6330 25 198 262 4071 37 268 20538 4757 318 20682 81491 8672 8 12250 1406 8570 321 198 262 8978
+
+================ PROMPT [math] (76 tokens) ================
+  [NOSPEC]  256 tokens | 380.3 tok/s | prefill=4590.2 tok/s (ttft=0.017s) | first 24 ids: 271 9764 725 3060 539 8396 279 6331 13 8771 26791 513 6992 8574 1754 975 383 279 1788 3627 13 3648 8211 6575
+  [DFLASH2] 256 tokens | 892.9 tok/s | avg_accept=4.226 | prefill=4662.3 tok/s (ttft=0.016s) | first 24 ids: 271 9764 725 3060 539 8396 279 6331 13 8771 26791 513 6992 8574 1754 975 383 279 1788 3627 13 3648 8211 6575
+  [HYBRID]  256 tokens | 893.4 tok/s | avg_accept=4.226 | suffix_hits=0/62 | prefill=4655.4 tok/s (ttft=0.016s) | first 24 ids: 271 9764 725 3060 539 8396 279 6331 13 8771 26791 513 6992 8574 1754 975 383 279 1788 3627 13 3648 8211 6575
+
+================ PROMPT [reason] (67 tokens) ================
+  [NOSPEC]  256 tokens | 380.1 tok/s | prefill=4256.2 tok/s (ttft=0.016s) | first 24 ids: 8160 369 264 11346 15673 314 279 11461 1881 32449 5068 8884 579 23683 11361 19 321 26690 11361 23 19251 11 321 3069
+  [DFLASH2] 256 tokens | 670.7 tok/s | avg_accept=3.036 | prefill=4161.3 tok/s (ttft=0.016s) | first 24 ids: 8160 369 264 11346 15673 314 279 11461 1881 32449 5068 8884 579 23683 11361 19 321 26690 11361 23 19251 11 321 3069
+  [HYBRID]  256 tokens | 663.1 tok/s | avg_accept=3.000 | suffix_hits=1/85 | prefill=4162.2 tok/s (ttft=0.016s) | first 24 ids: 8160 369 264 11346 15673 314 279 11461 1881 32449 5068 8884 579 23683 11361 19 321 26690 11361 23 19251 11 321 3069
+
+================ PROMPT [edit] (215 tokens) ================
+  [NOSPEC]  256 tokens | 379.9 tok/s | prefill=4576.5 tok/s (ttft=0.047s) | first 24 ids: 1005 42835 20538 6330 25 198 262 4071 37 268 20538 4757 318 20682 81491 8672 8 364 8978 35195 71483 271 262 687
+  [DFLASH2] 256 tokens | 1474.2 tok/s | avg_accept=7.194 | prefill=9434.9 tok/s (ttft=0.023s) | first 24 ids: 1005 42835 20538 6330 25 198 262 4071 37 268 20538 4757 318 20682 81491 8672 8 364 8978 35195 71483 271 262 687
+  [HYBRID]  256 tokens | 1391.3 tok/s | avg_accept=6.641 | suffix_hits=18/39 | prefill=9432.9 tok/s (ttft=0.023s) | first 24 ids: 1005 42835 20538 6330 25 198 262 4071 37 268 20538 4757 318 20682 81491 8672 8 364 8978 35195 71483 271 262 687
+
+================ PROMPT [json] (210 tokens) ================
+  [NOSPEC]  256 tokens | 379.8 tok/s | prefill=9897.7 tok/s (ttft=0.021s) | first 24 ids: 90 198 220 328 2034 763 328 25719 11819 220 16 20 1253 220 17 20 21 5213 17898 76628 1188 23857 39945 288
+  [DFLASH2] 256 tokens | 1139.3 tok/s | avg_accept=5.489 | prefill=9398.0 tok/s (ttft=0.022s) | first 24 ids: 90 198 220 328 2034 763 328 25719 11819 220 16 20 1253 220 17 20 21 5213 17898 76628 1188 23857 39945 288
+  [HYBRID]  256 tokens | 1198.9 tok/s | avg_accept=5.667 | suffix_hits=6/45 | prefill=9400.8 tok/s (ttft=0.022s) | first 24 ids: 90 198 220 328 2034 763 328 25719 11819 220 16 20 1253 220 17 20 21 5213 17898 76628 1188 23857 39945 288
+
+[code] PARITY (nospec vs dflash2): 256/256 identical  [100.000% BIT-EXACT!]
+[code] PARITY (dflash2 vs hybrid): 256/256 identical  [100.000% BIT-EXACT!]
+  [code] Output preview: 'class FenwickTree:\n    """Fenwick tree (Binary Indexed Tree) supporting point updates and\n    prefix/range sum queries in O(log n) time."""\n\n    def __init__(self, values):\n        n = len(values)\n        self.n = n\n        self.tree = [0] '
+
+[math] PARITY (nospec vs dflash2): 256/256 identical  [100.000% BIT-EXACT!]
+[math] PARITY (dflash2 vs hybrid): 256/256 identical  [100.000% BIT-EXACT!]
+  [math] Output preview: '\n\nLet’s begin by understanding the situation. Two trains are moving toward each other on the same track. One starts earlier than the other. We need to find when and where they meet.\n\nStep 1: Determine how far the first train has traveled by'
+
+[reason] PARITY (nospec vs dflash2): 256/256 identical  [100.000% BIT-EXACT!]
+[reason] PARITY (dflash2 vs hybrid): 256/256 identical  [100.000% BIT-EXACT!]
+  [reason] Output preview: "Here is a detailed explanation of the differences between NVIDIA Blackwell's NVFP4 and MXFP8 formats, and why MoE speculative decoding becomes memory-bandwidth bound.\n\n### 1. NVIDIA Blackwell NVFP4 vs. MXFP8: A Comparison\n\nThe first image i"
+
+[edit] PARITY (nospec vs dflash2): 256/256 identical  [100.000% BIT-EXACT!]
+[edit] PARITY (dflash2 vs hybrid): 256/256 identical  [100.000% BIT-EXACT!]
+  [edit] Output preview: 'class FenwickTree:\n    """Fenwick tree (Binary Indexed Tree) for prefix sums."""\n\n    def __init__(self, n: int) -> None:\n        self.n = n\n        self.tree = [0] * (n + 1)\n\n    def add(self, index: int, delta: int'
+
+[json] PARITY (nospec vs dflash2): 256/256 identical  [100.000% BIT-EXACT!]
+[json] PARITY (dflash2 vs hybrid): 256/256 identical  [100.000% BIT-EXACT!]
+  [json] Output preview: '{\n  "title": "Apple iPhone 15 Pro 256GB Natural Titanium Unlocked Mint w/ Box & USB-C Cable",\n  "brand": "Apple",\n  "category": "Smartphones",\n  "condition": "Mint",\n  "price_usd": 749,\n'

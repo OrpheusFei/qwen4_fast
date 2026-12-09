@@ -1852,15 +1852,24 @@ __global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup(
     const int64_t* __restrict__ offsets,       // [16]
     const int64_t* __restrict__ vocab_sizes,   // [16]
     const block_iq4_nl* __restrict__ ple_tbl,  // [160003584, 4] in zero-copy UVA pinned RAM!
-    __nv_bfloat16* __restrict__ ple_emb_out    // [B, 2048]
+    __nv_bfloat16* __restrict__ ple_emb_out,   // [B, 2048]
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
 ) {
     int b = blockIdx.x;
     int h = blockIdx.y; // 0..15 (0..7 = 2-gram, 8..15 = 3-gram)
     int d = threadIdx.x; // 0..127
 
     int64_t t0 = token_ids[b];
-    int64_t t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
-    int64_t t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+    int64_t t1, t2;
+    if (tree_spec != nullptr && !tree_spec->is_linear) {
+        int p0 = (int)tree_spec->ple_prev[b][0];
+        int p1 = (int)tree_spec->ple_prev[b][1];
+        t2 = (p0 >= 0) ? token_ids[p0] : prev_toks[2 + p0];
+        t1 = (p1 >= 0) ? token_ids[p1] : prev_toks[2 + p1];
+    } else {
+        t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
+        t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+    }
     if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
 
     int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
@@ -1895,10 +1904,12 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
     const int8_t* __restrict__ idx_k_grp,    // [max_groups, 128] INT8
     const float* __restrict__ idx_k_grp_sc,  // [max_groups] FP32
     float* __restrict__ scores_out,          // [B_TOK, scores_stride]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride, int active_B,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
 ) {
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
-    int n_groups = (base_pos + active_B) >> 2;
+    const bool do_tree = (tree_spec != nullptr && !tree_spec->is_linear);
+    int n_groups = do_tree ? (base_pos >> 2) : ((base_pos + active_B) >> 2);
     if (n_groups <= 0) return;
     constexpr int M_TILES = (B_TOK <= 4) ? 1 : 2;
     int wid  = threadIdx.x >> 5;
@@ -1973,8 +1984,8 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
             if ((gid & 3) == 0) {
                 int tok0 = mt * 4 + (gid >> 2);
                 int tok1 = tok0 + 2;
-                int max_g0 = (base_pos + tok0 + 1) >> 2; // complete groups before tok0
-                int max_g1 = (base_pos + tok1 + 1) >> 2;
+                int max_g0 = do_tree ? n_groups : ((base_pos + tok0 + 1) >> 2);
+                int max_g1 = do_tree ? n_groups : ((base_pos + tok1 + 1) >> 2);
                 if (tok0 < active_B) {
                     if (col0 < n_groups) scores_out[(size_t)tok0 * scores_stride + col0] = (col0 < max_g0) ? f0 : -1e30f;
                     if (col1 < n_groups) scores_out[(size_t)tok0 * scores_stride + col1] = (col1 < max_g0) ? f1 : -1e30f;
@@ -1988,6 +1999,47 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
     }
 }
 
+// Wave 24D: Score the 0..2 speculative Group-4 indexer keys completed inside an 8-node tree!
+// Grid: dim3(8, 2), Block: (128 = 4 warps = 4 idx_q heads, 32 lanes x 4 int8 = 128 dims!)
+__global__ void __launch_bounds__(128) k_qsa_idx_score_spec_tail_iq(
+    const int8_t* __restrict__ idx_q_s8,       // [8, 4, 128]
+    const float* __restrict__ idx_q_sc,        // [8, 4]
+    const int8_t* __restrict__ idx_spec_k_s8,  // [8, 128]
+    const float* __restrict__ idx_spec_k_sc,   // [8]
+    float* __restrict__ scores_out,            // [8, scores_stride]
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride,
+    const TreeSpecIQ* __restrict__ tree_spec
+) {
+    if (tree_spec == nullptr || tree_spec->is_linear) return;
+    int b  = blockIdx.x;
+    int gi = blockIdx.y; // 0 or 1
+    int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
+    int g_base   = base_pos >> 2;
+    int valid_g  = (base_pos + (int)tree_spec->depth[b] + 1) >> 2;
+    int g        = g_base + gi;
+    if (g >= valid_g) return;
+
+    int d_end  = ((g << 2) + 3) - base_pos;
+    int k_node = (int)tree_spec->anc[b][d_end];
+    int ih     = threadIdx.x >> 5;
+    int lane   = threadIdx.x & 31;
+
+    int q4 = reinterpret_cast<const int*>(idx_q_s8 + ((size_t)b * 4 + ih) * 128)[lane];
+    int k4 = reinterpret_cast<const int*>(idx_spec_k_s8 + (size_t)k_node * 128)[lane];
+    int dp = __dp4a(q4, k4, 0);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) dp += __shfl_xor_sync(0xFFFFFFFFu, dp, off);
+
+    __shared__ float sh[4];
+    if (lane == 0) {
+        sh[ih] = fmaxf(0.0f, (float)dp * idx_q_sc[(size_t)b * 4 + ih] * idx_spec_k_sc[k_node]);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        scores_out[(size_t)b * scores_stride + g] = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+    }
+}
+
 // ============================================================================
 // 8. Exact QSA Top-512 Groups (= 2,048 KV tokens) Fast Histogram Selector!
 //    Wave 22b: zero-bin skip, 256 bins -> selects 512 group IDs in <0.05 ms!
@@ -1996,13 +2048,16 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
 __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     const float* __restrict__ scores, // [B, scores_stride]
     int* __restrict__ topk_grp,       // [B, 512]
-    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride
+    const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
 ) {
     constexpr int GRP_BUDGET = 512;
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
     int b = blockIdx.x;
     int tid = threadIdx.x;
-    int valid_g = (base_pos + b + 1) >> 2;
+    int valid_g = (tree_spec != nullptr && !tree_spec->is_linear)
+                  ? ((base_pos + (int)tree_spec->depth[b] + 1) >> 2)
+                  : ((base_pos + b + 1) >> 2);
     const float* sc = scores + (size_t)b * scores_stride;
     int* dst = topk_grp + (size_t)b * GRP_BUDGET;
 
@@ -2137,13 +2192,18 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     int8_t* __restrict__ idx_k_grp_cache,        // [max_groups, 128] INT8
     float* __restrict__ idx_k_grp_sc_cache,      // [max_groups] FP32
     __nv_bfloat16* __restrict__ idx_k_raw_saved, // [B, 128] (nullable)
-    const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode
+    const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr,
+    int8_t* __restrict__ idx_spec_k_s8 = nullptr,
+    float* __restrict__ idx_spec_k_sc = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
     int d = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
-    int pos = base_pos + b;
+    const bool do_tree = (tree_spec != nullptr && !tree_spec->is_linear);
+    int store_pos = base_pos + b;
+    int pos = do_tree ? (base_pos + (int)tree_spec->depth[b]) : store_pos;
 
     if (y < 16) {
         const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
@@ -2194,7 +2254,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             rope_sincos_f64((double)pos * c_rope_inv_freq_64[pair], sn, cs);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
-        size_t base_k = (size_t)pos * 2 + kh;
+        size_t base_k = (size_t)store_pos * 2 + kh;
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(k_cache)[base_k * 256 + d] = __float2bfloat16(x);
         } else if (kv_mode == 1) {
@@ -2217,7 +2277,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     } else if (y < 20) {
         int vh = y - 18;
         float x = __bfloat162float(v_raw[((size_t)b * 2 + vh) * 256 + d]);
-        size_t base_v = (size_t)pos * 2 + vh;
+        size_t base_v = (size_t)store_pos * 2 + vh;
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(v_cache)[base_v * 256 + d] = __float2bfloat16(x);
         } else if (kv_mode == 1) {
@@ -2288,8 +2348,13 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int p = pos0 + j;
-                __nv_bfloat16 kv = (p < base_pos) ? idx_tail[(size_t)j * 128 + d]
-                                                  : idx_qk[(size_t)(p - base_pos) * 640 + 512 + d];
+                __nv_bfloat16 kv;
+                if (p < base_pos) {
+                    kv = idx_tail[(size_t)j * 128 + d];
+                } else {
+                    int src_b = do_tree ? (int)tree_spec->anc[b][p - base_pos] : (p - base_pos);
+                    kv = idx_qk[(size_t)src_b * 640 + 512 + d];
+                }
                 sum += __bfloat162float(kv);
             }
             km = __bfloat162float(__float2bfloat16(sum * 0.25f));
@@ -2319,8 +2384,154 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
             float sc = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
             int q = max(-127, min(127, __float2int_rn(x / sc)));
-            idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
-            if (d == 0) idx_k_grp_sc_cache[g] = sc;
+            if (do_tree && idx_spec_k_s8 != nullptr) {
+                idx_spec_k_s8[(size_t)b * 128 + d] = (int8_t)q;
+                if (d == 0) idx_spec_k_sc[b] = sc;
+            } else {
+                idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
+                if (d == 0) idx_k_grp_sc_cache[g] = sc;
+            }
+        }
+    }
+}
+
+// Wave 24D: All-10-Layer QSA KV Cache Compact Commit along DFS commit_path[0..commit_n-1] (in-place safe!)
+// Grid: dim3(NUM_QSA_LAYERS, 2), Block: (256)
+template<int KV_MODE>
+__global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
+    void* const* __restrict__ k_caches,
+    void* const* __restrict__ v_caches,
+    half* const* __restrict__ k_scales,
+    half* const* __restrict__ v_scales,
+    const int* __restrict__ d_base_pos, int base_pos_imm,
+    const int8_t* __restrict__ commit_path, int commit_n
+) {
+    if (commit_path == nullptr || commit_n <= 1) return;
+    int qi = blockIdx.x;
+    int kh = blockIdx.y;
+    int d  = threadIdx.x;
+    int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+
+    void* kc = k_caches[qi];
+    void* vc = v_caches[qi];
+    half* ks = (KV_MODE != 0) ? k_scales[qi] : nullptr;
+    half* vs = (KV_MODE != 0) ? v_scales[qi] : nullptr;
+
+    for (int m = 1; m < commit_n; ++m) {
+        int src_b = (int)commit_path[m];
+        if (src_b == m) continue;
+        size_t s_row = (size_t)(base_pos + src_b) * 2 + kh;
+        size_t d_row = (size_t)(base_pos + m)     * 2 + kh;
+        if constexpr (KV_MODE == 0) {
+            reinterpret_cast<__nv_bfloat16*>(kc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(kc)[s_row * 256 + d];
+            reinterpret_cast<__nv_bfloat16*>(vc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(vc)[s_row * 256 + d];
+        } else if constexpr (KV_MODE == 1) {
+            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
+            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
+            if (d < 8) {
+                ks[d_row * 8 + d] = ks[s_row * 8 + d];
+                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+            }
+        } else {
+            if (d < 128) {
+                reinterpret_cast<uint8_t*>(kc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(kc)[s_row * 128 + d];
+                reinterpret_cast<uint8_t*>(vc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(vc)[s_row * 128 + d];
+            }
+            if (d < 8) {
+                ks[d_row * 8 + d] = ks[s_row * 8 + d];
+                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+            }
+        }
+    }
+}
+
+// Wave 24D: All-10-Layer QSA Indexer Group-4 Commit + Tail Commit along commit_path (1 launch!)
+// Grid: (NUM_QSA_LAYERS), Block: (128)
+__global__ void __launch_bounds__(128) k_qsa_idx_commit_tree_iq(
+    __nv_bfloat16* const* __restrict__ idx_tails,     // [10] -> [3, 128]
+    const __nv_bfloat16* const* __restrict__ idx_raws,// [10] -> [max_T, 128]
+    int8_t* const* __restrict__ idx_k_grps,           // [10] -> [max_groups, 128]
+    float* const* __restrict__ idx_k_scs,             // [10] -> [max_groups]
+    const float* const* __restrict__ idx_kn_ws,       // [10] -> [128]
+    const int* __restrict__ d_base_pos, int base_pos_imm,
+    int commit_n, const int8_t* __restrict__ commit_path
+) {
+    int qi = blockIdx.x;
+    int d  = threadIdx.x; // 0..127
+    int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+
+    __nv_bfloat16* idx_tail = idx_tails[qi];
+    const __nv_bfloat16* idx_raw = idx_raws[qi];
+    int8_t* idx_k_grp = idx_k_grps[qi];
+    float*  idx_k_sc  = idx_k_scs[qi];
+    const float* idx_kn_w = idx_kn_ws[qi];
+
+    __nv_bfloat16 old_tail[3];
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) old_tail[j] = idx_tail[(size_t)j * 128 + d];
+
+    // Commit any completed Group-4 indexer keys along accepted path when tree verify was used!
+    if (commit_path != nullptr) {
+        __shared__ float sm[4];
+        __shared__ float s_buf[128];
+        for (int m = 0; m < commit_n; ++m) {
+            int p = base_pos + m;
+            if ((p & 3) != 3) continue; // uniform across CTA!
+            int g = p >> 2;
+            int pos0 = g << 2;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int pj = pos0 + j;
+                __nv_bfloat16 kv = (pj < base_pos) ? old_tail[j]
+                                                   : idx_raw[(size_t)commit_path[pj - base_pos] * 128 + d];
+                sum += __bfloat162float(kv);
+            }
+            float km = __bfloat162float(__float2bfloat16(sum * 0.25f));
+            float sq = warp_reduce_sum(km * km);
+            if ((d & 31) == 0) sm[d >> 5] = sq;
+            __syncthreads();
+            if (d < 4) {
+                float s = sm[d];
+                s += __shfl_xor_sync(0xFu, s, 2); s += __shfl_xor_sync(0xFu, s, 1);
+                if (d == 0) sm[0] = rsqrtf(s * (1.0f / 128.0f) + RMS_NORM_EPS);
+            }
+            __syncthreads();
+            float x = __bfloat162float(__float2bfloat16(km * sm[0] * idx_kn_w[d]));
+            s_buf[d] = x;
+            __syncthreads();
+            if (d < ATTN_ROPE_DIM) {
+                int pair = d & 31;
+                float sn, cs;
+                rope_sincos_f64((double)pos0 * c_rope_inv_freq_64[pair], sn, cs);
+                x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
+            }
+            float wm = warp_reduce_max(fabsf(x));
+            if ((d & 31) == 0) sm[d >> 5] = wm;
+            __syncthreads();
+            float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+            float sc = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
+            int q = max(-127, min(127, __float2int_rn(x / sc)));
+            idx_k_grp[(size_t)g * 128 + d] = (int8_t)q;
+            if (d == 0) idx_k_sc[g] = sc;
+            __syncthreads();
+        }
+    }
+
+    int new_len = base_pos + commit_n;
+    int tail_len = new_len & 3;
+    int tail_start = new_len - tail_len;
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        int pj = tail_start + j;
+        if (j < tail_len) {
+            if (pj < base_pos) idx_tail[(size_t)j * 128 + d] = old_tail[j];
+            else {
+                int slot = (commit_path != nullptr) ? (int)commit_path[pj - base_pos] : (pj - base_pos);
+                idx_tail[(size_t)j * 128 + d] = idx_raw[(size_t)slot * 128 + d];
+            }
+        } else {
+            idx_tail[(size_t)j * 128 + d] = __float2bfloat16(0.0f);
         }
     }
 }
@@ -2353,19 +2564,23 @@ __global__ void __launch_bounds__(128) k_qsa_idx_tail_commit(
     for (int j = 0; j < 3; ++j) idx_tail[(size_t)j * 128 + d] = tmp[j];
 }
 
-// Shift PLE prev_toks[2] by commit_n tokens from token_ids[0..commit_n-1]
+// Shift PLE prev_toks[2] by commit_n tokens from token_ids (linear or DFS commit_path!)
 __global__ void __launch_bounds__(32) k_ple_prev_commit_iq(
     int64_t* __restrict__ prev_toks,       // [2]
     const int64_t* __restrict__ token_ids, // [B]
-    int commit_n
+    int commit_n,
+    const int8_t* __restrict__ commit_path = nullptr
 ) {
     if (threadIdx.x == 0 && commit_n > 0) {
         if (commit_n >= 2) {
-            prev_toks[0] = token_ids[commit_n - 2];
-            prev_toks[1] = token_ids[commit_n - 1];
+            int i0 = (commit_path != nullptr) ? (int)commit_path[commit_n - 2] : (commit_n - 2);
+            int i1 = (commit_path != nullptr) ? (int)commit_path[commit_n - 1] : (commit_n - 1);
+            prev_toks[0] = token_ids[i0];
+            prev_toks[1] = token_ids[i1];
         } else {
+            int i0 = (commit_path != nullptr) ? (int)commit_path[0] : 0;
             prev_toks[0] = prev_toks[1];
-            prev_toks[1] = token_ids[0];
+            prev_toks[1] = token_ids[i0];
         }
     }
 }
@@ -2746,8 +2961,9 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_iq(
 }
 
 // High-Occupancy Transposed GDN Recurrent v2 (Grid (32, 16), Block (128), S[8] regs/thread, 0 spills!)
-// Supports exact state_backup + commit_n for 0-diff DFlash2 rollback!
-__global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
+// Wave 24D: TREE_MODE=true adds 12 KB SMEM branch-snapshot buffer for 0-ULP Lattice-DDTree verify!
+template<bool TREE_MODE = false>
+__global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
     const __nv_bfloat16* __restrict__ qkvz,  // [B, 12288] (0..8191 post-conv QKV)
     const float* __restrict__ ba_raw,        // [B, 64] F32 (0..31=beta, 32..63=alpha)
     const float* __restrict__ ssm_a,         // [32] F32 (-exp(A_log))
@@ -2756,7 +2972,8 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
     float* __restrict__ state_out,           // [32, V=128, K=128] F32 (may alias state_in)
     float* __restrict__ state_backup,        // optional snapshot of state_in (nullable)
     __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] (nullable during rollback replay!)
-    int B
+    int B,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
 ) {
     const int vh      = blockIdx.x;
     const int vtile   = blockIdx.y;
@@ -2787,6 +3004,7 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
 
     __shared__ float s_q[8][128], s_k[8][128], s_v[8][8];
     __shared__ float s_beta[8], s_decay[8];
+    alignas(16) __shared__ float s_branch_S[TREE_MODE ? 3 : 1][TREE_MODE ? 8 : 1][TREE_MODE ? 128 : 1];
 
     // Unified 8-token chunked vectorized preload & L2-Norm: 100% 0-DIFF bit-identical across ALL B=1..128!
     const int wid = tid >> 5, lane = tid & 31;
@@ -2822,8 +3040,21 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
         }
         __syncthreads();
 
+        const bool do_tree = (TREE_MODE && b0 == 0 && tree_spec != nullptr && !tree_spec->is_linear);
         for (int bi = 0; bi < chunk; ++bi) {
             const int b = b0 + bi;
+            if constexpr (TREE_MODE) {
+                if (do_tree && bi > 0) {
+                    int par = (int)tree_spec->parent[bi];
+                    if (par != bi - 1) {
+                        int bs = (int)tree_spec->branch_slot[par];
+                        float4 r0 = reinterpret_cast<const float4*>(s_branch_S[bs][v_local] + k0)[0];
+                        float4 r1 = reinterpret_cast<const float4*>(s_branch_S[bs][v_local] + k0)[1];
+                        S[0]=r0.x; S[1]=r0.y; S[2]=r0.z; S[3]=r0.w;
+                        S[4]=r1.x; S[5]=r1.y; S[6]=r1.z; S[7]=r1.w;
+                    }
+                }
+            }
             float4 kf0 = reinterpret_cast<const float4*>(s_k[bi] + k0)[0];
             float4 kf1 = reinterpret_cast<const float4*>(s_k[bi] + k0)[1];
             float4 qf0 = reinterpret_cast<const float4*>(s_q[bi] + k0)[0];
@@ -2857,6 +3088,15 @@ __global__ void __launch_bounds__(128) k_gdn_recurrence_iq(
 
             if (k_lane == 0 && out_bf16 != nullptr) {
                 out_bf16[(size_t)b * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+            }
+            if constexpr (TREE_MODE) {
+                if (do_tree) {
+                    int bs = (int)tree_spec->branch_slot[bi];
+                    if (bs >= 0) {
+                        reinterpret_cast<float4*>(s_branch_S[bs][v_local] + k0)[0] = make_float4(S[0], S[1], S[2], S[3]);
+                        reinterpret_cast<float4*>(s_branch_S[bs][v_local] + k0)[1] = make_float4(S[4], S[5], S[6], S[7]);
+                    }
+                }
             }
         }
     }
@@ -2988,7 +3228,7 @@ __global__ void __launch_bounds__(256) k_ple_gate_streams_iq(
 }
 
 // PLE Step B: Exact dilated causal conv1d (k=4, d=3, state_len=9) + SiLU + add to hyper_io!
-// Handles arbitrary prefill chunk B cleanly (loops in chunks or sliding 9-slot register window!)
+// Handles arbitrary prefill chunk B cleanly + Wave 24D tree verify & commit_path (STACK: 0!)
 // Grid: (32), Block: (256)
 __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     __nv_bfloat16* __restrict__ hyper_io,           // [B, 8192] (nullptr on commit-only rollback!)
@@ -2996,7 +3236,9 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     const __nv_bfloat16* __restrict__ gv_normed,    // [B, 8192]
     const __nv_bfloat16* __restrict__ conv_w,       // [8192, 4] BF16
     __nv_bfloat16* __restrict__ conv_state,         // [9, 8192] BF16
-    int B, int commit_n
+    int B, int commit_n,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr,
+    const int8_t* __restrict__ commit_path = nullptr
 ) {
     int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= HC_DIM) return;
@@ -3004,6 +3246,25 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     float w1 = __bfloat162float(conv_w[c * 4 + 1]);
     float w2 = __bfloat162float(conv_w[c * 4 + 2]);
     float w3 = __bfloat162float(conv_w[c * 4 + 3]);
+
+    __shared__ float s_hist[17][256];
+    if (tree_spec != nullptr && !tree_spec->is_linear && hyper_io != nullptr && B <= 8) {
+        int tid = threadIdx.x;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) s_hist[k][tid] = __bfloat162float(conv_state[(size_t)k * HC_DIM + c]);
+        for (int b = 0; b < B; ++b) s_hist[9 + b][tid] = __bfloat162float(gv_normed[(size_t)b * HC_DIM + c]);
+        for (int b = 0; b < B; ++b) {
+            float t9 = s_hist[9 + (int)tree_spec->ple_anc[b][0]][tid];
+            float t6 = s_hist[9 + (int)tree_spec->ple_anc[b][1]][tid];
+            float t3 = s_hist[9 + (int)tree_spec->ple_anc[b][2]][tid];
+            float x  = s_hist[9 + b][tid];
+            float acc = fmaf(w0, t9, fmaf(w1, t6, fmaf(w2, t3, w3 * x)));
+            float gv = __bfloat162float(gated_val[(size_t)b * HC_DIM + c]);
+            float h  = __bfloat162float(hyper_io[(size_t)b * HC_DIM + c]);
+            hyper_io[(size_t)b * HC_DIM + c] = __float2bfloat16(h + gv + silu_f32(acc));
+        }
+        return;
+    }
 
     // Zero-stack register shift window (STACK: 0!)
     float r0 = __bfloat162float(conv_state[0 * HC_DIM + c]);
@@ -3018,7 +3279,8 @@ __global__ void __launch_bounds__(256) k_ple_dilated_conv_add_iq(
     float s0=r0, s1=r1, s2=r2, s3=r3, s4=r4, s5=r5, s6=r6, s7=r7, s8=r8;
 
     for (int b = 0; b < B; ++b) {
-        float x = __bfloat162float(gv_normed[(size_t)b * HC_DIM + c]);
+        int src_b = (commit_path != nullptr) ? (int)commit_path[b] : b;
+        float x = __bfloat162float(gv_normed[(size_t)src_b * HC_DIM + c]);
         if (hyper_io != nullptr) {
             float acc = fmaf(w0, r0, fmaf(w1, r3, fmaf(w2, r6, w3 * x)));
             float gv = __bfloat162float(gated_val[(size_t)b * HC_DIM + c]);
@@ -3930,6 +4192,357 @@ __global__ void __launch_bounds__(512) k_df_selector_greedy_iq(
     }
     if (tid == 0 && out_verify_len != nullptr) {
         out_verify_len[0] = s_stop_len;
+    }
+}
+
+// Wave 24D: Fill linear chain TreeSpecIQ on device
+__device__ __forceinline__ void fill_linear_tree_spec_iq_dev(TreeSpecIQ* out_tree) {
+    out_tree->is_linear = 1;
+    out_tree->n_leaves  = 1;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) out_tree->_pad[i] = 0;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        out_tree->parent[b]      = (int8_t)(b - 1);
+        out_tree->depth[b]       = (int8_t)b;
+        out_tree->branch_slot[b] = (int8_t)-1;
+        out_tree->mask[b]        = (uint16_t)((1u << (b + 1)) - 1u);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) out_tree->anc[b][k] = (k <= b) ? (int8_t)k : (int8_t)0;
+        out_tree->ple_prev[b][0] = (int8_t)(b - 2);
+        out_tree->ple_prev[b][1] = (int8_t)(b - 1);
+        out_tree->gdn_anc[b][0]  = (int8_t)(b - 3);
+        out_tree->gdn_anc[b][1]  = (int8_t)(b - 2);
+        out_tree->gdn_anc[b][2]  = (int8_t)(b - 1);
+        out_tree->ple_anc[b][0]  = (int8_t)(b - 9);
+        out_tree->ple_anc[b][1]  = (int8_t)(b - 6);
+        out_tree->ple_anc[b][2]  = (int8_t)(b - 3);
+        out_tree->leaf_id[b]     = (b == 0) ? (int8_t)7 : (int8_t)0;
+        out_tree->node_leaf[b]   = 0;
+    }
+}
+
+__global__ void __launch_bounds__(32) k_set_linear_tree_spec_iq(TreeSpecIQ* __restrict__ out_tree) {
+    if (threadIdx.x == 0 && out_tree != nullptr) fill_linear_tree_spec_iq_dev(out_tree);
+}
+
+// Wave 24D: Warp-Parallel Suffix-Grafted Lattice-DDTree Selector (512 threads, STACK: 0!)
+// Supports full B=8 Mega-Graph (stop_p <= 0) OR adaptive T in {4,6,8} tree for 8-12 GB hybrid_offload!
+// Grid: (1), Block: (512)
+__global__ void __launch_bounds__(512) k_df_selector_tree_iq(
+    const int64_t* __restrict__ anchor_tok_ptr, // [1]
+    const int64_t* __restrict__ cand_ids,       // [7, 16]
+    const float* __restrict__ unary_logits,     // [7, 16]
+    const __nv_bfloat16* __restrict__ h_proj,   // [7, 256]
+    const __nv_bfloat16* __restrict__ pred_cb,  // [248320, 256] (zero-copy UVA)
+    const __nv_bfloat16* __restrict__ succ_cb,  // [248320, 256] (zero-copy UVA)
+    int64_t* __restrict__ out_block,            // [8] DFS-ordered tree tokens
+    TreeSpecIQ* __restrict__ out_tree,          // [1] DFS-ordered TreeSpecIQ
+    const float* __restrict__ d_tree_temp,      // [1] <= 0.0f => exact linear greedy!
+    float depth_decay,
+    int max_width,
+    const SuffixHintIQ* __restrict__ suf_hint = nullptr,
+    int* __restrict__ out_verify_len = nullptr,
+    float tree_stop_p = 0.0f
+) {
+    const int tid  = threadIdx.x; // 0..511
+    const int c    = tid >> 5;    // 0..15 (1 warp per candidate)
+    const int lane = tid & 31;    // 0..31 -> 8 dims via uint4
+
+    alignas(16) __shared__ float   s_hproj[7][256];
+    alignas(16) __shared__ float   s_ph[256];
+    __shared__ float   s_scores[16];
+    __shared__ float   s_cand_prob[8][16];
+    __shared__ uint8_t s_cand_used[8][16];
+    __shared__ int64_t s_raw_tok[8];
+    __shared__ int8_t  s_raw_par[8];
+    __shared__ int8_t  s_raw_dep[8];
+    __shared__ int8_t  s_raw_nch[8];
+    __shared__ float   s_raw_prob[8];
+    __shared__ int     s_expand_u;
+    __shared__ int     s_n_nodes;
+    __shared__ int     s_ch[8][8];
+    __shared__ int     s_ch_cnt[8];
+    __shared__ int     s_stk[8];
+    __shared__ int     s_dfs_to_raw[8];
+    __shared__ int     s_raw_to_dfs[8];
+    __shared__ float   s_wbest_p[4];
+    __shared__ int     s_wbest_i[4];
+    __shared__ int8_t  s_raw_on_suf[8];
+    __shared__ int8_t  s_suf_slot[8];
+    __shared__ int8_t  s_suf_inj[8];
+    __shared__ int     s_suf_ml;
+
+    const float tree_temp = (d_tree_temp != nullptr) ? d_tree_temp[0] : 0.0f;
+
+    if (tree_temp <= 0.0f || max_width <= 1) {
+        if (tid == 0) {
+            int64_t anc = anchor_tok_ptr[0];
+            s_raw_tok[0] = anc;
+            out_block[0] = anc;
+            if (out_tree != nullptr) fill_linear_tree_spec_iq_dev(out_tree);
+            if (out_verify_len != nullptr) out_verify_len[0] = 8;
+        }
+        __syncthreads();
+        for (int s = 0; s < 7; ++s) {
+            int64_t pid = s_raw_tok[s];
+            if (tid < 256) {
+                s_ph[tid] = __bfloat162float(pred_cb[(size_t)pid * 256 + tid])
+                          * __bfloat162float(h_proj[(size_t)s * 256 + tid]);
+            }
+            __syncthreads();
+            int64_t cid = cand_ids[s * 16 + c];
+            uint4 kv = reinterpret_cast<const uint4*>(succ_cb + (size_t)cid * 256)[lane];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            float4 ph0 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 0];
+            float4 ph1 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 1];
+            float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
+            float2 k2 = __bfloat1622float2(kp[2]), k3 = __bfloat1622float2(kp[3]);
+            float dot = fmaf(ph0.x, k0.x, fmaf(ph0.y, k0.y, fmaf(ph0.z, k1.x, fmaf(ph0.w, k1.y,
+                        fmaf(ph1.x, k2.x, fmaf(ph1.y, k2.y, fmaf(ph1.z, k3.x, ph1.w * k3.y)))))));
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) s_scores[c] = unary_logits[s * 16 + c] + dot;
+            __syncthreads();
+            if (tid == 0) {
+                int best_c = 0; float best_sc = s_scores[0];
+                #pragma unroll
+                for (int k = 1; k < 16; ++k) if (s_scores[k] > best_sc) { best_sc = s_scores[k]; best_c = k; }
+                int64_t chosen = cand_ids[s * 16 + best_c];
+                out_block[1 + s] = chosen;
+                s_raw_tok[1 + s] = chosen;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    for (int i = tid; i < 7 * 256; i += 512) {
+        s_hproj[i >> 8][i & 255] = __bfloat162float(h_proj[i]);
+    }
+    if (tid == 0) {
+        s_raw_tok[0]    = anchor_tok_ptr[0];
+        s_raw_par[0]    = (int8_t)-1;
+        s_raw_dep[0]    = (int8_t)0;
+        s_raw_nch[0]    = (int8_t)0;
+        s_raw_prob[0]   = 1.0f;
+        s_expand_u      = 0;
+        s_n_nodes       = 1;
+        int ml          = (suf_hint != nullptr) ? suf_hint->match_len : 0;
+        s_suf_ml        = (ml >= 6) ? ml : 0;
+        s_raw_on_suf[0] = (s_suf_ml >= 6) ? (int8_t)1 : (int8_t)0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) { s_suf_slot[i] = (int8_t)-1; s_suf_inj[i] = 0; }
+    }
+    __syncthreads();
+
+    const int mw = min(16, max(1, max_width));
+    const float inv_t = 1.0f / tree_temp;
+
+    for (int step = 0; step < 7; ++step) {
+        int u = s_expand_u;
+        if (u >= 0) {
+            int s = (int)s_raw_dep[u];
+            int64_t pid = s_raw_tok[u];
+            if (tid < 256) {
+                s_ph[tid] = __bfloat162float(pred_cb[(size_t)pid * 256 + tid]) * s_hproj[s][tid];
+            }
+            __syncthreads();
+
+            int64_t cid = cand_ids[s * 16 + c];
+            uint4 kv = reinterpret_cast<const uint4*>(succ_cb + (size_t)cid * 256)[lane];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            float4 ph0 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 0];
+            float4 ph1 = reinterpret_cast<const float4*>(s_ph)[lane * 2 + 1];
+            float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
+            float2 k2 = __bfloat1622float2(kp[2]), k3 = __bfloat1622float2(kp[3]);
+            float dot = fmaf(ph0.x, k0.x, fmaf(ph0.y, k0.y, fmaf(ph0.z, k1.x, fmaf(ph0.w, k1.y,
+                        fmaf(ph1.x, k2.x, fmaf(ph1.y, k2.y, fmaf(ph1.z, k3.x, ph1.w * k3.y)))))));
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) s_scores[c] = unary_logits[s * 16 + c] + dot;
+            __syncthreads();
+
+            const bool on_suf = (s_raw_on_suf[u] != 0) && (s_suf_ml >= 6);
+            if (on_suf && tid == 0) {
+                int64_t st = suf_hint->tok[s];
+                int hit = -1;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    if (cand_ids[s * 16 + k] == st) { hit = k; break; }
+                }
+                if (hit >= 0) {
+                    s_scores[hit] += 0.35f * (float)(s_suf_ml - 5);
+                    s_suf_slot[u] = (int8_t)hit;
+                    s_suf_inj[u]  = 0;
+                } else {
+                    int kmin = 0; float vmin = s_scores[0];
+                    #pragma unroll
+                    for (int k = 1; k < 16; ++k) {
+                        if (s_scores[k] < vmin) { vmin = s_scores[k]; kmin = k; }
+                    }
+                    s_suf_slot[u] = (int8_t)kmin;
+                    s_suf_inj[u]  = 1;
+                }
+            }
+            __syncthreads();
+
+            if (tid < 16) {
+                float sc = s_scores[tid];
+                float mx = sc;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFu, mx, off));
+                float e = __expf((sc - mx) * inv_t);
+                float sum_e = e;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) sum_e += __shfl_xor_sync(0xFFFFu, sum_e, off);
+                float prob = e * ((s_raw_prob[u] * depth_decay) / fmaxf(sum_e, 1e-30f));
+                if (on_suf && s_suf_inj[u] && tid == (int)s_suf_slot[u]) {
+                    float p_cond = (u == 0) ? fminf(0.50f, 0.08f * (float)(s_suf_ml - 4)) : 0.80f;
+                    prob = s_raw_prob[u] * p_cond;
+                }
+                s_cand_prob[u][tid] = prob;
+                s_cand_used[u][tid] = 0;
+            }
+            __syncthreads();
+        }
+        if (tid < 128) {
+            int ui = tid >> 4;
+            int k  = tid & 15;
+            float p = (ui <= step && s_raw_dep[ui] < 7 && s_raw_nch[ui] < mw && !s_cand_used[ui][k])
+                      ? s_cand_prob[ui][k] : -1.0f;
+            int idx = tid;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float op = __shfl_down_sync(0xFFFFFFFFu, p, off);
+                int   oi = __shfl_down_sync(0xFFFFFFFFu, idx, off);
+                if (op > p || (op == p && oi < idx)) { p = op; idx = oi; }
+            }
+            if (lane == 0) { s_wbest_p[c] = p; s_wbest_i[c] = idx; }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float best_p = s_wbest_p[0];
+            int best_idx = s_wbest_i[0];
+            #pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (s_wbest_p[w] > best_p || (s_wbest_p[w] == best_p && s_wbest_i[w] < best_idx)) {
+                    best_p = s_wbest_p[w]; best_idx = s_wbest_i[w];
+                }
+            }
+            int v = step + 1;
+            // Adaptive PCIe-saving early-stop on 8-12 GB hybrid_offload (T in {4, 6, 8})!
+            if (tree_stop_p > 0.0f && ((v == 4 && best_p < tree_stop_p) || (v == 6 && best_p < tree_stop_p * 0.85f))) {
+                s_n_nodes = v;
+            } else {
+                int best_u = best_idx >> 4;
+                int best_c = best_idx & 15;
+                int s_par = (int)s_raw_dep[best_u];
+                s_cand_used[best_u][best_c] = 1;
+                s_raw_nch[best_u]++;
+                const bool picked_suf = (s_raw_on_suf[best_u] != 0) && (best_c == (int)s_suf_slot[best_u]);
+                s_raw_tok[v]    = (picked_suf && s_suf_inj[best_u]) ? suf_hint->tok[s_par] : cand_ids[s_par * 16 + best_c];
+                s_raw_par[v]    = (int8_t)best_u;
+                s_raw_dep[v]    = (int8_t)(s_par + 1);
+                s_raw_nch[v]    = (int8_t)0;
+                s_raw_prob[v]   = best_p;
+                s_raw_on_suf[v] = picked_suf ? (int8_t)1 : (int8_t)0;
+                s_expand_u      = (s_raw_dep[v] < 7 && step < 6) ? v : -1;
+                s_n_nodes       = v + 1;
+            }
+        }
+        __syncthreads();
+        if (s_n_nodes <= step + 1) break;
+    }
+
+    if (tid == 0) {
+        int nn = s_n_nodes;
+        if (out_verify_len != nullptr) out_verify_len[0] = nn;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) s_ch_cnt[i] = 0;
+        for (int r = 1; r < nn; ++r) {
+            int p = (int)s_raw_par[r];
+            s_ch[p][s_ch_cnt[p]++] = r;
+        }
+        int top = 0, n_dfs = 0;
+        s_stk[top++] = 0;
+        while (top > 0) {
+            int r = s_stk[--top];
+            s_raw_to_dfs[r] = n_dfs;
+            s_dfs_to_raw[n_dfs] = r;
+            n_dfs++;
+            for (int i = s_ch_cnt[r] - 1; i >= 0; --i) s_stk[top++] = s_ch[r][i];
+        }
+        int next_bslot = 0, is_lin = 1;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) out_tree->_pad[i] = 0;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            out_tree->leaf_id[b]   = 0;
+            out_tree->node_leaf[b] = (int8_t)-1;
+            out_tree->parent[b]    = (int8_t)-1;
+            out_tree->depth[b]     = 0;
+            out_tree->branch_slot[b] = (int8_t)-1;
+        }
+        for (int b = 0; b < nn; ++b) {
+            int r = s_dfs_to_raw[b];
+            out_block[b] = s_raw_tok[r];
+            int8_t par = (b == 0) ? (int8_t)-1 : (int8_t)s_raw_to_dfs[(int)s_raw_par[r]];
+            int8_t dep = s_raw_dep[r];
+            out_tree->parent[b]      = par;
+            out_tree->depth[b]       = dep;
+            if (b > 0 && par != b - 1) is_lin = 0;
+            out_tree->branch_slot[b] = (s_ch_cnt[r] >= 2) ? (int8_t)(next_bslot++) : (int8_t)-1;
+            if (b == 0) {
+                out_tree->mask[0] = 1u;
+                out_tree->anc[0][0] = 0;
+                #pragma unroll
+                for (int k = 1; k < 8; ++k) out_tree->anc[0][k] = 0;
+            } else {
+                out_tree->mask[b] = (uint16_t)(out_tree->mask[(int)par] | (1u << b));
+                for (int k = 0; k < dep; ++k) out_tree->anc[b][k] = out_tree->anc[(int)par][k];
+                out_tree->anc[b][(int)dep] = (int8_t)b;
+                for (int k = dep + 1; k < 8; ++k) out_tree->anc[b][k] = 0;
+            }
+            out_tree->ple_prev[b][0] = (dep >= 2) ? out_tree->anc[b][dep - 2] : (int8_t)(dep - 2);
+            out_tree->ple_prev[b][1] = (dep >= 1) ? out_tree->anc[b][dep - 1] : (int8_t)(dep - 1);
+            out_tree->gdn_anc[b][0]  = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t)(dep - 3);
+            out_tree->gdn_anc[b][1]  = (dep >= 2) ? out_tree->anc[b][dep - 2] : (int8_t)(dep - 2);
+            out_tree->gdn_anc[b][2]  = (dep >= 1) ? out_tree->anc[b][dep - 1] : (int8_t)(dep - 1);
+            out_tree->ple_anc[b][0]  = (int8_t)(dep - 9);
+            out_tree->ple_anc[b][1]  = (dep >= 6) ? out_tree->anc[b][dep - 6] : (int8_t)(dep - 6);
+            out_tree->ple_anc[b][2]  = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t)(dep - 3);
+        }
+        int nl = 0;
+        for (int b = 0; b < nn; ++b) {
+            if (s_ch_cnt[s_dfs_to_raw[b]] == 0) {
+                int lid = nl++;
+                out_tree->leaf_id[lid] = (int8_t)b;
+                int u = b;
+                while (u >= 0 && out_tree->node_leaf[u] < 0) {
+                    out_tree->node_leaf[u] = (int8_t)lid;
+                    u = (int)out_tree->parent[u];
+                }
+            }
+        }
+        out_tree->n_leaves  = (int8_t)nl;
+        out_tree->is_linear = (int8_t)is_lin;
+    }
+}
+
+// Race-free in-place gather of d_df_taps [8, 10240] along DFS commit_path[0..N-1]!
+// Grid: (1280 / 256 = 5), Block: (256) (uint4 = 8 bf16/thread -> <1 us!)
+__global__ void __launch_bounds__(256) k_gather_df_tap_inplace_iq(
+    __nv_bfloat16* __restrict__ taps,       // [8, 10240]
+    const int8_t* __restrict__ commit_path, // [8]
+    int N
+) {
+    if (commit_path == nullptr || N <= 1) return;
+    constexpr int ROW_U4 = (5 * HIDDEN_SIZE) / 8; // 1280
+    int d4 = blockIdx.x * 256 + threadIdx.x;
+    if (d4 >= ROW_U4) return;
+    uint4* base = reinterpret_cast<uint4*>(taps);
+    for (int m = 1; m < N; ++m) {
+        int src = (int)commit_path[m];
+        if (src != m) base[(size_t)m * ROW_U4 + d4] = base[(size_t)src * ROW_U4 + d4];
     }
 }
 

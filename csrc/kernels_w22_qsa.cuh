@@ -67,7 +67,10 @@ __global__ void k_qsa_idx_norm_rope_compress(
     int* __restrict__ meta_to_zero,                // [N, 4] or nullptr
     const int* __restrict__ d_start_pos,
     int sp_imm,
-    int N
+    int N,
+    const TreeSpec* __restrict__ ts = nullptr,     // Wave 24: tree topology (verify only)
+    uint8_t* __restrict__ spec_k_fp8 = nullptr,    // Wave 24: [8, 2, 128] per-node speculative groups
+    float*   __restrict__ spec_k_sc  = nullptr     // Wave 24: [8, 2] per-node speculative group scales
 ) {
     __shared__ float s_buf[128];
     __shared__ float s_red[4];
@@ -78,7 +81,7 @@ __global__ void k_qsa_idx_norm_rope_compress(
     const int wid       = d >> 5;
     const int lane      = d & 31;
     const int start_pos = (d_start_pos != nullptr) ? d_start_pos[0] : sp_imm;
-    const int pos       = start_pos + b;
+    const int pos       = start_pos + ((ts != nullptr) ? (int)ts->depth[b] : b);
 
     if (kind < 4) {
         // Optional zeroing of decode hist/meta (spread across b x kind=0..3 -> 64 ints each = 256 bins!)
@@ -130,6 +133,62 @@ __global__ void k_qsa_idx_norm_rope_compress(
         __nv_bfloat16 k_cur = idx_qk[(size_t)b * 640 + 512 + d];
         if (idx_k_raw_saved != nullptr) {
             idx_k_raw_saved[(size_t)b * 128 + d] = k_cur;
+        }
+        if (ts != nullptr && spec_k_fp8 != nullptr && spec_k_sc != nullptr) {
+            // Wave 24 Tree Verify: never write shared idx_k_fp8! Compress this node's <=2
+            // speculative complete groups (g_base .. nc_b - 1) into private spec_k_fp8[b, 0..1]!
+            const int g_base = start_pos >> 2;
+            const int nc_b   = (pos + 1) >> 2;
+            for (int g = g_base; g < nc_b; ++g) {
+                const int pos0 = g << 2;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int p = pos0 + j;
+                    __nv_bfloat16 kv = (p < start_pos)
+                        ? idx_tail[(size_t)j * 128 + d]
+                        : idx_qk[(size_t)ts->anc[b][p - start_pos] * 640 + 512 + d];
+                    sum += __bfloat162float(kv);
+                }
+                float km = __bfloat162float(__float2bfloat16(sum * 0.25f));
+                float sq = km * km;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+                if (lane == 0) s_red[wid] = sq;
+                __syncthreads();
+                if (d == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + 1e-6f);
+                __syncthreads();
+
+                float x = __bfloat162float(__float2bfloat16(km * s_red[0] * (1.0f + __bfloat162float(idx_kn[d]))));
+                s_buf[d] = x;
+                __syncthreads();
+
+                float k_rot = x;
+                if (d < ATTN_ROPE_DIM) {
+                    int pair_i = d & 31;
+                    double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair_i) / (double)ATTN_ROPE_DIM);
+                    double ang = (double)pos0 * inv_freq;
+                    float cs = (float)cos(ang), sn = (float)sin(ang);
+                    k_rot = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn)
+                                     : (s_buf[d] * cs + s_buf[d - 32] * sn);
+                }
+                float am = fabsf(k_rot);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+                if (lane == 0) s_red[wid] = am;
+                __syncthreads();
+                if (d == 0) {
+                    float gm = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+                    float sc = fmaxf(gm * (1.0f / 448.0f), 1e-12f);
+                    s_red[0] = sc;
+                    spec_k_sc[(size_t)b * 2 + (g - g_base)] = sc;
+                }
+                __syncthreads();
+                spec_k_fp8[((size_t)b * 2 + (g - g_base)) * 128 + d] =
+                    static_cast<uint8_t>(__nv_cvt_float_to_fp8(k_rot / s_red[0], __NV_SATFINITE, __NV_E4M3));
+                __syncthreads();
+            }
+            return;
         }
         if ((pos & 3) != 3) return; // Only the 4th token of each group compresses & writes K_grp[g]!
 
@@ -210,6 +269,98 @@ __global__ void k_qsa_idx_update_tail(
     }
 }
 
+// Wave 24: Batched 1-Kernel QSA Indexer Tree Commit for ALL 10 QSA layers (overlapped on stream_aux!)
+// Compresses any completed group-4 boundaries crossed along commit_path[0..acc_len-1] into idx_k_fp8/sc,
+// then updates idx_tail[0..2] race-free! Grid: (10), Block: (128).
+__global__ void k_qsa_idx_commit_tree(
+    __nv_bfloat16* const* __restrict__ raw_saved_ptrs, // [10] -> [MAX_B, 128]
+    __nv_bfloat16* const* __restrict__ idx_tail_ptrs,  // [10] -> [3, 128]
+    uint8_t*       const* __restrict__ idx_k_fp8_ptrs, // [10] -> [max_groups, 128]
+    float*         const* __restrict__ idx_k_sc_ptrs,  // [10] -> [max_groups]
+    const __nv_bfloat16* const* __restrict__ idx_kn_ptrs, // [10] -> [128]
+    const int* __restrict__ d_pos_commit,
+    const int8_t* __restrict__ commit_path,
+    int acc_len
+) {
+    __shared__ float s_buf[128];
+    __shared__ float s_red[4];
+
+    const int qi        = blockIdx.x;
+    const int d         = threadIdx.x; // 0..127
+    const int wid       = d >> 5;
+    const int lane      = d & 31;
+    const int start_pos = d_pos_commit[0];
+
+    const __nv_bfloat16* raw_saved = raw_saved_ptrs[qi];
+    __nv_bfloat16* idx_tail        = idx_tail_ptrs[qi];
+    uint8_t* idx_k_fp8             = idx_k_fp8_ptrs[qi];
+    float*   idx_k_sc              = idx_k_sc_ptrs[qi];
+    const __nv_bfloat16* idx_kn    = idx_kn_ptrs[qi];
+
+    // Step A: Compress any complete group-4 boundary crossed along commit_path[0..acc_len-1]
+    for (int m = 0; m < acc_len; ++m) {
+        int pos = start_pos + m;
+        if ((pos & 3) != 3) continue;
+        int g    = pos >> 2;
+        int pos0 = g << 2;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int p = pos0 + j;
+            __nv_bfloat16 kv = (p < start_pos)
+                ? idx_tail[(size_t)j * 128 + d]
+                : raw_saved[(size_t)commit_path[p - start_pos] * 128 + d];
+            sum += __bfloat162float(kv);
+        }
+        float km = __bfloat162float(__float2bfloat16(sum * 0.25f));
+        float sq = km * km;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0) s_red[wid] = sq;
+        __syncthreads();
+        if (d == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / 128.0f) + 1e-6f);
+        __syncthreads();
+
+        float x = __bfloat162float(__float2bfloat16(km * s_red[0] * (1.0f + __bfloat162float(idx_kn[d]))));
+        s_buf[d] = x;
+        __syncthreads();
+
+        float k_rot = x;
+        if (d < ATTN_ROPE_DIM) {
+            int pair_i = d & 31;
+            double inv_freq = 1.0 / pow((double)ROPE_THETA, (2.0 * pair_i) / (double)ATTN_ROPE_DIM);
+            double ang = (double)pos0 * inv_freq;
+            float cs = (float)cos(ang), sn = (float)sin(ang);
+            k_rot = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn)
+                             : (s_buf[d] * cs + s_buf[d - 32] * sn);
+        }
+        float am = fabsf(k_rot);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+        if (lane == 0) s_red[wid] = am;
+        __syncthreads();
+        if (d == 0) {
+            float gm = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+            float sc = fmaxf(gm * (1.0f / 448.0f), 1e-12f);
+            s_red[0] = sc;
+            idx_k_sc[g] = sc;
+        }
+        __syncthreads();
+        idx_k_fp8[(size_t)g * 128 + d] =
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(k_rot / s_red[0], __NV_SATFINITE, __NV_E4M3));
+        __syncthreads();
+    }
+
+    // Step B: Update idx_tail[0..2] race-free from accepted path!
+    const int end_pos  = start_pos + acc_len;
+    const int new_tlen = end_pos & 3;
+    if (new_tlen == 0) return;
+    const int copy_from = max(end_pos - new_tlen, start_pos);
+    for (int p = copy_from; p < end_pos; ++p) {
+        idx_tail[(size_t)(p & 3) * 128 + d] = raw_saved[(size_t)commit_path[p - start_pos] * 128 + d];
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 2. Native Blackwell FP8 Tensor-Core QSA Indexer Scorer + 1024-Bin Histogram
 //    Computes score(b, g) = sum_{h=0..3} ReLU(dot(Q_idx[b, h], K_grp[g]))
@@ -230,7 +381,8 @@ __global__ void k_qsa_idx_score_fp8tc(
     int sp_imm,
     int q_off,                              // offset within chunk (0 for decode, mb_off for prefill)
     int N_batch,                            // B for decode (1 or 8), <= 64 for prefill mini-batch
-    int score_stride                        // max_groups
+    int score_stride,                       // max_groups
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     constexpr int N_Q = (B_T > 1) ? 8 : 1;
     __shared__ alignas(16) uint8_t s_k[32][136];        // 4,352 B
@@ -244,8 +396,18 @@ __global__ void k_qsa_idx_score_fp8tc(
     const int nb        = min(N_Q, N_batch - b_base);
     if (nb <= 0) return;
 
-    const int max_complete = (start_pos + q_off + b_base + nb) >> 2;
-    if (max_complete <= QSA_GROUP_BUDGET) return; // Short-context dense bypass!
+    int true_max_comp;
+    int max_complete;
+    if (ts != nullptr) {
+        int max_dep = 0;
+        for (int i = 0; i < nb; ++i) max_dep = max(max_dep, (int)ts->depth[b_base + i]);
+        true_max_comp = (start_pos + q_off + max_dep + 1) >> 2;
+        max_complete  = start_pos >> 2; // Committed shared groups 0..g_base-1!
+    } else {
+        true_max_comp = (start_pos + q_off + b_base + nb) >> 2;
+        max_complete  = true_max_comp;
+    }
+    if (true_max_comp <= QSA_GROUP_BUDGET) return; // Short-context dense bypass!
 
     const int tid   = threadIdx.x;
     const int wid   = tid >> 5;
@@ -283,8 +445,8 @@ __global__ void k_qsa_idx_score_fp8tc(
 
     const float qsc_lo = valid_lo ? s_qsc[bl_lo][h_loc] : 0.0f;
     const float qsc_hi = valid_hi ? s_qsc[bl_hi][h_loc] : 0.0f;
-    const int nc_lo    = valid_lo ? ((start_pos + q_off + b_base + bl_lo + 1) >> 2) : 0;
-    const int nc_hi    = valid_hi ? ((start_pos + q_off + b_base + bl_hi + 1) >> 2) : 0;
+    const int nc_lo    = valid_lo ? ((ts != nullptr) ? max_complete : ((start_pos + q_off + b_base + bl_lo + 1) >> 2)) : 0;
+    const int nc_hi    = valid_hi ? ((ts != nullptr) ? max_complete : ((start_pos + q_off + b_base + bl_hi + 1) >> 2)) : 0;
 
     uint32_t qa[4][4];
     #pragma unroll
@@ -381,6 +543,90 @@ __global__ void k_qsa_idx_score_fp8tc(
         int bl = i >> 8, bin = i & 255;
         int cnt = s_hist[bl][bin];
         if (bin > 0 && cnt > 0) atomicAdd(&hist_out[(size_t)(b_base + bl) * QSA_IDX_BINS + bin], cnt);
+    }
+}
+
+// Wave 24: Bit-exact FP8-TC scorer for the <=2 per-node speculative complete groups (g_base .. nc_b - 1)!
+// Grid: (1), Block: (256 = 8 warps, 1 warp per tree node b = 0..B-1 -> < 1.5 us!)
+__global__ void k_qsa_idx_score_spec_tail(
+    const uint8_t* __restrict__ idx_q_fp8,  // [B, 4, 128]
+    const float*   __restrict__ idx_q_sc,   // [B, 4]
+    const uint8_t* __restrict__ spec_k_fp8, // [8, 2, 128]
+    const float*   __restrict__ spec_k_sc,  // [8, 2]
+    float* __restrict__ scores_out,         // [B, score_stride]
+    int*   __restrict__ hist_out,           // [B, 256]
+    const int* __restrict__ d_start_pos,
+    const TreeSpec* __restrict__ ts,
+    int B,
+    int score_stride
+) {
+    __shared__ alignas(16) uint8_t s_q[8][4][128]; // 4 KB
+    __shared__ alignas(16) uint8_t s_k[8][8][128]; // 8 KB (rows 0..1 active, 2..7 zero)
+    __shared__ float s_qsc[8][4];
+    __shared__ float s_ksc[8][2];
+
+    const int tid  = threadIdx.x;
+    const int b    = tid >> 5;   // 0..7
+    const int lane = tid & 31;
+    const int grp  = lane >> 2;  // 0..7
+    const int t4   = lane & 3;   // 0..3
+    if (b >= B) return;
+
+    const int start_pos = d_start_pos[0];
+    const int nc_b      = (start_pos + (int)ts->depth[b] + 1) >> 2;
+    const int g_base    = start_pos >> 2;
+    const int n_spec    = nc_b - g_base;
+    if (nc_b <= QSA_GROUP_BUDGET || n_spec <= 0) return;
+
+    // Load Q_idx[b, 0..3] and spec_k[b, 0..n_spec-1] within warp b (no block-wide sync needed!)
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        reinterpret_cast<uint32_t*>(&s_q[b][h][0])[lane] =
+            reinterpret_cast<const uint32_t*>(idx_q_fp8 + ((size_t)b * 4 + h) * 128)[lane];
+        if (lane == 0) s_qsc[b][h] = idx_q_sc[(size_t)b * 4 + h];
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < n_spec) {
+            reinterpret_cast<uint32_t*>(&s_k[b][r][0])[lane] =
+                reinterpret_cast<const uint32_t*>(spec_k_fp8 + ((size_t)b * 2 + r) * 128)[lane];
+            if (lane == 0) s_ksc[b][r] = spec_k_sc[(size_t)b * 2 + r];
+        } else {
+            reinterpret_cast<uint32_t*>(&s_k[b][r][0])[lane] = 0u;
+            if (r < 2 && lane == 0) s_ksc[b][r] = 0.0f;
+        }
+    }
+    __syncwarp();
+
+    const bool valid_h = (grp < 4);
+    const int  h_loc   = grp & 3;
+    const float qsc    = valid_h ? s_qsc[b][h_loc] : 0.0f;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    #pragma unroll
+    for (int ki = 0; ki < 4; ++ki) {
+        int ko = ki * 32;
+        uint32_t a0 = valid_h ? *reinterpret_cast<const uint32_t*>(&s_q[b][h_loc][ko + t4 * 4])      : 0u;
+        uint32_t a2 = valid_h ? *reinterpret_cast<const uint32_t*>(&s_q[b][h_loc][ko + 16 + t4 * 4]) : 0u;
+        uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_k[b][grp][ko + t4 * 4]);
+        uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_k[b][grp][ko + 16 + t4 * 4]);
+        mma_m16n8k32_fp8(d0, d1, d2, d3, a0, 0u, a2, 0u, b0, b1);
+    }
+
+    if (t4 == 0) {
+        float r0 = valid_h ? fmaxf(0.0f, d0 * qsc * s_ksc[b][0]) : 0.0f;
+        float r1 = (valid_h && n_spec > 1) ? fmaxf(0.0f, d1 * qsc * s_ksc[b][1]) : 0.0f;
+        r0 += __shfl_xor_sync(0xFFFFFFFFu, r0, 4);
+        r0 += __shfl_xor_sync(0xFFFFFFFFu, r0, 8);
+        r1 += __shfl_xor_sync(0xFFFFFFFFu, r1, 4);
+        r1 += __shfl_xor_sync(0xFFFFFFFFu, r1, 8);
+        if (grp == 0) {
+            scores_out[(size_t)b * score_stride + g_base] = r0;
+            if (r0 > 0.0f) atomicAdd(&hist_out[(size_t)b * QSA_IDX_BINS + qsa_score_bin(r0)], 1);
+            if (n_spec > 1) {
+                scores_out[(size_t)b * score_stride + (g_base + 1)] = r1;
+                if (r1 > 0.0f) atomicAdd(&hist_out[(size_t)b * QSA_IDX_BINS + qsa_score_bin(r1)], 1);
+            }
+        }
     }
 }
 
@@ -560,12 +806,13 @@ __global__ void k_qsa_idx_find_cut(
     int sp_imm,
     int q_off,
     int N_batch,
-    bool fill_identity_if_short
+    bool fill_identity_if_short,
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     const int b         = blockIdx.x; // 0..N_batch-1
     const int tid       = threadIdx.x; // 0..255
     const int start_pos = (d_start_pos != nullptr) ? d_start_pos[0] : sp_imm;
-    const int n_comp    = (start_pos + q_off + b + 1) >> 2;
+    const int n_comp    = (start_pos + q_off + ((ts != nullptr) ? (int)ts->depth[b] : b) + 1) >> 2;
 
     if (n_comp <= QSA_GROUP_BUDGET) {
         if (tid == 0) {
@@ -618,14 +865,15 @@ __global__ void k_qsa_idx_collect(
     const int* __restrict__ d_start_pos,
     int sp_imm,
     int q_off,
-    int score_stride
+    int score_stride,
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     const int b         = blockIdx.y;
     const int c_bin     = meta[b * 4 + 0];
     if (c_bin < 0) return; // dense bypass!
 
     const int start_pos = (d_start_pos != nullptr) ? d_start_pos[0] : sp_imm;
-    const int n_comp    = (start_pos + q_off + b + 1) >> 2;
+    const int n_comp    = (start_pos + q_off + ((ts != nullptr) ? (int)ts->depth[b] : b) + 1) >> 2;
     const int h_cbin    = meta[b * 4 + 3];
     const float* sc_row = scores + (size_t)b * score_stride;
     int*   tk_row       = topk_g + (size_t)b * QSA_GROUP_BUDGET;
@@ -671,7 +919,8 @@ __global__ void k_qsa_idx_finalize_top512(
     const int* __restrict__ d_start_pos,
     int sp_imm,
     int q_off,
-    int score_stride
+    int score_stride,
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     const int b     = blockIdx.x;
     const int tid   = threadIdx.x; // 0..255
@@ -683,7 +932,7 @@ __global__ void k_qsa_idx_finalize_top512(
     __shared__ int   s_cnt;
 
     const int start_pos = (d_start_pos != nullptr) ? d_start_pos[0] : sp_imm;
-    const int n_comp    = (start_pos + q_off + b + 1) >> 2;
+    const int n_comp    = (start_pos + q_off + ((ts != nullptr) ? (int)ts->depth[b] : b) + 1) >> 2;
     const int cnt_above = min(QSA_GROUP_BUDGET, meta[b * 4 + 1]);
     const int h_cbin    = meta[b * 4 + 3];
     const int need      = QSA_GROUP_BUDGET - cnt_above;
@@ -876,7 +1125,8 @@ __global__ void __launch_bounds__(128, 3) k_qsa_sparse_splitkv_fp8tc(
     float*  __restrict__ split_o,             // [B, 16, QSA_SPARSE_SPLITS, 256]
     float2* __restrict__ split_ml,            // [B, 16, QSA_SPARSE_SPLITS]
     const int* __restrict__ d_start_pos,
-    int kv_stride
+    int kv_stride,
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     static_assert(KV_MODE == 1 || KV_MODE == 2, "sparse_splitkv_fp8tc supports FP8 (1) and INT4 (2)");
     union {
@@ -907,7 +1157,7 @@ __global__ void __launch_bounds__(128, 3) k_qsa_sparse_splitkv_fp8tc(
     const int qh        = kvh * 8 + grp;
 
     const int start_pos = d_start_pos[0];
-    const int pos       = start_pos + b;
+    const int pos       = start_pos + ((ts != nullptr) ? (int)ts->depth[b] : b);
     const int n_comp    = (pos + 1) >> 2;
     const bool is_sp    = (n_comp > QSA_GROUP_BUDGET);
     const int n_grp     = is_sp ? QSA_GROUP_BUDGET : n_comp;
@@ -996,6 +1246,9 @@ __global__ void __launch_bounds__(128, 3) k_qsa_sparse_splitkv_fp8tc(
                     t_abs = (g_id << 2) | (idx & 3);
                 } else {
                     t_abs = (n_comp << 2) + (idx - ng_toks);
+                }
+                if (ts != nullptr && t_abs >= start_pos) {
+                    t_abs = start_pos + (int)ts->anc[b][t_abs - start_pos];
                 }
                 size_t tok = kvh_off + t_abs;
                 if constexpr (KV_MODE == 1) {

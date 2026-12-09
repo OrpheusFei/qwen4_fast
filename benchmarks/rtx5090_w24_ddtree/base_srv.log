@@ -1,0 +1,13 @@
+usage: serve.py [-h] [--host HOST] [--port PORT] [--models-dir MODELS_DIR]
+                [--tokenizer TOKENIZER]
+                [--track {auto,nvfp4,ud_iq4_xs,iq3_xxs,metal}] [--fp6] [--fp4]
+                [--max-seq MAX_SEQ] [--kv {bf16,fp8,int8,int4}]
+                [--expert-profile EXPERT_PROFILE]
+                [--mode {hybrid,dflash2,nospec}]
+                [--reasoning-effort {xhigh,high,low,off}]
+                [--max-tokens MAX_TOKENS] [--model-id MODEL_ID]
+                [--api-key API_KEY] [--auto-port] [--open] [--allow-sampling]
+                [--no-sampling] [--default-temp DEFAULT_TEMP]
+                [--default-top-p DEFAULT_TOP_P]
+                [--default-top-k DEFAULT_TOP_K] [--engine-cmd ENGINE_CMD]
+serve.py: error: unrecognized arguments: --model-dir /root/models/nvfp4 --tokenizer-dir /root/models/tokenizer-compat

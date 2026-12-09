@@ -101,4 +101,33 @@ struct Q4BHeader {
     uint64_t total_file_bytes;
 };
 
+// Wave 24: Static B=8 Lattice-DDTree specification (160 B, 16-byte aligned).
+// Nodes are numbered in strict pre-order DFS topological order:
+//   - parent[0] = -1, parent[b] < b for all b > 0
+//   - Any node b with out-degree == 1 has its sole child at b + 1 (no GDN snapshot needed!)
+//   - At most floor(7/2) = 3 nodes have out-degree >= 2 -> fits in 12 KB SMEM s_branch_S[3][8][128]!
+struct alignas(16) TreeSpec {
+    int8_t   parent[8];       // parent[0] = -1; parent[b] in [0..b-1]
+    int8_t   depth[8];        // depth[0] = 0; depth[b] = depth[parent[b]] + 1 (in 1..7)
+    int8_t   branch_slot[8];  // 0..2 if node b has >=2 children (GDN SMEM snapshot slot); -1 otherwise
+    int8_t   is_linear;       // 1 iff parent[b] == b-1 for all b=1..7
+    int8_t   n_leaves;        // number of root-to-leaf paths (1..7; 1 when linear!)
+    int8_t   _pad[6];
+    uint16_t mask[8];         // bitmask of ancestors (including self) among physical slots 0..7
+    int8_t   anc[8][8];       // anc[b][k] = physical node idx of ancestor of b at relative depth k
+    int8_t   gdn_anc[8][3];   // lags (3,2,1): physical idx in [-3..7] (<0 => conv_state[3+idx])
+    int8_t   ple_anc[8][3];   // lags (9,6,3): physical idx in [-9..7] (<0 => conv_state[9+idx])
+    int8_t   ple_prev[8][2];  // lags (2,1): physical idx in [-2..7] (<0 => prev_ctx[2+idx])
+    int8_t   leaf_id[8];      // DFS node index of each leaf [0..n_leaves-1]
+    int8_t   node_leaf[8];    // which leaf pass [0..n_leaves-1] owns node b
+};
+
+// Wave 24C: Zero-overhead 64-byte full-context suffix hint for Suffix-Grafted Lattice-DDTree!
+// Cures DFlash2's 2,048-token sliding window blindness on 8K-1M context without overwriting neural drafts.
+struct alignas(16) SuffixHint {
+    int32_t match_len;        // 0 = disabled; >=4 = graft continuation into Lattice-DDTree
+    int32_t _pad;
+    int64_t tok[7];           // continuation token IDs for depths 1..7
+};
+
 } // namespace q4

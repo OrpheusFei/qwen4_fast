@@ -1259,7 +1259,8 @@ __global__ void k_qsa_seed_bounds(
     const void* __restrict__ k_sc,
     float* __restrict__ seed_m,             // [B, 16]
     const int* __restrict__ d_start_pos,
-    int B, int kv_stride
+    int B, int kv_stride,
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     __shared__ float s_k[8][256]; // 8 KB (8 tokens cooperatively loaded by 8 warps!)
     const int kvh  = blockIdx.x;  // 0..1
@@ -1275,6 +1276,7 @@ __global__ void k_qsa_seed_bounds(
     }
 
     const int max_t = start_pos + b;
+    const uint32_t mask_b = (ts != nullptr) ? (uint32_t)ts->mask[b] : ((2u << b) - 1u);
     // Load Q[b, qh, lane*8 .. +7] * SCALE into 8 registers ONCE!
     constexpr float SCALE = 0.0625f;
     uint4 q4 = reinterpret_cast<const uint4*>(q_in + ((size_t)b * 16 + qh) * 256)[lane];
@@ -1299,6 +1301,8 @@ __global__ void k_qsa_seed_bounds(
             }
             __syncthreads();
             for (int t = 0; t < n_t; ++t) {
+                int kv_t = tb + t;
+                if (kv_t >= start_pos && !((mask_b >> (kv_t - start_pos)) & 1u)) continue;
                 float dot = 0.0f;
                 const float* kp = &s_k[t][lane * 8];
                 #pragma unroll
@@ -1342,7 +1346,8 @@ k_qsa_splitkv_stage1_fp8tc_v2(
     float* __restrict__ split_o,              // [B, 16, QSA_SPLIT_KV, 256]
     float2* __restrict__ split_ml,            // [B, 16, QSA_SPLIT_KV]
     const int* __restrict__ d_start_pos,
-    int B, int kv_stride, float lazy_margin   // e.g. 16.6355f (<1 FP32 ULP!) or 1e9f to disable
+    int B, int kv_stride, float lazy_margin,  // e.g. 16.6355f (<1 FP32 ULP!) or 1e9f to disable
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     static_assert(KV_MODE == 1 || KV_MODE == 2, "fp8tc_v2 supports KV_MODE 1 (FP8) and 2 (INT4)");
     constexpr int N_QPAIR = (B_T > 1) ? 4 : 1;
@@ -1429,8 +1434,8 @@ k_qsa_splitkv_stage1_fp8tc_v2(
     constexpr float SCALE = 0.0625f;
     const float qsc_lo = valid_lo ? (s_qsc[b_lo][grp] * SCALE) : 0.0f;
     const float qsc_hi = valid_hi ? (s_qsc[b_hi][grp] * SCALE) : 0.0f;
-    const int max_t_lo = valid_lo ? (start_pos + b_lo) : -1;
-    const int max_t_hi = valid_hi ? (start_pos + b_hi) : -1;
+    const uint32_t mask_lo = valid_lo ? ((ts != nullptr) ? (uint32_t)ts->mask[b_lo] : ((2u << b_lo) - 1u)) : 0u;
+    const uint32_t mask_hi = valid_hi ? ((ts != nullptr) ? (uint32_t)ts->mask[b_hi] : ((2u << b_hi) - 1u)) : 0u;
 
     uint32_t qa[4][4];
     if (active_w) {
@@ -1569,10 +1574,10 @@ k_qsa_splitkv_stage1_fp8tc_v2(
                 float d01 = (ps[nb][1] + sm.kv.s_sp[q_pair][grp][c1])     * qsc_lo * ksc1;
                 float d10 = (ps[nb][2] + sm.kv.s_sp[q_pair][grp + 8][c0]) * qsc_hi * ksc0;
                 float d11 = (ps[nb][3] + sm.kv.s_sp[q_pair][grp + 8][c1]) * qsc_hi * ksc1;
-                slo[nb][0] = (kv0 <= max_t_lo && kv0 < t_end) ? d00 : -1e30f;
-                slo[nb][1] = (kv1 <= max_t_lo && kv1 < t_end) ? d01 : -1e30f;
-                shi[nb][0] = (kv0 <= max_t_hi && kv0 < t_end) ? d10 : -1e30f;
-                shi[nb][1] = (kv1 <= max_t_hi && kv1 < t_end) ? d11 : -1e30f;
+                slo[nb][0] = (valid_lo && kv0 < t_end && (kv0 < start_pos || ((mask_lo >> (kv0 - start_pos)) & 1u))) ? d00 : -1e30f;
+                slo[nb][1] = (valid_lo && kv1 < t_end && (kv1 < start_pos || ((mask_lo >> (kv1 - start_pos)) & 1u))) ? d01 : -1e30f;
+                shi[nb][0] = (valid_hi && kv0 < t_end && (kv0 < start_pos || ((mask_hi >> (kv0 - start_pos)) & 1u))) ? d10 : -1e30f;
+                shi[nb][1] = (valid_hi && kv1 < t_end && (kv1 < start_pos || ((mask_hi >> (kv1 - start_pos)) & 1u))) ? d11 : -1e30f;
                 rmax_lo = fmaxf(rmax_lo, fmaxf(slo[nb][0], slo[nb][1]));
                 rmax_hi = fmaxf(rmax_hi, fmaxf(shi[nb][0], shi[nb][1]));
             }
@@ -1937,7 +1942,8 @@ k_qsa_splitkv_stage1_fp8tc_v3(
     float* __restrict__ split_o,              // [B, 16, QSA_SPLIT_KV, 256]
     float2* __restrict__ split_ml,            // [B, 16, QSA_SPLIT_KV]
     const int* __restrict__ d_start_pos,
-    int B, int kv_stride
+    int B, int kv_stride,
+    const TreeSpec* __restrict__ ts = nullptr
 ) {
     static_assert(KV_MODE == 1 || KV_MODE == 2, "fp8tc_v3 supports FP8 (1) and INT4 (2)");
     constexpr int N_QPAIR = (B_T > 1) ? 4 : 1;
@@ -2021,6 +2027,7 @@ k_qsa_splitkv_stage1_fp8tc_v3(
     const float qsc_hi = valid_hi ? (s_qsc[b_hi][grp] * SCALE) : 0.0f;
     const int max_t_lo = valid_lo ? (start_pos + b_lo) : -1;
     const int max_t_hi = valid_hi ? (start_pos + b_hi) : -1;
+    const bool is_tree_branch = (B_T > 1) && (ts != nullptr) && (!ts->is_linear);
 
     // ONLY 8 registers for Q (64 dims/warp)!
     uint32_t qa[2][4];
@@ -2052,13 +2059,22 @@ k_qsa_splitkv_stage1_fp8tc_v3(
     const __half*  v_f16s = reinterpret_cast<const __half*>(v_sc);
 
     for (int tb = t_start; tb < t_end; tb += 32) {
-        const int n_t = min(32, t_end - tb);
+        const bool tree_tile = is_tree_branch && (tb + 32 > start_pos);
+        for (int pass = 0; pass < (tree_tile ? (int)ts->n_leaves : 1); ++pass) {
+            {
+                const int leaf_b = tree_tile ? (int)ts->leaf_id[pass] : 0;
+                const int pos_p  = tree_tile ? (start_pos + (int)ts->depth[leaf_b]) : (t_end - 1);
+                if (tree_tile && tb > pos_p) continue;
+                const int n_t = min(32, (tree_tile ? (pos_p + 1) : t_end) - tb);
 
-        // 1. SINGLE-PASS COALESCED Head-Major K + V Load! (16 warps x 2 iters on B=8!)
-        #pragma unroll
-        for (int t_loc = warp_id; t_loc < 32; t_loc += N_WARPS) {
-            if (t_loc < n_t) {
-                size_t tok = kvh_off + (tb + t_loc);
+                // 1. SINGLE-PASS COALESCED Head-Major K + V Load! (16 warps x 2 iters on B=8!)
+                #pragma unroll
+                for (int t_loc = warp_id; t_loc < 32; t_loc += N_WARPS) {
+                    if (t_loc < n_t) {
+                        int t_log  = tb + t_loc;
+                        int t_phys = (tree_tile && t_log >= start_pos)
+                                   ? (start_pos + (int)ts->anc[leaf_b][t_log - start_pos]) : t_log;
+                        size_t tok = kvh_off + t_phys;
                 if constexpr (KV_MODE == 1) {
                     uint2 k8 = reinterpret_cast<const uint2*>(k_u8 + tok * 256)[lane];
                     uint2 v8 = reinterpret_cast<const uint2*>(v_u8 + tok * 256)[lane];
@@ -2089,6 +2105,7 @@ k_qsa_splitkv_stage1_fp8tc_v3(
                 else                        { if (lane < 8)  { sm.kv.sc.i4.k[t_loc][lane] = 0.0f; sm.kv.sc.i4.v[t_loc][lane] = 0.0f; } }
             }
         }
+            }
         __syncthreads();
 
         // 2. Native FP8 Tensor-Core QK^T: ONLY 8 MMAs/warp!
@@ -2136,7 +2153,11 @@ k_qsa_splitkv_stage1_fp8tc_v3(
         __syncthreads();
 
         // 3. Single-warp (d_grp==0) exact 4-warp reduce + online softmax + V-scale fusion!
+        const bool act_lo = tree_tile ? (valid_lo && (int)ts->node_leaf[b_lo] == pass) : valid_lo;
+        const bool act_hi = tree_tile ? (valid_hi && (int)ts->node_leaf[b_hi] == pass) : valid_hi;
         if (d_grp == 0) {
+            const int lim_lo = tree_tile ? (valid_lo ? (start_pos + (int)ts->depth[b_lo]) : -1) : max_t_lo;
+            const int lim_hi = tree_tile ? (valid_hi ? (start_pos + (int)ts->depth[b_hi]) : -1) : max_t_hi;
             float slo[4][2], shi[4][2];
             float rmax_lo = -1e30f, rmax_hi = -1e30f;
             #pragma unroll
@@ -2149,10 +2170,14 @@ k_qsa_splitkv_stage1_fp8tc_v3(
                 float s01 = ((ps[nb][1] + sm.kv.s_sp[q_pair][0][grp][c1]) + (sm.kv.s_sp[q_pair][1][grp][c1] + sm.kv.s_sp[q_pair][2][grp][c1])) * qsc_lo * ksc1;
                 float s10 = ((ps[nb][2] + sm.kv.s_sp[q_pair][0][grp + 8][c0]) + (sm.kv.s_sp[q_pair][1][grp + 8][c0] + sm.kv.s_sp[q_pair][2][grp + 8][c0])) * qsc_hi * ksc0;
                 float s11 = ((ps[nb][3] + sm.kv.s_sp[q_pair][0][grp + 8][c1]) + (sm.kv.s_sp[q_pair][1][grp + 8][c1] + sm.kv.s_sp[q_pair][2][grp + 8][c1])) * qsc_hi * ksc1;
-                slo[nb][0] = (kv0 <= max_t_lo && kv0 < t_end) ? s00 : -1e30f;
-                slo[nb][1] = (kv1 <= max_t_lo && kv1 < t_end) ? s01 : -1e30f;
-                shi[nb][0] = (kv0 <= max_t_hi && kv0 < t_end) ? s10 : -1e30f;
-                shi[nb][1] = (kv1 <= max_t_hi && kv1 < t_end) ? s11 : -1e30f;
+                bool ok0_lo = act_lo && (kv0 <= lim_lo) && (tree_tile || kv0 < t_end);
+                bool ok1_lo = act_lo && (kv1 <= lim_lo) && (tree_tile || kv1 < t_end);
+                bool ok0_hi = act_hi && (kv0 <= lim_hi) && (tree_tile || kv0 < t_end);
+                bool ok1_hi = act_hi && (kv1 <= lim_hi) && (tree_tile || kv1 < t_end);
+                slo[nb][0] = ok0_lo ? s00 : -1e30f;
+                slo[nb][1] = ok1_lo ? s01 : -1e30f;
+                shi[nb][0] = ok0_hi ? s10 : -1e30f;
+                shi[nb][1] = ok1_hi ? s11 : -1e30f;
                 rmax_lo = fmaxf(rmax_lo, fmaxf(slo[nb][0], slo[nb][1]));
                 rmax_hi = fmaxf(rmax_hi, fmaxf(shi[nb][0], shi[nb][1]));
             }
@@ -2242,10 +2267,14 @@ k_qsa_splitkv_stage1_fp8tc_v3(
                 uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][t4 * 4]);
                 uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][16 + t4 * 4]);
                 mma_m16n8k32_fp8(t0, t1, t2, t3, pa0, pa1, pa2, pa3, b0, b1);
-                o[dt][0] = fmaf(t0, psc_lo, o[dt][0] * alpha_lo);
-                o[dt][1] = fmaf(t1, psc_lo, o[dt][1] * alpha_lo);
-                o[dt][2] = fmaf(t2, psc_hi, o[dt][2] * alpha_hi);
-                o[dt][3] = fmaf(t3, psc_hi, o[dt][3] * alpha_hi);
+                if (act_lo) {
+                    o[dt][0] = fmaf(t0, psc_lo, o[dt][0] * alpha_lo);
+                    o[dt][1] = fmaf(t1, psc_lo, o[dt][1] * alpha_lo);
+                }
+                if (act_hi) {
+                    o[dt][2] = fmaf(t2, psc_hi, o[dt][2] * alpha_hi);
+                    o[dt][3] = fmaf(t3, psc_hi, o[dt][3] * alpha_hi);
+                }
             }
         } else {
             // ONLY 2 groups (g2 = 0, 1) per warp!
@@ -2287,14 +2316,19 @@ k_qsa_splitkv_stage1_fp8tc_v3(
                     uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][t4 * 4]);
                     uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_vt[d_grp][dv][16 + t4 * 4]);
                     mma_m16n8k32_fp8(t0, t1, t2, t3, pa0, pa1, pa2, pa3, b0, b1);
-                    o[dt][0] = fmaf(t0, psc_lo, o[dt][0] * alpha_lo);
-                    o[dt][1] = fmaf(t1, psc_lo, o[dt][1] * alpha_lo);
-                    o[dt][2] = fmaf(t2, psc_hi, o[dt][2] * alpha_hi);
-                    o[dt][3] = fmaf(t3, psc_hi, o[dt][3] * alpha_hi);
+                    if (act_lo) {
+                        o[dt][0] = fmaf(t0, psc_lo, o[dt][0] * alpha_lo);
+                        o[dt][1] = fmaf(t1, psc_lo, o[dt][1] * alpha_lo);
+                    }
+                    if (act_hi) {
+                        o[dt][2] = fmaf(t2, psc_hi, o[dt][2] * alpha_hi);
+                        o[dt][3] = fmaf(t3, psc_hi, o[dt][3] * alpha_hi);
+                    }
                 }
             }
         }
         __syncthreads();
+        }
     }
 
     if (d_grp == 0 && t4 == 0) {
