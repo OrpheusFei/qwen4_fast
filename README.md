@@ -12,7 +12,7 @@ One line installs a native build for your NVIDIA GPU or Mac, tuned to balance sp
 [![Live Benchmarks](https://img.shields.io/badge/benchmarks-qwen4--fast.vercel.app-0ea5e9)](https://qwen4-fast.vercel.app/#benchmarks)
 [![Hugging Face Weights](https://img.shields.io/badge/weights-Hugging%20Face-f59e0b)](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)
 
-[Quickstart](#quickstart) · [Speed](#speed) · [Quality & KLD](#quality--kld) · [Coding Tools](#coding-tools) · [Hardware](#hardware) · [Docs](#docs) · [中文](docs/lang/README.zh-CN.md)
+[Quickstart](#quickstart) · [Speed](#speed) · [Quality & KLD](#quality--kld) · [Coding Tools](#coding-tools) · [Other UIs](#use-with-strata-unsloth-studio--other-uis) · [Hardware](#hardware) · [Docs](#docs) · [中文](docs/lang/README.zh-CN.md)
 
 </div>
 
@@ -168,6 +168,27 @@ Run `qwen4 --phone` for an authenticated Tailscale/LAN URL + terminal QR code (A
 
 </details>
 
+### Use with Strata, Unsloth Studio & Other UIs
+
+If you already have a favorite desktop or web chat app, you can point it at the local server. Nothing extra to install, and you still get the same 0-diff engine.
+
+| Setting | Value |
+|---|---|
+| **Base URL** | `http://127.0.0.1:8080/v1` *(Anthropic clients: `http://127.0.0.1:8080`)* |
+| **API key** | `local` *(or your `--phone` Bearer token off-localhost)* |
+| **Model** | `qwen4-35b-a3b` *(auto-listed via `GET /v1/models`)* |
+
+| App | Where to add it |
+|---|---|
+| **[Strata Desktop](https://github.com/Niko1221/Strata)** | Settings → Models → **Add custom connection** · Protocol **OpenAI Chat** · Reasoning format `auto` |
+| **[Unsloth Studio](https://github.com/unslothai/unsloth)** | Settings → Connections → **Model Servers** · type **llama.cpp** / **vLLM** *(recommended)* or **Custom** |
+| **[Cherry Studio](https://cherry-ai.com)** | Settings → Model Providers → **Add** · Provider Type **OpenAI** |
+| **[Open WebUI](https://openwebui.com)** | Admin Panel → Settings → Connections → **OpenAI API** *(Docker Desktop: `host.docker.internal:8080`)* |
+| **[Chatbox](https://chatboxai.app)** | Settings → Model Provider → **Add Custom Provider** · API Mode **OpenAI API Compatible** |
+| Jan · AnythingLLM · LobeChat · LibreChat · Msty · Enchanted · SillyTavern | Any custom OpenAI-compatible (or Anthropic) endpoint setting |
+
+> **Tip:** Unload or stop the app's own local model first so two engines aren't competing for VRAM. Step-by-step setup, Docker networking, and fixes: **[`docs/THIRD_PARTY_UIS.md`](docs/THIRD_PARTY_UIS.md)**.
+
 ---
 
 ## Hardware
@@ -189,6 +210,7 @@ All pre-packed weights (`nvfp4/`, `ud_iq4_xs/`, `iq3_xxs/`, `tokenizer-compat/`)
 ## Docs
 
 - **[Benchmarks & Raw Receipts (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Full 17-device matrix vs `llama.cpp`, Dual-Track KLD tables, GPQA/LCB/BFCL breakdown, `2K → 1M` Needle scaling, and Apple Silicon Wave 0→13 log.
+- **[Third-Party UIs (`docs/THIRD_PARTY_UIS.md`)](docs/THIRD_PARTY_UIS.md)** — Connect Strata Desktop, Unsloth Studio, Cherry Studio, Open WebUI, Chatbox, or any OpenAI / Anthropic client to `http://127.0.0.1:8080/v1`.
 - **[Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md)** — `qwen4 doctor`, `hf_xet` downloads, CUDA runtime libs, 12 GB VRAM / WSL2 RAM tips, 16 GB Mac memory headroom, and client integration fixes.
 - **[Safety & Security (`docs/SAFETY.md`)](docs/SAFETY.md)** — Localhost defaults, `--phone` Bearer auth, non-destructive config backups, weight provenance, and agentic tool execution boundaries.
 - **[Agent & Developer Guide (`AGENTS.md`)](AGENTS.md)** — Engine architecture (`sm_120a`, `sm_80..120`, Metal 3.1), build commands, and strict Gate A (`0`-diff) / Gate B verification rules.

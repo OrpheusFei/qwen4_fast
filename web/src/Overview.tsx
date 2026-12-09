@@ -24,13 +24,6 @@ import {
 /* Static content                                                      */
 /* ------------------------------------------------------------------ */
 
-const DAY2: [string, string][] = [
-  ['qwen4', 'Launch your configured local setup (<1s if daemon is warm)'],
-  ['qwen4 connect', 'Preview, write, or smoke-check harness configs (OpenCode, Claude Code, Codex, Hermes, Pi)'],
-  ['qwen4 doctor', 'Run GPU, binary, weights, harness & live server diagnostics'],
-  ['qwen4 update', 'Check for or install latest prebuilt qwen4_fast release binaries'],
-];
-
 type DemoKey = 'chat' | 'opencode' | 'fp6' | 'iq3';
 type ChatViewKey = 'video' | 'artifacts' | 'workspace' | 'light';
 
@@ -355,22 +348,6 @@ function Hero() {
               ))}
             </code>
             <CopyButton text={cmd} />
-          </div>
-          <p className="install-caption">
-            <span className="mono">12.2 MiB</span> Linux / <span className="mono">138 KiB</span> Mac native engine ·
-            zero PyTorch · <span className="mono">hf_xet</span> resumable download · OpenCode + local chat on{' '}
-            <span className="mono">127.0.0.1:8080</span>
-          </p>
-          <div className="day2" aria-label="Commands available after install">
-            <span className="day2-label">After install</span>
-            {DAY2.map(([c, what]) => (
-              <span className="day2-chip mono" key={c} tabIndex={0} aria-label={`${c}: ${what}`}>
-                {c}
-                <span className="day2-tip" role="tooltip">
-                  {what}
-                </span>
-              </span>
-            ))}
           </div>
         </div>
       </div>
@@ -850,6 +827,315 @@ function Explorer() {
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Bring your own UI                                                   */
+/* ------------------------------------------------------------------ */
+
+const BASE_URL = 'http://127.0.0.1:8080/v1';
+const MODEL_ID = 'qwen4-35b-a3b';
+const API_KEY = 'local';
+const UI_GUIDE_URL = `${data.repoUrl}/blob/main/docs/THIRD_PARTY_UIS.md`;
+
+const ENDPOINT: { label: string; value: string; note: string }[] = [
+  { label: 'Base URL', value: BASE_URL, note: 'OpenAI-compatible' },
+  { label: 'Model', value: MODEL_ID, note: 'auto-listed via /v1/models' },
+  { label: 'API key', value: API_KEY, note: 'or your --phone token' },
+];
+
+type UiKey = 'strata' | 'unsloth' | 'cherry' | 'openwebui' | 'chatbox' | 'more';
+
+interface UiGuide {
+  key: UiKey;
+  tab: ReactNode;
+  name: string;
+  kind: string;
+  href: string;
+  hrefLabel: string;
+  steps: ReactNode[];
+  fields: [string, string][];
+  why: ReactNode;
+  tip: ReactNode;
+}
+
+const Path = ({ children }: { children: ReactNode }) => <span className="byo-path">{children}</span>;
+
+const FREE_VRAM = "Unload or stop the app's own local model first so two engines aren't competing for VRAM.";
+
+const UI_GUIDES: UiGuide[] = [
+  {
+    key: 'strata',
+    tab: 'Strata Desktop',
+    name: 'Strata Desktop',
+    kind: 'Desktop app · OpenAI Chat',
+    href: 'https://github.com/Niko1221/Strata',
+    hrefLabel: 'Niko1221/Strata',
+    steps: [
+      <>Stop Strata&apos;s built-in local engine so your GPU VRAM is free.</>,
+      <>
+        Open <Path>Settings → Models → Add custom connection</Path> and fill in the fields below.
+      </>,
+      <>
+        Fetch / save models, then pick <span className="mono">{MODEL_ID}</span> in the chat model picker.
+      </>,
+    ],
+    fields: [
+      ['Display name', 'qwen4_fast'],
+      ['Base URL', BASE_URL],
+      ['Protocol', 'OpenAI Chat (openai-chat)'],
+      ['API key', 'local (or blank)'],
+      ['Reasoning format', 'auto'],
+    ],
+    why: 'You get Strata’s desktop chat, files, and live preview, with qwen4_fast doing the inference.',
+    tip: <>Stop Strata&apos;s built-in engine before chatting so two engines aren&apos;t competing for VRAM.</>,
+  },
+  {
+    key: 'unsloth',
+    tab: 'Unsloth Studio',
+    name: 'Unsloth Studio',
+    kind: 'Desktop app · Model server',
+    href: 'https://github.com/unslothai/unsloth',
+    hrefLabel: 'unslothai/unsloth',
+    steps: [
+      <>Unload any local model inside Unsloth Studio to free VRAM.</>,
+      <>
+        Open <Path>Settings → Connections → Model Servers</Path> and add a <b>llama.cpp</b> or <b>vLLM</b>{' '}
+        server (recommended), or <b>Custom</b> OpenAI-compatible.
+      </>,
+      <>Enter the base URL, key, and model below, then select it in chat.</>,
+    ],
+    fields: [
+      ['Server type', 'llama.cpp / vLLM / Custom'],
+      ['Base URL', BASE_URL],
+      ['API key', API_KEY],
+      ['Model', MODEL_ID],
+    ],
+    why: (
+      <>
+        You get Studio&apos;s full desktop UI (artifacts, branching / rewind, RAG, web search, MCP, sandboxed tools),
+        with qwen4_fast doing the inference. The llama.cpp / vLLM types keep{' '}
+        <span className="mono">chat_template_kwargs</span> and <span className="mono">top_k</span> /{' '}
+        <span className="mono">min_p</span>, and Studio&apos;s tool-call healing stays on.
+      </>
+    ),
+    tip: FREE_VRAM,
+  },
+  {
+    key: 'cherry',
+    tab: 'Cherry Studio',
+    name: 'Cherry Studio',
+    kind: 'Desktop app · OpenAI-compatible',
+    href: 'https://cherry-ai.com',
+    hrefLabel: 'cherry-ai.com',
+    steps: [
+      <>
+        Open <Path>Settings → Model Providers → Add</Path> with Provider Type <b>OpenAI</b>.
+      </>,
+      <>Set the API host and key below.</>,
+      <>
+        Add the model <span className="mono">{MODEL_ID}</span> and select it in a chat.
+      </>,
+    ],
+    fields: [
+      ['Provider type', 'OpenAI'],
+      ['API host', BASE_URL],
+      ['API key', API_KEY],
+      ['Model', MODEL_ID],
+    ],
+    why: 'qwen4_fast shows up as one more provider in Cherry Studio’s desktop chat, next to the ones you already use.',
+    tip: FREE_VRAM,
+  },
+  {
+    key: 'openwebui',
+    tab: 'Open WebUI',
+    name: 'Open WebUI',
+    kind: 'Self-hosted web app · OpenAI API',
+    href: 'https://openwebui.com',
+    hrefLabel: 'openwebui.com',
+    steps: [
+      <>
+        Open <Path>Admin Panel → Settings → Connections → OpenAI API</Path>.
+      </>,
+      <>
+        Add <span className="mono">{BASE_URL}</span> with key <span className="mono">{API_KEY}</span>. Models come
+        from <span className="mono">GET /v1/models</span>.
+      </>,
+      <>
+        Or set it at launch: <span className="mono">OPENAI_API_BASE_URL={BASE_URL}</span>{' '}
+        <span className="mono">OPENAI_API_KEY={API_KEY}</span>.
+      </>,
+    ],
+    fields: [
+      ['Connection', 'OpenAI API'],
+      ['URL', BASE_URL],
+      ['Key', API_KEY],
+      ['In Docker Desktop', 'http://host.docker.internal:8080/v1'],
+    ],
+    why: 'You get a self-hosted, multi-user web chat on your LAN, with qwen4_fast doing the inference.',
+    tip: (
+      <>
+        Open WebUI also defaults to port <span className="mono">8080</span>, so run it on another port (for example{' '}
+        <span className="mono">-p 3000:8080</span> or <span className="mono">--port 3000</span>). On Linux Docker,
+        use <span className="mono">--network=host</span>, because qwen4_fast listens on loopback only.
+      </>
+    ),
+  },
+  {
+    key: 'chatbox',
+    tab: 'Chatbox',
+    name: 'Chatbox',
+    kind: 'Desktop / mobile app · OpenAI-compatible',
+    href: 'https://chatboxai.app',
+    hrefLabel: 'chatboxai.app',
+    steps: [
+      <>
+        Open <Path>Settings → Model Provider → Add Custom Provider</Path>.
+      </>,
+      <>
+        Choose API Mode <b>OpenAI API Compatible</b> and set the host and key below.
+      </>,
+      <>
+        Set the model to <span className="mono">{MODEL_ID}</span> and start chatting.
+      </>,
+    ],
+    fields: [
+      ['API mode', 'OpenAI API Compatible'],
+      ['API host', BASE_URL],
+      ['API key', API_KEY],
+      ['Model', MODEL_ID],
+    ],
+    why: 'A lightweight chat client for desktop and phone, with qwen4_fast doing the inference.',
+    tip: (
+      <>
+        On a phone, run <span className="mono">qwen4 --phone</span> and use its Tailscale / LAN URL and Bearer token
+        instead of <span className="mono">127.0.0.1</span> / <span className="mono">local</span>.
+      </>
+    ),
+  },
+  {
+    key: 'more',
+    tab: (
+      <>
+        More <span className="seg-meta">/v1</span>
+      </>
+    ),
+    name: 'Any OpenAI / Anthropic client',
+    kind: 'Jan · AnythingLLM · LobeChat · LibreChat · Msty · Enchanted · SillyTavern',
+    href: UI_GUIDE_URL,
+    hrefLabel: 'docs/THIRD_PARTY_UIS.md',
+    steps: [
+      <>
+        Start the server: <span className="mono">qwen4 chat</span> (or <span className="mono">python3 tools/serve.py</span>
+        ).
+      </>,
+      <>
+        In the app&apos;s custom-endpoint setting, enter the OpenAI base URL, or the Anthropic one if the app speaks the
+        Anthropic API.
+      </>,
+      <>
+        Use key <span className="mono">{API_KEY}</span> and model <span className="mono">{MODEL_ID}</span>.
+      </>,
+    ],
+    fields: [
+      ['OpenAI base URL', BASE_URL],
+      ['Anthropic base URL', 'http://127.0.0.1:8080'],
+      ['API key', API_KEY],
+      ['Model', MODEL_ID],
+    ],
+    why: (
+      <>
+        One server speaks <span className="mono">/v1/chat/completions</span>, <span className="mono">/v1/responses</span>,
+        and <span className="mono">/v1/messages</span>, so any client that speaks one of them can connect.
+      </>
+    ),
+    tip: FREE_VRAM,
+  },
+];
+
+function ThirdPartyUIs() {
+  const [active, setActive] = useState<UiKey>('strata');
+  const g = UI_GUIDES.find((x) => x.key === active) ?? UI_GUIDES[0];
+
+  return (
+    <section className="section" id="byo-ui" aria-labelledby="byo-heading">
+      <div className="section-head byo-head">
+        <p className="eyebrow-text mono">Bring your own UI</p>
+        <h2 id="byo-heading">Use with Strata, Unsloth Studio &amp; third-party UIs</h2>
+        <p className="section-lead">
+          Already have a chat app you like? Point it at the local server. qwen4_fast speaks OpenAI{' '}
+          <span className="mono">/v1/chat/completions</span>, <span className="mono">/v1/responses</span>, and
+          Anthropic <span className="mono">/v1/messages</span>, with the same 0-diff engine behind every app.
+        </p>
+      </div>
+
+      <div className="byo-endpoint" role="group" aria-label="Local endpoint details">
+        {ENDPOINT.map((f) => (
+          <div className="byo-field" key={f.label}>
+            <div className="byo-field-text">
+              <span className="byo-field-label">
+                {f.label} <span className="byo-field-note mono">{f.note}</span>
+              </span>
+              <code className="byo-field-val mono">{f.value}</code>
+            </div>
+            <CopyButton text={f.value} />
+          </div>
+        ))}
+      </div>
+
+      <Segmented
+        label="Third-party UI"
+        className="byo-tabs"
+        value={active}
+        onChange={setActive}
+        options={UI_GUIDES.map((x) => ({ value: x.key, label: x.tab }))}
+      />
+
+      <div className="byo-panel" role="region" aria-label={`${g.name} setup`}>
+        <div className="byo-main">
+          <header className="byo-panel-head">
+            <h3 className="byo-name">{g.name}</h3>
+            <span className="byo-kind mono">{g.kind}</span>
+          </header>
+
+          <ol className="byo-steps">
+            {g.steps.map((s, i) => (
+              <li key={i}>
+                <span className="byo-step-n mono" aria-hidden="true">
+                  {String(i + 1).padStart(2, '0')}
+                </span>
+                <span className="byo-step-body">{s}</span>
+              </li>
+            ))}
+          </ol>
+
+          <dl className="byo-kv">
+            {g.fields.map(([k, v]) => (
+              <div className="byo-kv-row" key={k}>
+                <dt>{k}</dt>
+                <dd className="mono">{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+
+        <aside className="byo-side">
+          <div className="byo-note">
+            <span className="byo-note-h">Why it pairs well</span>
+            <p>{g.why}</p>
+          </div>
+          <div className="byo-note byo-note-tip">
+            <span className="byo-note-h">VRAM &amp; network tip</span>
+            <p>{g.tip}</p>
+          </div>
+          <div className="byo-links mono">
+            {g.href !== UI_GUIDE_URL && <ExtLink href={g.href}>{g.hrefLabel} ↗</ExtLink>}
+            <ExtLink href={UI_GUIDE_URL}>Full guide: docs/THIRD_PARTY_UIS.md ↗</ExtLink>
+          </div>
+        </aside>
+      </div>
+    </section>
+  );
+}
+
 export default function Overview() {
   return (
     <>
@@ -857,6 +1143,7 @@ export default function Overview() {
       <Showcase />
       <Tiers />
       <Explorer />
+      <ThirdPartyUIs />
     </>
   );
 }
