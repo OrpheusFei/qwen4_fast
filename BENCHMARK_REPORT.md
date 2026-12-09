@@ -2,7 +2,9 @@
 
 > **Model**: `Qwen4-35B-A3B-NVFP4` (35B total / ~3B active MoE, 40 layers = 30 GDN + 10 QSA + 256-expert NVFP4 MoE + 81× HyperConnections + Layer-1 Engram/PLE zero-copy UVA) + `DFlash2` 5-layer speculative drafter (`K = 8`).
 > **Hardware**: `1× NVIDIA GeForce RTX 5090` (Blackwell `sm_120a`, 170 SMs, 32 GB GDDR7 `1,792 GB/s`, 96 MiB L2, 575 W, CUDA 13.2.86, zero-Python C++17/CUDA engine, `24.45 / 31.36 GiB` VRAM used, `6.91 GiB` free).
-> **Date**: December 6, 2026.
+> **Date**: December 6, 2026 (Updated December 9, 2026 with `v0.3.1` 5-Card Apples-to-Apples vs `Strata v0.2.29` & `Basalt v0.7.2` Addendum).
+
+> **`v0.3.1` Addendum (Dec 9, 2026):** For the complete Carbon-High-audited 5-card apples-to-apples suite vs official **`Strata v0.2.29`** (`RTX 3070 8 GB`, `RTX 4070 12 GB`, `RTX 3090 24 GB`, `RTX 4090 24 GB`, `RTX 5090 32 GB`) and the direct RTX 5090 575 W comparison against **`Basalt v0.7.2`** (`NVFP4` — where Basalt v0.7.2 reached `727.5` greedy / `708.9` sample 16P decode and `35K` prefill vs `qwen4_fast --fp4` `669.3` / `626.7` decode, `5.4×` faster short TTFT `0.022s` vs `0.119s`, `+8.6%` greedy Edit, and `--fp6` `10/12` vs `9/12` sanity), see **[`docs/BENCHMARKS.md#2-5-card-apples-to-apples-vs-strata-v0229--blackwell-basalt-v072-v031`](docs/BENCHMARKS.md)** and raw receipts in `benchmarks/a2a_*`.
 
 ---
 
