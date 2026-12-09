@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T07:30:00Z",
+  "generatedAt": "2026-12-09T19:00:00Z",
   "repoUrl": "https://github.com/chenwainuo/qwen4_fast",
   "hfUrl": "https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast",
   "llamacppBuild": "aa16847",
@@ -24,15 +24,15 @@
       "avgOutLabel": "HumanEval-164 avg (--fp4 DFlash2)",
       "peakOut": 1713.8,
       "peakOutLabel": "HumanEval-164 peak (--fp4)",
-      "prefill": 18320.7,
-      "prefillLabel": "2K FP8 KV prefill",
-      "hePass1": "148/164 (90.2%)",
-      "exactParity": "10/10 0-Diff",
+      "prefill": 28050.8,
+      "prefillLabel": "4K W23.4 prefill (35.1K --pf-moe-w4a4, 37.7K peak @400W)",
+      "hePass1": "152/164 (92.7%)",
+      "exactParity": "10/10 + 3/3 0-Diff",
       "speedSimilarTo": "19\u00d7 Sonnet 4.5",
-      "benchSimilarTo": ">Haiku 4.5 (90.2% HE)",
+      "benchSimilarTo": ">Haiku 4.5 (92.7% HE)",
       "speedupAvg": 6.47,
       "speedupPeak": 7.49,
-      "speedupPrefill": 1.97,
+      "speedupPrefill": 3.01,
       "llamacpp": {
         "ngl": 99,
         "tg256": 228.86,
@@ -41,8 +41,8 @@
       },
       "settings": "--fp4 \u00b7 FP8 KV \u00b7 256K\u20131M ctx",
       "deployCmd": "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh  # auto-selects NVFP4 track; pass --fp4",
-      "logPath": "benchmarks/multi_gpu/rtx5090",
-      "notes": "Higher precision (NVFP4/MXFP6) than llama.cpp IQ3_XXS baseline on the exact same GPU."
+      "logPath": "benchmarks/rtx5090_prefill_w23",
+      "notes": "Wave 23.4 cuBLASLt NVFP4 + W4A8 MoE prefill (400W host cap): 28.1K 4K / 28.5K 8K / 24.3K 16K / 19.9K 128K (31.3K peak; 35.1K 4K / 37.7K peak / 13.4K 1M with opt-in --pf-moe-w4a4), 11/12 standard-v1 sanity, 152/164 HE-164. Decode metrics from multi_gpu/rtx5090."
     },
     {
       "id": "rtx5090_fp6",
@@ -64,25 +64,25 @@
       "avgOutLabel": "HumanEval-164 avg (--fp6 DFlash2)",
       "peakOut": 1632.8,
       "peakOutLabel": "HumanEval-164 peak (--fp6)",
-      "prefill": 16900.9,
-      "prefillLabel": "2K FP8 KV prefill",
+      "prefill": 24960.8,
+      "prefillLabel": "4K W23.4 prefill (28.5K peak @400W)",
       "hePass1": "149/164 (90.9%)",
-      "exactParity": "164/164 0-Diff",
+      "exactParity": "164/164 + 3/3 0-Diff",
       "speedSimilarTo": "17\u00d7 Sonnet 4.5",
       "benchSimilarTo": ">Haiku 4.5 (90.9% HE)",
       "speedupAvg": 5.99,
       "speedupPeak": 7.13,
-      "speedupPrefill": 1.81,
+      "speedupPrefill": 2.68,
       "llamacpp": {
         "ngl": 99,
         "tg256": 228.86,
         "pp2048": 9312.67,
         "pp8192": 9278.93
       },
-      "settings": "--fp6 \u00b7 FP8 KV \u00b7 256K\u20131M ctx",
+      "settings": "--fp6 \u00b7 FP8 KV \u00b7 256K\u2013512K ctx",
       "deployCmd": "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh  # auto-selects NVFP4 track; pass --fp6",
-      "logPath": "benchmarks/multi_gpu/rtx5090",
-      "notes": "Higher precision (NVFP4/MXFP6) than llama.cpp IQ3_XXS baseline on the exact same GPU."
+      "logPath": "benchmarks/rtx5090_prefill_w23",
+      "notes": "Wave 23.4 cuBLASLt MXFP8 + zero-loss W4A8 MoE prefill (400W host cap): 25.0K 4K / 25.1K 8K / 22.1K 16K / 18.6K 128K (28.5K peak), lower KLD vs BF16 (0.1339 vs 0.1390), 10/12 standard-v1 sanity, 149/164 HE-164, 191/200 GSM8K. Decode metrics from multi_gpu/rtx5090."
     },
     {
       "id": "pro4500_fp4",

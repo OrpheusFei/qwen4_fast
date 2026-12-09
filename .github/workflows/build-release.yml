@@ -32,7 +32,7 @@ jobs:
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
             -gencode=arch=compute_120a,code=sm_120a \
             -Xcompiler -fopenmp \
-            csrc/engine.cu -o qwen4_fast -lcudart
+            csrc/engine.cu -o qwen4_fast -lcudart -lcublasLt
           ls -lh qwen4_fast_iq qwen4_fast
           tar -czf qwen4_fast-linux-x86_64.tar.gz qwen4_fast_iq qwen4_fast
 
@@ -68,7 +68,7 @@ jobs:
             csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc ^
             -gencode=arch=compute_120a,code=sm_120a ^
-            csrc\engine.cu -o qwen4_fast.exe -lcudart
+            csrc\engine.cu -o qwen4_fast.exe -lcudart -lcublasLt
 
       - name: Package self-contained Windows zip (no CUDA Toolkit required by user)
         shell: pwsh

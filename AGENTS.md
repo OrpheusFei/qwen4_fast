@@ -28,7 +28,7 @@ This file gives coding agents (OpenCode, Claude Code, Codex, Antigravity, etc.) 
 # 1. Blackwell sm_120a engine (CUDA 12.8+):
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode=arch=compute_120a,code=sm_120a \
-  -Xcompiler -fopenmp csrc/engine.cu -o qwen4_fast -lcudart
+  -Xcompiler -fopenmp csrc/engine.cu -o qwen4_fast -lcudart -lcublasLt
 
 # 2. Multi-arch GGUF/IQ engine (sm_80..120 fatbin, or target your local sm_XX):
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc \

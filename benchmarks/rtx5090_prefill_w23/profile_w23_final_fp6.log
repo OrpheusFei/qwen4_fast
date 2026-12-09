@@ -1,0 +1,61 @@
+Loaded /root/models/nvfp4/qwen4_gpu.q4b: 1097 tensors (23.04 GB) to GPU in 1.92s (12.0 GB/s)
+Loaded /root/models/nvfp4/dflash2.q4b: 108 tensors (1.05 GB) to GPU in 0.09s (11.3 GB/s)
+Loaded 128 FP8 PLE shards (20.48 GB) into zero-copy UVA pinned RAM in 3.24s (6.3 GB/s)
+Engine initialized + CUDA Graphs captured! Context=262144 (FP8 KV: 2.54 GiB, QSA-Top2048, pf_C=4096) | VRAM used: 28.89 / 31.40 GiB (2.50 GiB free)
+
+=== PROFILE TARGET DECODE (B=1, active_experts_L0=8, hc=FP8, sh=MXFP8, attn=MXFP6, moe=F16TC) — L2-warm vs TRUE COLD GDDR7 ===
+  HC (80x):       warm  0.489 ms | COLD  0.658 ms  (342 MB -> 520 GB/s)
+  GDN proj (30x): warm  0.367 ms | COLD  0.647 ms  (793 MB -> 1225 GB/s)
+  GDN core (30x): warm  0.164 ms | COLD  0.160 ms
+  QSA proj (10x): warm  0.084 ms | COLD  0.160 ms  (213 MB -> 1334 GB/s)
+  QSA attn (10x): warm  0.116 ms
+  MoE route(40x): warm  0.186 ms | COLD  0.148 ms
+  MoE GU   (40x): warm  0.221 ms | COLD  0.337 ms  (378 MB -> 1121 GB/s)
+  MoE Down (40x): warm  0.133 ms | COLD  0.211 ms  (189 MB -> 893 GB/s)
+  Shared   (40x): warm  0.176 ms | COLD  0.238 ms  (124 MB -> 522 GB/s)
+  LM Head  (1x):  COLD  0.318 ms                 (397 MB -> 1249 GB/s)
+  jmeans Exact:   1/1 bit-exact vs BF16 (MXFP6) | avg_survivors = 22.0 / 248320 (99.991% pruned!)
+  COLD SUM:             2.993 ms | FULL GRAPH:  2.920 ms (342.4 steps/s)
+
+=== PROFILE TARGET VERIFY (B=8, active_experts_L0=30, hc=FP8, sh=MXFP8, attn=MXFP6, moe=F16TC) — L2-warm vs TRUE COLD GDDR7 ===
+  HC (80x):       warm  0.555 ms | COLD  0.709 ms  (342 MB -> 483 GB/s)
+  GDN proj (30x): warm  0.451 ms | COLD  0.729 ms  (793 MB -> 1088 GB/s)
+  GDN core (30x): warm  0.265 ms | COLD  0.263 ms
+  QSA proj (10x): warm  0.106 ms | COLD  0.182 ms  (213 MB -> 1173 GB/s)
+  QSA attn (10x): warm  0.156 ms
+  MoE route(40x): warm  0.223 ms | COLD  0.192 ms
+  MoE GU   (40x): warm  0.536 ms | COLD  0.788 ms  (1416 MB -> 1796 GB/s)
+  MoE Down (40x): warm  0.254 ms | COLD  0.430 ms  (708 MB -> 1647 GB/s)
+  Shared   (40x): warm  0.227 ms | COLD  0.273 ms  (124 MB -> 454 GB/s)
+  LM Head  (1x):  COLD  0.335 ms                 (397 MB -> 1188 GB/s)
+  jmeans Exact:   8/8 bit-exact vs BF16 (MXFP6) | avg_survivors = 388.8 / 248320 (99.843% pruned!)
+  COLD SUM:             4.056 ms | FULL GRAPH:  4.602 ms (217.3 steps/s)
+
+=== PROFILE DFLASH2 CUDA GRAPHS (fp8=1, nvfp4_lm=1, df_vocab=32768, pdl=1, hc=FP8[16s=1,ns=1], sh=MXFP8, attn=MXFP6, moe=F16TC, tgt_lm=jmeans-MXFP6-EXACT-BF16) ===
+  ingest_only(5):  0.041 ms
+  commit+rb(5):    0.178 ms
+  draft_block:     0.326 ms (of which lmhead_topk16 = 0.042 ms)
+  MEGA DRAFT+VER:  4.676 ms (213.9 spec steps/s!)
+  MEGA FULL STEP:  4.392 ms (227.7 spec steps/s! — rollback 100% overlapped!)
+
+=== PROFILE WAVE 22 PREFILL (C=4096) & LONG-CTX QSA DECODE (QSA-Top2048) ===
+  DFlash2 draft @ctx=2048:    0.363 ms (TC Split-KV!)
+  PF full chunk(4096, pos=0): 143.75 ms (28493.8 tok/s)
+    PF PLE (1x):               4.06 ms
+    PF HC (80x):              13.89 ms
+    PF AttnProj (40x):        27.62 ms
+    PF GDN Conv1D (30x):       1.06 ms
+    PF GDN WY (30x):          16.58 ms
+    PF QSA @pos=0 (10x):      13.06 ms
+    PF Shared (40x):           3.20 ms
+    PF Router+Bucket (40x):    2.95 ms
+    PF MoE F16TC-32 (40x):    79.88 ms
+    PF MoE W4A8-128 (40x):    50.04 ms
+    PF MoE W4A4-128 (40x):    29.56 ms
+    PF Combine+Norm (80x):    13.29 ms
+    PF QSA FP8TC @ 8K (10x):  31.03 ms
+    PF QSA FP8TC@128K (10x):  79.51 ms
+  DECODE Split-KV @128K B=1:  0.410 ms (10x QSA)
+  DECODE Split-KV @128K B=8:  0.609 ms (10x QSA)
+  DECODE Split-KV @256K B=1:  0.553 ms (10x QSA)
+  DECODE Split-KV @256K B=8:  0.676 ms (10x QSA)

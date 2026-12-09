@@ -576,7 +576,7 @@ else
         echo "  Compiling qwen4_fast for Blackwell sm_120a..."
         backup_existing_binary "qwen4_fast"
         nvcc -O3 -std=c++17 -Icsrc -gencode=arch=compute_120a,code=sm_120a --use_fast_math \
-          -Xcompiler -fopenmp -lineinfo csrc/engine.cu -o qwen4_fast.new -lcudart
+          -Xcompiler -fopenmp -lineinfo csrc/engine.cu -o qwen4_fast.new -lcudart -lcublasLt
         mv -f qwen4_fast.new qwen4_fast
       else
         echo "  Compiling qwen4_fast_iq for sm_${SM_NUM}..."

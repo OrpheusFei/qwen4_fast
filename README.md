@@ -126,7 +126,8 @@ Measured on the exact same **RTX 5090 32 GB (575 W, Ryzen 9 7945HX, PCIe Gen5 x1
 | **10,240-tok 5-File Feature Build (13K prompt)** | **12.14s** (**21.0 GiB**) | 15.45s (25.9 GiB) | 16.59s (26.6 GiB) |
 | **Idle Server VRAM** | **20.8 GiB** (`21,256 MiB`) | 25.9 GiB (`26,550 MiB`) | 26.6 GiB (`27,200 MiB`) |
 
-- **Honest framing:** Basalt v0.7.2 leads on Blackwell-only NVFP4 35K prefill, overall 5090 NVFP4 decode (`708.9–727.5` vs `626.7–669.3` tok/s), sample Edit, 10K generation (`12.14s` vs `15.45s`), and lower VRAM (`20.8` vs `25.9 GiB` idle). `qwen4_fast` leads on short-prompt TTFT (`0.022s` vs `0.119s`, `5.4×` faster) & short total latency (`0.93s` vs `1.01s`), greedy Edit (`+8.6%`), `--fp6` sanity (`10/12` vs `9/12`) & exact BF16 `lm_head`, and cross-generation NVIDIA (`sm_80..sm_120a`) + Apple Silicon Metal 3.1 support.
+- **Honest framing:** In the locked 575 W comparison above (pre-Wave 23), Basalt v0.7.2 led on Blackwell-only NVFP4 35K prefill, overall 5090 NVFP4 decode (`708.9–727.5` vs `626.7–669.3` tok/s), sample Edit, 10K generation (`12.14s` vs `15.45s`), and lower VRAM (`20.8` vs `25.9 GiB` idle). `qwen4_fast` led on short-prompt TTFT (`0.022s` vs `0.119s`, `5.4×` faster) & short total latency (`0.93s` vs `1.01s`), greedy Edit (`+8.6%`), `--fp6` sanity (`10/12` vs `9/12`) & exact BF16 `lm_head`, and cross-generation NVIDIA (`sm_80..sm_120a`) + Apple Silicon Metal 3.1 support.
+- **Wave 23.4 Blackwell `sm_120a` Prefill Upgrade (`cuBLASLt` MXFP8/NVFP4 + `W4A8` MoE):** On a `400 W`-capped RTX 5090 host (`-30%` below stock 575 W TDP), Wave 23.4 lifts `qwen4_fast` prefill by **`1.7×–2.4×`** with **lower KLD vs BF16** (`0.1339` vs `0.1390` `--fp6`, `0.2379` vs `0.2505` `--fp4`) and **zero decode regression**: default zero-loss `W4A8` hits **`28.5K` peak / `25.0K` 4K / `22.1K` 16K** (`--fp6`, `10/12` `standard-v1` sanity, `149/164` HE-164) and **`31.3K` peak / `28.1K` 4K / `24.3K` 16K** (`--fp4`, `11/12` `standard-v1` sanity, `152/164` HE-164), while opt-in `--fp4 --pf-moe-w4a4` reaches **`37.7K` peak / `35.1K` 4K / `27.1K` 16K / `13.4K` at `1M` context** (`148/164` HE-164). Raw receipts: [`benchmarks/rtx5090_prefill_w23/SUMMARY.md`](benchmarks/rtx5090_prefill_w23/SUMMARY.md).
 - **Full methodology disclosures** (Shard 1 SHA-256 hashes, PLE Shard 2 sizes, `ADAPT_FETCH` on Strata ≤16 GB, `--kv-resident`, `RLIMIT_MEMLOCK=0`, `3070` 125 GiB host RAM, `cuobjdump`/`ptxas` spill audit): see **[`docs/BENCHMARKS.md#2-5-card-apples-to-apples-vs-strata-v0229--blackwell-basalt-v072-v031`](docs/BENCHMARKS.md)**.
 
 </details>
@@ -137,8 +138,8 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 
 | Device | Memory | Quant | Raw `T=1` | Avg Out | Peak | Prefill | vs `llama.cpp` | HE-164 `pass@1` |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | 18,321 | **6.5×** | 90.2% |
-| **RTX 5090** (`--fp6`) | 32 GB | `NVFP4+MXFP6` | 346 | **1,371** | 1,633 | 16,901 | **6.0×** | 90.9% |
+| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388 | **1,480** | 1,714 | **28,051\*** *(35.1K W4A4)* | **6.5×** | **92.7%** *(W23)* |
+| **RTX 5090** (`--fp6`) | 32 GB | `NVFP4+MXFP6` | 346 | **1,371** | 1,633 | **24,961\*** *(28.5K peak)* | **6.0×** | 90.9% |
 | **RTX PRO 4500** (`--fp4` / `--fp6`) | 32 GB | `NVFP4` / `MXFP6` | 247 / 217 | **906** / **838** | 1,051 / 1,000 | 9,022 / 8,239 | **5.8×** / **5.4×** | 90.2% / 90.9% |
 | **RTX 4090** | 24 GB | `IQ3_XXS` | 178 | **780** | 1,230 | 12,069 | **5.2×** | 90.2% |
 | **RTX 5080** | 16 GB | `IQ3_XXS` | 156 | **653** | 826 | 7,403 | **4.0×** | 90.9% |
@@ -154,6 +155,7 @@ Directly measured on physical hardware (single-stream deterministic greedy `temp
 | **RTX 3060** | 12 GB | `IQ3_XXS` | 55 | **178** | 203 | 811 | **155×\*** | 91.5% |
 | **Apple M2 Pro** *(Metal 3.1 W12/13)* | 16 GB Unified | `IQ3_XXS` | **19.4** *(W13)* | **56.6** *(W12)* | **69.8** | **214.4** *(pp8192)* | **4.3×** *(6.8× Metal)* | 91.5% |
 
+- **Blackwell `sm_120a` Wave 23.4 Prefill (`*`):** RTX 5090 `Prefill` shows `4K` `cuBLASLt` + zero-loss `W4A8` MoE throughput measured on a `400 W`-capped host (`31.3K` `--fp4` / `28.5K` `--fp6` peak; `35.1K` `4K` / `37.7K` peak / `13.4K` `1M` with opt-in `--pf-moe-w4a4`; raw logs: [`benchmarks/rtx5090_prefill_w23/SUMMARY.md`](benchmarks/rtx5090_prefill_w23/SUMMARY.md)).
 - **Apple Silicon Metal Wave 13 highlights:** restricted `98K + special-tail` draft vocab cuts `DFlash2` draft to **`5.65 ms`** (`5.42 ms` GPU), `SamLookup` Suffix Automaton `T=64` burst verify lifts code-edit acceptance to **`14.07×`** (`+47%`), `2×2` prefill `sgMMA` hits **`214.4 tok/s`** (`pp2048`/`pp8192`), raw `NoSpec` reaches **`19.4 tok/s`** in a safe **`9.76 GiB`** wired ceiling (`10/10 0-Diff`), while stock `llama.cpp` `-ngl 99` OOM-crashes on 16 GB Macs.
 - **Full 17-device matrix** (including `L40S`, `RTX A6000`, `RTX 4070 Ti SUPER`, `RTX 4070 Ti`, `RTX 2000 Ada`), host caveats (`*`), `2K → 1M` Needle-in-a-Haystack scaling, and raw logs: **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** · **[Live Interactive Dashboard](https://qwen4-fast.vercel.app/#benchmarks)**.
 

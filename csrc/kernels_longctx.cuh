@@ -29,9 +29,9 @@ namespace q4 {
 // ============================================================================
 
 constexpr int QSA_SPLIT_KV    = 170; // Wave 21: 2 kvh x 170 splits = 340 CTAs (EXACT 2.00 WAVES on 170 SMs!)
-constexpr int PF_MAX_C        = 2688;// Max tokens per prefill chunk (Wave 21D: 2688 = 42*64 = 21*128 = 168*16 -> 336 QSA CTAs = 1.98 exact waves on 170 SMs!)
-constexpr int PF_MOE_TILE     = 32;  // Up to 32 tokens per expert tile in prefill MoE
-constexpr int PF_MAX_TILES    = (PF_MAX_C * TOP_K) / PF_MOE_TILE + NUM_EXPERTS; // exact worst-case tile count (928)
+constexpr int PF_MAX_C        = 4096;// Max tokens per prefill chunk (Wave 23.2: 4096 = 64*64 = 32*128 -> 128 toks/expert, 1-chunk 4K!)
+constexpr int PF_MOE_TILE     = 32;  // Up to 32 tokens per expert tile in legacy F16TC prefill MoE
+constexpr int PF_MAX_TILES    = (PF_MAX_C * TOP_K) / PF_MOE_TILE + NUM_EXPERTS; // exact worst-case tile count (1280)
 
 struct PrefillMoeWorklist {
     int num_tiles;

@@ -126,8 +126,8 @@ Measured on the exact same **RTX 5090 32 GB (575 W, AMD Ryzen 9 7945HX, PCIe Gen
 
 | GPU | VRAM | Quant | Raw `T=1` | Avg Out *(HE-164)* | Peak | Prefill | `llama.cpp` `-ngl` / `tg256` / `pp2048` | Speedup | HE-164 `pass@1` | Parity | Raw Logs |
 |---|---|---|---:|---:|---:|---:|---|---:|---:|:---:|---|
-| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388.1 | **1,480.4** | 1,713.8 | 18,321 | `99` / `228.9` / `9,313` | **6.5×** | 148/164 (90.2%) | `10/10` `0-Diff` | [`rtx5090`](../benchmarks/multi_gpu/rtx5090) |
-| **RTX 5090** (`--fp6`) | 32 GB | `NVFP4+MXFP6` | 346.1 | **1,370.9** | 1,632.8 | 16,901 | `99` / `228.9` / `9,313` | **6.0×** | 149/164 (90.9%) | `164/164` `0-Diff` | [`rtx5090`](../benchmarks/multi_gpu/rtx5090) |
+| **RTX 5090** (`--fp4`) | 32 GB | `NVFP4` | 388.1 | **1,480.4** | 1,713.8 | **28,051\*** *(35,082 W4A4)* | `99` / `228.9` / `9,313` | **6.5×** | 152/164 (92.7%) | `10/10` + `3/3` `0-Diff` | [`rtx5090`](../benchmarks/multi_gpu/rtx5090) · [`w23`](../benchmarks/rtx5090_prefill_w23/SUMMARY.md) |
+| **RTX 5090** (`--fp6`) | 32 GB | `NVFP4+MXFP6` | 346.1 | **1,370.9** | 1,632.8 | **24,961\*** *(28,494 peak)* | `99` / `228.9` / `9,313` | **6.0×** | 149/164 (90.9%) | `164/164` + `3/3` `0-Diff` | [`rtx5090`](../benchmarks/multi_gpu/rtx5090) · [`w23`](../benchmarks/rtx5090_prefill_w23/SUMMARY.md) |
 | **RTX 4090** | 24 GB | `IQ3_XXS` | 177.9 | **779.9** | 1,230.2 | 12,069 | `99` / `151.3` / `4,695` | **5.2×** | 148/164 (90.2%) | `164/164` `0-Diff` | [`rtx4090`](../benchmarks/multi_gpu/rtx4090) |
 | **RTX 5080** | 16 GB | `IQ3_XXS` | 155.9 | **652.6** | 826.2 | 7,403 | `99` / `161.1` / `5,702` | **4.0×** | 149/164 (90.9%) | `164/164` `0-Diff` | [`rtx5080`](../benchmarks/multi_gpu/rtx5080) |
 | **RTX 5070 Ti** | 16 GB | `IQ3_XXS` | 152.3 | **616.8** | 769.5 | 6,725 | `99` / `149.9` / `5,412` | **4.1×** | 151/164 (92.1%) | `164/164` `0-Diff` | [`rtx5070ti`](../benchmarks/multi_gpu/rtx5070ti) |
@@ -223,7 +223,23 @@ Evaluated end-to-end against `tools/serve.py` (`/v1/chat/completions`) using [`t
 
 30 of Qwen4-35B-A3B's 40 layers are fixed-state **Gated DeltaNet** (kept in FP32 at every length); only 10 layers maintain KV caches (`2` KV heads each) paired with native **QSA Top-2048 Sparse Attention**.
 
-### RTX 5090 (`32 GiB`, Blackwell `sm_120a` · `--fp4`, Round 5 Wave 22b)
+### RTX 5090 (`32 GiB`, Blackwell `sm_120a` · Wave 23.4 `cuBLASLt` + `W4A8`/`W4A4` Prefill, `400 W` Host Cap)
+
+Measured back-to-back on the exact same `400 W`-capped RTX 5090 host (`-30%` below stock 575 W TDP; `cuBLASLt` MXFP8-VEC32/NVFP4-VEC16 + 128-token double-buffered `W4A8` MXFP8-TC MoE default + SMEM-staged GDN WY v3 + fused Combine+Norm v2, `STACK: 0`). Full receipts & Gate A/B logs: [`benchmarks/rtx5090_prefill_w23/SUMMARY.md`](../benchmarks/rtx5090_prefill_w23/SUMMARY.md).
+
+| Filled Context | `--fp6` Baseline (`--no-w23-pf`) | `--fp6` Wave 23.4 (`W4A8` Default) | `--fp4` Baseline (`--no-w23-pf`) | `--fp4` Wave 23.4 (`W4A8` Default) | `--fp4 --pf-moe-w4a4` (Opt-in Turbo) |
+|---:|---:|---:|---:|---:|---:|
+| **Peak `C=4096, pos=0`** | `14,590 tok/s` | **`28,494 tok/s`** (`1.95×`) | `16,033 tok/s` | **`31,318 tok/s`** (`1.95×`) | **`37,704 tok/s`** (`2.35×`) |
+| **`4,096` (`4K`)** | `14,966 tok/s` | **`24,961 tok/s`** (`1.67×`, `0.164s`) | `16,206 tok/s` | **`28,051 tok/s`** (`1.73×`, `0.146s`) | **`35,082 tok/s`** (`2.16×`, `0.117s`) |
+| **`8,192` (`8K`)** | `13,233 tok/s` | **`25,088 tok/s`** (`1.90×`, `0.327s`) | `14,393 tok/s` | **`28,525 tok/s`** (`1.98×`, `0.287s`) | **`34,808 tok/s`** (`2.42×`, `0.235s`) |
+| **`16,384` (`16K`)** | `12,521 tok/s` | **`22,117 tok/s`** (`1.77×`, `0.741s`) | `13,520 tok/s` | **`24,265 tok/s`** (`1.79×`, `0.675s`) | **`27,133 tok/s`** (`2.01×`, `0.604s`) |
+| **`32,768` (`32K`)** | `11,961 tok/s` | **`20,756 tok/s`** (`1.74×`, `1.579s`) | `12,851 tok/s` | **`22,514 tok/s`** (`1.75×`, `1.455s`) | **`23,936 tok/s`** (`1.86×`, `1.369s`) |
+| **`131,072` (`128K`)** | `11,256 tok/s` | **`18,589 tok/s`** (`1.65×`, `7.051s`) | `11,986 tok/s` | **`19,851 tok/s`** (`1.66×`, `6.603s`) | **`20,417 tok/s`** (`1.70×`, `6.420s`) |
+| **`1,048,000` (`1M`, INT4 KV)** | — | — (`512K` max) | — | — | **`13,423 tok/s`** (`78.1s`, `31.19 GiB`, `0-Diff`) |
+
+- **Gate B Quality & KLD Guard (`400 W` RTX 5090):** Default `W4A8` improves full-vocab KLD vs `--dense-bf16` on both profiles (`0.13392` vs `0.13904` baseline on `--fp6`; `0.23787` vs `0.25048` on `--fp4`), preserves HumanEval-164 (`149/164 = 90.85%` `--fp6`, `152/164 = 92.68%` `--fp4`) and GSM8K-200 (`191/200 = 95.50%` `--fp6`), and scores **`10/12` (`--fp6`) / `11/12` (`--fp4`)** on `standard-v1` sanity (`25.3K` / `29.8K` eng 4K prefill; `22.0K` / `24.5K` eng 16K prefill). Opt-in `--pf-moe-w4a4` trades `-2.44%` to `-3.05%` on HumanEval-164 (`148/164 = 90.24%` on `--fp4`) in exchange for `+25%` higher short-context prefill (`35.1K–37.7K tok/s`).
+
+### RTX 5090 (`32 GiB`, Blackwell `sm_120a` · `--fp4`, Round 5 Wave 22b Long-Context Decode)
 
 | Filled Context | KV Precision & VRAM | Prefill | Raw Decode | DFlash2 Decode | Parity (`0`-Diff) | 50% Needle |
 |---:|---|---:|---:|---:|:---:|:---:|

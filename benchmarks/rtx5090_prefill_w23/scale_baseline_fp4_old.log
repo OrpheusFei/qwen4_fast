@@ -1,0 +1,19 @@
+Loaded /root/models/nvfp4/qwen4_gpu.q4b: 1097 tensors (23.04 GB) to GPU in 1.90s (12.1 GB/s)
+Loaded /root/models/nvfp4/dflash2.q4b: 108 tensors (1.05 GB) to GPU in 0.09s (11.4 GB/s)
+Loaded 128 FP8 PLE shards (20.48 GB) into zero-copy UVA pinned RAM in 3.24s (6.3 GB/s)
+Engine initialized + CUDA Graphs captured! Context=262144 (FP8 KV: 2.54 GiB, QSA-Top2048, pf_C=4096) | VRAM used: 28.18 / 31.40 GiB (3.22 GiB free)
+=== PROMPT_IDX 0 (4096 tokens) ===
+[NOSPEC]  8 tokens | 312.6 tok/s | prefill=16206.1 tok/s (ttft=0.253s) | first 24 ids: 62 16 15 15 15 15 15 15
+ALL_NOSPEC_IDS:62,16,15,15,15,15,15,15
+=== PROMPT_IDX 1 (8192 tokens) ===
+[NOSPEC]  8 tokens | 308.2 tok/s | prefill=14393.3 tok/s (ttft=0.569s) | first 24 ids: 1074 13 4559 25 26 62 318 318
+ALL_NOSPEC_IDS:1074,13,4559,25,26,62,318,318
+=== PROMPT_IDX 2 (16384 tokens) ===
+[NOSPEC]  8 tokens | 305.8 tok/s | prefill=13519.7 tok/s (ttft=1.212s) | first 24 ids: 8145 8276 8407 8538 94 198 197 197
+ALL_NOSPEC_IDS:8145,8276,8407,8538,94,198,197,197
+=== PROMPT_IDX 3 (32768 tokens) ===
+[NOSPEC]  8 tokens | 303.3 tok/s | prefill=12850.8 tok/s (ttft=2.550s) | first 24 ids: 1197 1328 1459 1590 1721 1852 1983 2114
+ALL_NOSPEC_IDS:1197,1328,1459,1590,1721,1852,1983,2114
+=== PROMPT_IDX 4 (131072 tokens) ===
+[NOSPEC]  8 tokens | 295.8 tok/s | prefill=11985.6 tok/s (ttft=10.936s) | first 24 ids: 4502 4633 4764 4895 5026 5157 5288 5419
+ALL_NOSPEC_IDS:4502,4633,4764,4895,5026,5157,5288,5419

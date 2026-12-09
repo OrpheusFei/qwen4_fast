@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cublasLt.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,7 +55,18 @@
 #include "kernels_w21.cuh"
 #include "kernels_w21c.cuh"
 #include "kernels_w22_qsa.cuh"
+#include "kernels_w23_pf.cuh"
 #include "sampling.cuh"
+
+#define CUBLAS_CHECK(call)                                                        \
+    do {                                                                          \
+        cublasStatus_t st__ = (call);                                             \
+        if (st__ != CUBLAS_STATUS_SUCCESS) {                                      \
+            fprintf(stderr, "cuBLASLt error at %s:%d: status=%d\n",               \
+                    __FILE__, __LINE__, (int)st__);                               \
+            std::exit(1);                                                         \
+        }                                                                         \
+    } while (0)
 
 using namespace q4;
 
@@ -362,6 +374,9 @@ struct HCWeights {
     // Wave 15 startup-quantized row-scaled MMA-interleaved FP8 copies:
     uint8_t* down_fp8 = nullptr; float* down_sc = nullptr;
     uint8_t* up_fp8   = nullptr; float* up_sc   = nullptr;
+    // Wave 23 cuBLASLt MXFP8-VEC32 prefill copies (stored in-place inside dead BF16 buffer -> 0 extra weight VRAM!):
+    const uint8_t* pf_down_w = nullptr; uint8_t* pf_down_s_swz = nullptr;
+    const uint8_t* pf_up_w   = nullptr; uint8_t* pf_up_s_swz   = nullptr;
 };
 
 struct TargetLayerWeights {
@@ -399,6 +414,11 @@ struct TargetLayerWeights {
     uint8_t* out_fp6_lo4 = nullptr; uint8_t* out_fp6_hi2 = nullptr; uint8_t* out_fp6_sc = nullptr;
     uint8_t* qkv_fp4_w   = nullptr; uint8_t* qkv_fp4_s   = nullptr; float*   qkv_fp4_s2 = nullptr;
     uint8_t* out_fp4_w   = nullptr; uint8_t* out_fp4_s   = nullptr; float*   out_fp4_s2 = nullptr;
+    // Wave 23 cuBLASLt MXFP8-VEC32 (--fp6) / NVFP4-VEC16 (--fp4) prefill pointers (0 extra weight VRAM!):
+    const uint8_t* pf_qkv_w   = nullptr; uint8_t* pf_qkv_s_swz   = nullptr; float pf_qkv_s2_host = 1.0f;
+    const uint8_t* pf_out_w   = nullptr; uint8_t* pf_out_s_swz   = nullptr; float pf_out_s2_host = 1.0f;
+    const uint8_t* pf_sh_gu_w = nullptr; uint8_t* pf_sh_gu_s_swz = nullptr;
+    const uint8_t* pf_sh_dn_w = nullptr; uint8_t* pf_sh_dn_s_swz = nullptr;
     const uint8_t* gu_w; const uint8_t* gu_s; const float* gu_s2;
     const uint8_t* dn_w; const uint8_t* dn_s; const float* dn_s2;
 };
@@ -463,6 +483,8 @@ struct Qwen4Engine {
     bool w21_1stream      = false; // Wave 21: Test single-stream PDL (eliminates 70 ev_fork/ev_join graph barriers!)
     bool w21_qsa_fp8tc    = true;  // Wave 21B: Native FP8/INT4 TC 170-split FlashDecoding + Head-Major KV!
     bool w21_pf_v2        = true;  // Wave 21C: 64-row MoE + Schur GDN WY + Parallel-Softmax QSA v2 Prefill!
+    bool w23_pf_cublaslt  = true;  // Wave 23: cuBLASLt MXFP8-VEC32 (--fp6) / NVFP4-VEC16 (--fp4) + Fused Combine + FP8-TC QSA!
+    int  w23_pf_moe_mode  = -1;    // Wave 23.4: -1=auto (W4A8 zero-loss default for --fp6/--fp4), 0=F16TC, 1=W4A8 (MXFP8-TC), 2=W4A4 (NVFP4-TC turbo)
     bool qsa_sparse       = true;  // Wave 22: Native Qwen4 Top-2048 QSA Sparse Attention (--no-qsa-sparse disables!)
     float jmeans_attn_margin = 1e9f; // Wave 21B: Optional Lazy-V decode margin (enable via --jmeans-margin 16.64!)
     float pf_lazy_margin  = 16.6355f; // Wave 21C: Exact Sink-Seeded Lazy-V prefill margin (<1 FP32 ULP; --no-pf-lazy disables!)
@@ -573,7 +595,26 @@ struct Qwen4Engine {
     float*         d_pf_tok_ws       = nullptr;
     PrefillMoeWorklist* d_pf_wl      = nullptr;
     __half*        d_pf_moe_inter    = nullptr;
+    uint8_t*       d_pf_moe_inter_w  = nullptr;
+    uint8_t*       d_pf_moe_inter_s  = nullptr;
+    float*         d_pf_moe_inter_s2 = nullptr;
     float*         d_pf_moe_part8    = nullptr;
+
+    // Wave 23: cuBLASLt handle, workspace, swizzled scale slab, and cached matmul plans!
+    cublasLtHandle_t cublas_lt       = nullptr;
+    void*          d_cublas_ws       = nullptr;
+    size_t         cublas_ws_bytes   = 32ULL * 1024ULL * 1024ULL;
+    void*          d_w23_pf_sc_slab  = nullptr;
+    struct CublasLtPlan {
+        cublasLtMatmulDesc_t   desc = nullptr;
+        cublasLtMatrixLayout_t lA   = nullptr;
+        cublasLtMatrixLayout_t lB   = nullptr;
+        cublasLtMatrixLayout_t lC   = nullptr;
+        cublasLtMatrixLayout_t lD   = nullptr;
+        cublasLtMatmulAlgo_t   algo = {};
+        bool                   valid = false;
+    };
+    std::unordered_map<uint64_t, CublasLtPlan> lt_plans;
     __nv_bfloat16* d_pf_sh_gu        = nullptr;
     __nv_bfloat16* d_pf_sh_inter     = nullptr;
     uint8_t*       d_pf_sh_inter_fp8 = nullptr;
@@ -895,6 +936,12 @@ struct Qwen4Engine {
         cudaFuncSetAttribute(k_qsa_sparse_splitkv_fp8tc<2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_sparse<1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_sparse<2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_v3<0, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_v3<1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_v3<2, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_v3<0, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_v3<1, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_pf_qsa_attn_fp8tc_v3<2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(k_pf_qsa_idx_score_q32, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         // Quantize DFlash2's draft lm_head copy BF16 -> MMA-interleaved NVFP4 on GPU (< 20 ms!)
         CUDA_CHECK(cudaMalloc(&d_lm_nvfp4_w,  (size_t)VOCAB_SIZE * (HIDDEN_SIZE / 2)));
@@ -922,6 +969,12 @@ struct Qwen4Engine {
         }
         // Wave 15: Startup BF16 -> MMA-interleaved FP8 quantization for HC, Shared Expert, and DFlash2 dense projections
         quantize_w15_dense_fp8();
+        // Wave 23: Prepare linear MXFP8 + 128x4 swizzled scales for cuBLASLt MXFP8-VEC32 prefill (0 extra weight VRAM!)
+        if (w23_pf_cublaslt) {
+            CUBLAS_CHECK(cublasLtCreate(&cublas_lt));
+            CUDA_CHECK(cudaMalloc(&d_cublas_ws, cublas_ws_bytes));
+            prepare_w23_prefill_weights();
+        }
         // In-place 64B chunk interleaving of ALL MXFP8 & FP8 weights for ZERO-SHUFFLE LDG.128 MMA (< 3 ms!)
         interleave_fp8_weights_inplace();
         reset_state();
@@ -1018,7 +1071,22 @@ struct Qwen4Engine {
         if (d_pf_tok_ws) cudaFree(d_pf_tok_ws);
         if (d_pf_wl) cudaFree(d_pf_wl);
         if (d_pf_moe_inter) cudaFree(d_pf_moe_inter);
+        if (d_pf_moe_inter_w) cudaFree(d_pf_moe_inter_w);
+        if (d_pf_moe_inter_s) cudaFree(d_pf_moe_inter_s);
+        if (d_pf_moe_inter_s2) cudaFree(d_pf_moe_inter_s2);
         if (d_pf_moe_part8) cudaFree(d_pf_moe_part8);
+        for (auto& kv : lt_plans) {
+            auto& p = kv.second;
+            if (p.lA) cublasLtMatrixLayoutDestroy(p.lA);
+            if (p.lB) cublasLtMatrixLayoutDestroy(p.lB);
+            if (p.lC) cublasLtMatrixLayoutDestroy(p.lC);
+            if (p.lD) cublasLtMatrixLayoutDestroy(p.lD);
+            if (p.desc) cublasLtMatmulDescDestroy(p.desc);
+        }
+        lt_plans.clear();
+        if (d_w23_pf_sc_slab) cudaFree(d_w23_pf_sc_slab);
+        if (d_cublas_ws) cudaFree(d_cublas_ws);
+        if (cublas_lt) cublasLtDestroy(cublas_lt);
         if (d_pf_sh_gu) cudaFree(d_pf_sh_gu);
         if (d_pf_sh_inter) cudaFree(d_pf_sh_inter);
         if (d_pf_sh_inter_fp8) cudaFree(d_pf_sh_inter_fp8);
@@ -1196,6 +1264,126 @@ struct Qwen4Engine {
         }
     }
 
+    void prepare_w23_prefill_weights() {
+        auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
+        auto swz_bytes = [&](int M, int K) -> size_t {
+            size_t m_pad = ((size_t)(M + 127) & ~127ULL);
+            size_t k_pad = (((size_t)(K >> 5) + 3ULL) & ~3ULL);
+            return align256(m_pad * k_pad);
+        };
+        auto swz_bytes16 = [&](int M, int K) -> size_t {
+            size_t m_pad = ((size_t)(M + 127) & ~127ULL);
+            size_t k_pad = (((size_t)(K >> 4) + 3ULL) & ~3ULL);
+            return align256(m_pad * k_pad);
+        };
+        const bool pf_attn_nvfp4 = (attn_mode == 2);
+        size_t total_sc = 0;
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const auto& lw = layers[l];
+            if (attn_mode != 0) {
+                if (!lw.is_full_attn) {
+                    total_sc += pf_attn_nvfp4 ? swz_bytes16(12288, HIDDEN_SIZE) : swz_bytes(12288, HIDDEN_SIZE);
+                    total_sc += pf_attn_nvfp4 ? swz_bytes16(HIDDEN_SIZE, GDN_VAL_DIM) : swz_bytes(HIDDEN_SIZE, GDN_VAL_DIM);
+                } else {
+                    total_sc += pf_attn_nvfp4 ? swz_bytes16(9216, HIDDEN_SIZE) : swz_bytes(9216, HIDDEN_SIZE);
+                    total_sc += pf_attn_nvfp4 ? swz_bytes16(HIDDEN_SIZE, ATTN_Q_DIM) : swz_bytes(HIDDEN_SIZE, ATTN_Q_DIM);
+                }
+            }
+            if (hc_use_fp8) {
+                total_sc += swz_bytes(HC_LOWRANK, HC_DIM) * 2;
+                total_sc += swz_bytes(HC_DIM, HC_LOWRANK) * 2;
+            }
+            if (shared_mode != 0) {
+                total_sc += swz_bytes(2 * SHARED_INTER, HIDDEN_SIZE);
+                total_sc += swz_bytes(HIDDEN_SIZE, SHARED_INTER);
+            }
+        }
+        if (total_sc == 0) return;
+        CUDA_CHECK(cudaMalloc(&d_w23_pf_sc_slab, total_sc));
+        uint8_t* cur = static_cast<uint8_t*>(d_w23_pf_sc_slab);
+        // Temporary linear staging buffer for race-free in-place conversion (reuses idle d_pf_moe_part8!)
+        uint8_t* tmp_u8 = reinterpret_cast<uint8_t*>(d_pf_moe_part8);
+        int* d_amax_i = nullptr;
+        if (pf_attn_nvfp4) CUDA_CHECK(cudaMalloc(&d_amax_i, sizeof(int)));
+
+        auto swizzle_existing = [&](const uint8_t* src_s, uint8_t*& dst_swz, int M, int K) {
+            dst_swz = cur;
+            cur += swz_bytes(M, K);
+            int m_pad = (M + 127) & ~127;
+            int k_pad = ((K >> 5) + 3) & ~3;
+            size_t tot = (size_t)m_pad * k_pad;
+            k_pf_swizzle_ue8m0_scales<<<(int)std::min<size_t>((tot + 255) / 256, 4096), 256, 0, stream>>>(
+                src_s, dst_swz, M, K >> 5
+            );
+        };
+        auto quant_inplace_nvfp4_from_dead_mxfp8 = [&](const uint8_t* dead_w, const uint8_t* dead_s,
+                                                       const uint8_t*& out_w, uint8_t*& out_swz, float& out_s2_host,
+                                                       int M, int K) {
+            out_swz = cur;
+            cur += swz_bytes16(M, K);
+            CUDA_CHECK(cudaMemsetAsync(d_amax_i, 0, sizeof(int), stream));
+            k_pf_mxfp8_amax<<<256, 256, 0, stream>>>(dead_w, dead_s, d_amax_i, M, K);
+            int m_pad = (M + 127) & ~127;
+            k_pf_quant_mxfp8_to_nvfp4_linear_swz<<<m_pad, 256, 0, stream>>>(dead_w, dead_s, tmp_u8, out_swz, d_amax_i, M, K);
+            uint8_t* inplace_dst = const_cast<uint8_t*>(dead_w);
+            CUDA_CHECK(cudaMemcpyAsync(inplace_dst, tmp_u8, (size_t)M * (K >> 1), cudaMemcpyDeviceToDevice, stream));
+            int h_amax_i = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&h_amax_i, d_amax_i, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            float amax_g = 0.0f;
+            std::memcpy(&amax_g, &h_amax_i, sizeof(float));
+            out_s2_host = std::max(amax_g / (6.0f * 448.0f), 1e-12f);
+            out_w = inplace_dst;
+        };
+        auto quant_inplace_from_dead_bf16 = [&](const __nv_bfloat16* dead_bf16, const uint8_t*& out_w, uint8_t*& out_swz, int M, int K) {
+            out_swz = cur;
+            cur += swz_bytes(M, K);
+            k_pf_quant_bf16_to_mxfp8_linear_swz<<<M, 256, 0, stream>>>(dead_bf16, tmp_u8, out_swz, M, K);
+            uint8_t* inplace_dst = reinterpret_cast<uint8_t*>(const_cast<__nv_bfloat16*>(dead_bf16));
+            CUDA_CHECK(cudaMemcpyAsync(inplace_dst, tmp_u8, (size_t)M * K, cudaMemcpyDeviceToDevice, stream));
+            out_w = inplace_dst;
+        };
+
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            auto& lw = layers[l];
+            if (attn_mode != 0) {
+                if (pf_attn_nvfp4) {
+                    if (!lw.is_full_attn) {
+                        quant_inplace_nvfp4_from_dead_mxfp8(lw.gdn_qkvz_w, lw.gdn_qkvz_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, lw.pf_qkv_s2_host, 12288, HIDDEN_SIZE);
+                        quant_inplace_nvfp4_from_dead_mxfp8(lw.gdn_out_w,  lw.gdn_out_s,  lw.pf_out_w, lw.pf_out_s_swz, lw.pf_out_s2_host, HIDDEN_SIZE, GDN_VAL_DIM);
+                    } else {
+                        quant_inplace_nvfp4_from_dead_mxfp8(lw.attn_qkv_w, lw.attn_qkv_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, lw.pf_qkv_s2_host, 9216, HIDDEN_SIZE);
+                        quant_inplace_nvfp4_from_dead_mxfp8(lw.attn_o_w,   lw.attn_o_s,   lw.pf_out_w, lw.pf_out_s_swz, lw.pf_out_s2_host, HIDDEN_SIZE, ATTN_Q_DIM);
+                    }
+                } else {
+                    if (!lw.is_full_attn) {
+                        lw.pf_qkv_w = lw.gdn_qkvz_w;
+                        lw.pf_out_w = lw.gdn_out_w;
+                        swizzle_existing(lw.gdn_qkvz_s, lw.pf_qkv_s_swz, 12288, HIDDEN_SIZE);
+                        swizzle_existing(lw.gdn_out_s,  lw.pf_out_s_swz, HIDDEN_SIZE, GDN_VAL_DIM);
+                    } else {
+                        lw.pf_qkv_w = lw.attn_qkv_w;
+                        lw.pf_out_w = lw.attn_o_w;
+                        swizzle_existing(lw.attn_qkv_s, lw.pf_qkv_s_swz, 9216, HIDDEN_SIZE);
+                        swizzle_existing(lw.attn_o_s,   lw.pf_out_s_swz, HIDDEN_SIZE, ATTN_Q_DIM);
+                    }
+                }
+            }
+            if (hc_use_fp8) {
+                quant_inplace_from_dead_bf16(lw.ahc.down, lw.ahc.pf_down_w, lw.ahc.pf_down_s_swz, HC_LOWRANK, HC_DIM);
+                quant_inplace_from_dead_bf16(lw.ahc.up,   lw.ahc.pf_up_w,   lw.ahc.pf_up_s_swz,   HC_DIM, HC_LOWRANK);
+                quant_inplace_from_dead_bf16(lw.mhc.down, lw.mhc.pf_down_w, lw.mhc.pf_down_s_swz, HC_LOWRANK, HC_DIM);
+                quant_inplace_from_dead_bf16(lw.mhc.up,   lw.mhc.pf_up_w,   lw.mhc.pf_up_s_swz,   HC_DIM, HC_LOWRANK);
+            }
+            if (shared_mode != 0) {
+                quant_inplace_from_dead_bf16(lw.sh_gu,   lw.pf_sh_gu_w, lw.pf_sh_gu_s_swz, 2 * SHARED_INTER, HIDDEN_SIZE);
+                quant_inplace_from_dead_bf16(lw.sh_down, lw.pf_sh_dn_w, lw.pf_sh_dn_s_swz, HIDDEN_SIZE, SHARED_INTER);
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (d_amax_i) CUDA_CHECK(cudaFree(d_amax_i));
+    }
+
     void interleave_one(const uint8_t* ptr, size_t M, size_t K) {
         size_t chunks = (M * K) >> 6;
         uint8_t* mp = const_cast<uint8_t*>(ptr);
@@ -1203,14 +1391,18 @@ struct Qwen4Engine {
     }
 
     void interleave_fp8_weights_inplace() {
-        for (int l = 0; l < NUM_LAYERS; ++l) {
-            const auto& lw = layers[l];
-            if (!lw.is_full_attn) {
-                interleave_one(lw.gdn_qkvz_w, 12288, HIDDEN_SIZE);
-                interleave_one(lw.gdn_out_w,  HIDDEN_SIZE, GDN_VAL_DIM);
-            } else {
-                interleave_one(lw.attn_qkv_w, 9216, HIDDEN_SIZE);
-                interleave_one(lw.attn_o_w,   HIDDEN_SIZE, ATTN_Q_DIM);
+        // Wave 23: When attn_mode != 0 and cuBLASLt prefill is active, leave original MXFP8 GDN/QSA weights
+        // LINEAR for 752-TFLOPS cuBLASLt MXFP8-VEC32 prefill (decode uses attn_mode==1/2 MXFP6/NVFP4 slab)!
+        if (!(w23_pf_cublaslt && attn_mode != 0)) {
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                const auto& lw = layers[l];
+                if (!lw.is_full_attn) {
+                    interleave_one(lw.gdn_qkvz_w, 12288, HIDDEN_SIZE);
+                    interleave_one(lw.gdn_out_w,  HIDDEN_SIZE, GDN_VAL_DIM);
+                } else {
+                    interleave_one(lw.attn_qkv_w, 9216, HIDDEN_SIZE);
+                    interleave_one(lw.attn_o_w,   HIDDEN_SIZE, ATTN_Q_DIM);
+                }
             }
         }
         interleave_one(df_fc_fp8_w, HIDDEN_SIZE, 5 * HIDDEN_SIZE);
@@ -1323,6 +1515,9 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMalloc(&d_pf_tok_ws,        (size_t)pf_max_c * TOP_K * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_pf_wl,            sizeof(PrefillMoeWorklist)));
         CUDA_CHECK(cudaMalloc(&d_pf_moe_inter,     (size_t)pf_max_c * TOP_K * MOE_INTER * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_pf_moe_inter_w,   (size_t)pf_max_c * TOP_K * (MOE_INTER / 2)));
+        CUDA_CHECK(cudaMalloc(&d_pf_moe_inter_s,   (size_t)pf_max_c * TOP_K * (MOE_INTER / 16)));
+        CUDA_CHECK(cudaMalloc(&d_pf_moe_inter_s2,  (size_t)pf_max_c * TOP_K * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_pf_moe_part8,     (size_t)pf_max_c * TOP_K * HIDDEN_SIZE * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_pf_sh_gu,         (size_t)pf_max_c * 2 * SHARED_INTER * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_pf_sh_inter,      (size_t)pf_max_c * SHARED_INTER * sizeof(__nv_bfloat16)));
@@ -1915,8 +2110,187 @@ struct Qwen4Engine {
         }
     }
 
-    void dispatch_pf_qsa_attn(int qsa_i, const TargetLayerWeights& lw, int start_pos, int C, uint8_t* mxfp8_w, uint8_t* mxfp8_s) {
-        // Wave 22: Always update QSA indexer K cache & tail during prefill; run sparse attention past 2,051 tokens!
+    void cublaslt_select_best_algo(
+        CublasLtPlan& plan, const void* A, const void* B, void* Y,
+        const cublasLtMatmulHeuristicResult_t* res, int n_res, bool tune
+    ) {
+        plan.algo = res[0].algo;
+        if (!tune || n_res <= 1) return;
+        float alpha = 1.0f, beta = 0.0f;
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        float best_ms = 1e30f;
+        for (int i = 0; i < n_res; ++i) {
+            if (cublasLtMatmul(cublas_lt, plan.desc, &alpha, A, plan.lA, B, plan.lB, &beta, Y, plan.lC, Y, plan.lD,
+                               &res[i].algo, d_cublas_ws, cublas_ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) continue;
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int r = 0; r < 2; ++r) {
+                cublasLtMatmul(cublas_lt, plan.desc, &alpha, A, plan.lA, B, plan.lB, &beta, Y, plan.lC, Y, plan.lD,
+                               &res[i].algo, d_cublas_ws, cublas_ws_bytes, stream);
+            }
+            CUDA_CHECK(cudaEventRecord(e1, stream));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 1e30f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            if (ms < best_ms) { best_ms = ms; plan.algo = res[i].algo; }
+        }
+        CUDA_CHECK(cudaEventDestroy(e0));
+        CUDA_CHECK(cudaEventDestroy(e1));
+    }
+
+    void cublaslt_mxfp8_gemm(
+        uint8_t* X_fp8, uint8_t* X_sc_swz,
+        const uint8_t* W_fp8, const uint8_t* W_sc_swz,
+        __nv_bfloat16* Y, int C, int M, int K
+    ) {
+        int N_cb = (C + 15) & ~15;
+        if (N_cb > C) {
+            k_pf_pad_mxfp8_tail<<<N_cb - C, 256, 0, stream>>>(X_fp8, X_sc_swz, C, N_cb, K);
+        }
+        uint64_t key = (1ULL << 56) | ((uint64_t)M << 36) | ((uint64_t)N_cb << 18) | (uint64_t)K;
+        auto& plan = lt_plans[key];
+        if (!plan.valid) {
+            CUBLAS_CHECK(cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+            int32_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)));
+            const void* dummy_a = W_sc_swz;
+            const void* dummy_b = X_sc_swz;
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_a, sizeof(dummy_a)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_b, sizeof(dummy_b)));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_8F_E4M3, K, M, K));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lB, CUDA_R_8F_E4M3, K, N_cb, K));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lC, CUDA_R_16BF, M, N_cb, M));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lD, CUDA_R_16BF, M, N_cb, M));
+            cublasLtMatmulPreference_t pref;
+            CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+            CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &cublas_ws_bytes, sizeof(cublas_ws_bytes)));
+            cublasLtMatmulHeuristicResult_t res[8];
+            int n_res = 0;
+            CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(cublas_lt, plan.desc, plan.lA, plan.lB, plan.lC, plan.lD, pref, 8, res, &n_res));
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (n_res == 0) {
+                fprintf(stderr, "cuBLASLt MXFP8 no algo for M=%d N=%d K=%d\n", M, N_cb, K);
+                std::exit(1);
+            }
+            cublaslt_select_best_algo(plan, W_fp8, X_fp8, Y, res, n_res, N_cb == pf_max_c);
+            plan.valid = true;
+        }
+        const void* ptr_a = W_sc_swz;
+        const void* ptr_b = X_sc_swz;
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ptr_a, sizeof(ptr_a)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ptr_b, sizeof(ptr_b)));
+        float alpha = 1.0f, beta = 0.0f;
+        CUBLAS_CHECK(cublasLtMatmul(
+            cublas_lt, plan.desc, &alpha,
+            W_fp8, plan.lA, X_fp8, plan.lB,
+            &beta, Y, plan.lC, Y, plan.lD,
+            &plan.algo, d_cublas_ws, cublas_ws_bytes, stream
+        ));
+    }
+
+    void cublaslt_nvfp4_gemm(
+        uint8_t* X_fp4, uint8_t* X_sc_swz,
+        const uint8_t* W_fp4, const uint8_t* W_sc_swz, float w_s2,
+        __nv_bfloat16* Y, int C, int M, int K
+    ) {
+        int N_cb = (C + 15) & ~15;
+        if (N_cb > C) {
+            k_pf_pad_nvfp4_tail<<<N_cb - C, 256, 0, stream>>>(X_fp4, X_sc_swz, C, N_cb, K);
+        }
+        uint64_t key = (3ULL << 56) | ((uint64_t)M << 36) | ((uint64_t)N_cb << 18) | (uint64_t)K;
+        auto& plan = lt_plans[key];
+        if (!plan.valid) {
+            CUBLAS_CHECK(cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+            int32_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)));
+            const void* dummy_a = W_sc_swz;
+            const void* dummy_b = X_sc_swz;
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_a, sizeof(dummy_a)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_b, sizeof(dummy_b)));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_4F_E2M1, K, M, K));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lB, CUDA_R_4F_E2M1, K, N_cb, K));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lC, CUDA_R_16BF, M, N_cb, M));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lD, CUDA_R_16BF, M, N_cb, M));
+            cublasLtMatmulPreference_t pref;
+            CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+            CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &cublas_ws_bytes, sizeof(cublas_ws_bytes)));
+            cublasLtMatmulHeuristicResult_t res[8];
+            int n_res = 0;
+            CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(cublas_lt, plan.desc, plan.lA, plan.lB, plan.lC, plan.lD, pref, 8, res, &n_res));
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (n_res == 0) {
+                fprintf(stderr, "cuBLASLt NVFP4 no algo for M=%d N=%d K=%d\n", M, N_cb, K);
+                std::exit(1);
+            }
+            cublaslt_select_best_algo(plan, W_fp4, X_fp4, Y, res, n_res, N_cb == pf_max_c);
+            plan.valid = true;
+        }
+        const void* ptr_a = W_sc_swz;
+        const void* ptr_b = X_sc_swz;
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &ptr_a, sizeof(ptr_a)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &ptr_b, sizeof(ptr_b)));
+        float alpha = w_s2 * PF_NVFP4_X_S2, beta = 0.0f;
+        CUBLAS_CHECK(cublasLtMatmul(
+            cublas_lt, plan.desc, &alpha,
+            W_fp4, plan.lA, X_fp4, plan.lB,
+            &beta, Y, plan.lC, Y, plan.lD,
+            &plan.algo, d_cublas_ws, cublas_ws_bytes, stream
+        ));
+    }
+
+    void cublaslt_bf16_gemm(
+        const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int C, int M, int K
+    ) {
+        uint64_t key = (2ULL << 56) | ((uint64_t)M << 36) | ((uint64_t)C << 18) | (uint64_t)K;
+        auto& plan = lt_plans[key];
+        if (!plan.valid) {
+            CUBLAS_CHECK(cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+            CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_16BF, K, M, K));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lB, CUDA_R_16BF, K, C, K));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lC, CUDA_R_16BF, M, C, M));
+            CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.lD, CUDA_R_16BF, M, C, M));
+            cublasLtMatmulPreference_t pref;
+            CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+            CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &cublas_ws_bytes, sizeof(cublas_ws_bytes)));
+            cublasLtMatmulHeuristicResult_t res;
+            int n_res = 0;
+            CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(cublas_lt, plan.desc, plan.lA, plan.lB, plan.lC, plan.lD, pref, 1, &res, &n_res));
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (n_res == 0) {
+                fprintf(stderr, "cuBLASLt BF16 no algo for M=%d N=%d K=%d\n", M, C, K);
+                std::exit(1);
+            }
+            plan.algo = res.algo;
+            plan.valid = true;
+        }
+        float alpha = 1.0f, beta = 0.0f;
+        CUBLAS_CHECK(cublasLtMatmul(
+            cublas_lt, plan.desc, &alpha,
+            W, plan.lA, X, plan.lB,
+            &beta, Y, plan.lC, Y, plan.lD,
+            &plan.algo, d_cublas_ws, cublas_ws_bytes, stream
+        ));
+    }
+
+    void dispatch_pf_qsa_attn(
+        int qsa_i, const TargetLayerWeights& lw, int start_pos, int C,
+        uint8_t* mxfp8_w, uint8_t* mxfp8_s, bool swizzle_sc = false,
+        uint8_t* nvfp4_w = nullptr, uint8_t* nvfp4_s = nullptr
+    ) {
+        // Wave 22/23.2: Always update QSA indexer K cache & tail during prefill; run sparse attention past 16K (exact dense v3 is faster <=16K!)
         if (qsa_sparse && kv_mode != 0) {
             auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
             uint8_t* base = reinterpret_cast<uint8_t*>(d_pf_moe_part8); // 100% idle during QSA prefill!
@@ -1937,9 +2311,13 @@ struct Qwen4Engine {
             auto* pf_union_cnt  = static_cast<int*>(carve((size_t)n_qblk * sizeof(int)));
 
             // 1. Project idx_qk [C, 640], normalize+RoPE Q_idx, compress group-4 K_idx -> FP8 cache, update tail!
-            k_pf_bf16_gemm<<<dim3((C + 63) / 64, 640 / 32), 128, 0, stream>>>(
-                d_pf_x_in, lw.idx_qk, pf_idx_qk, C, 640, HIDDEN_SIZE
-            );
+            if (w23_pf_cublaslt && C >= 16) {
+                cublaslt_bf16_gemm(d_pf_x_in, lw.idx_qk, pf_idx_qk, C, 640, HIDDEN_SIZE);
+            } else {
+                k_pf_bf16_gemm<<<dim3((C + 63) / 64, 640 / 32), 128, 0, stream>>>(
+                    d_pf_x_in, lw.idx_qk, pf_idx_qk, C, 640, HIDDEN_SIZE
+                );
+            }
             k_qsa_idx_norm_rope_compress<<<dim3(C, 5), 128, 0, stream>>>(
                 pf_idx_qk, lw.idx_qn, lw.idx_kn, d_idx_tail[qsa_i],
                 pf_idx_q_fp8, pf_idx_q_sc, d_idx_k_fp8[qsa_i], d_idx_k_sc[qsa_i],
@@ -1949,8 +2327,9 @@ struct Qwen4Engine {
                 pf_idx_qk + 512, d_idx_tail[qsa_i], nullptr, start_pos, C, 640
             );
 
-            // 2. Past 2,051 tokens: exact mini-batched Top-512 selection + 16-way union + sparse FP8/INT4 TC!
-            if (start_pos + C > QSA_TOKEN_BUDGET + 3) {
+            // 2. Past sparse activation threshold: exact mini-batched Top-512 selection + 16-way union + sparse FP8/INT4 TC!
+            const int sparse_thresh = w23_pf_cublaslt ? 8192 : (QSA_TOKEN_BUDGET + 3);
+            if (start_pos + C > sparse_thresh) {
                 const int score_stride = std::min(max_groups, (((start_pos + C + 3) >> 2) + 31) & ~31);
                 const size_t per_q_bytes = (size_t)QSA_IDX_BINS * sizeof(int) + 4 * sizeof(int)
                                          + (size_t)QSA_IDX_TIE_CAP * (sizeof(int) + sizeof(float))
@@ -1990,19 +2369,65 @@ struct Qwen4Engine {
                     pf_idx_topk_g, pf_union_g, pf_union_m, pf_union_cnt, C, n_qblk
                 );
                 dim3 sgrid(n_qblk, 2);
+                uint8_t* sp_mw = nvfp4_w ? nullptr : mxfp8_w;
+                uint8_t* sp_ms = nvfp4_w ? nullptr : mxfp8_s;
                 if (kv_mode == 1) {
                     k_pf_qsa_attn_fp8tc_sparse<1><<<sgrid, 512, 0, stream>>>(
                         d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                        pf_union_g, pf_union_m, pf_union_cnt, d_pf_core_out, start_pos, C, max_seq, mxfp8_w, mxfp8_s
+                        pf_union_g, pf_union_m, pf_union_cnt, d_pf_core_out, start_pos, C, max_seq, sp_mw, sp_ms, swizzle_sc
                     );
                 } else {
                     k_pf_qsa_attn_fp8tc_sparse<2><<<sgrid, 512, 0, stream>>>(
                         d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
-                        pf_union_g, pf_union_m, pf_union_cnt, d_pf_core_out, start_pos, C, max_seq, mxfp8_w, mxfp8_s
+                        pf_union_g, pf_union_m, pf_union_cnt, d_pf_core_out, start_pos, C, max_seq, sp_mw, sp_ms, swizzle_sc
                     );
+                }
+                if (nvfp4_w != nullptr) {
+                    k_pf_quant_bf16_to_nvfp4_swz<<<C, 256, 0, stream>>>(d_pf_core_out, nvfp4_w, nvfp4_s, C, ATTN_Q_DIM);
                 }
                 return;
             }
+        }
+        if (w23_pf_cublaslt) {
+            dim3 grid((C + 15) / 16, 2);
+            if (kv_mode == 0) {
+                if (swizzle_sc) {
+                    k_pf_qsa_attn_fp8tc_v3<0, true><<<grid, 512, 0, stream>>>(
+                        d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], nullptr, d_v_data[qsa_i], nullptr,
+                        d_pf_core_out, start_pos, C, max_seq, pf_lazy_margin, mxfp8_w, mxfp8_s, nvfp4_w, nvfp4_s
+                    );
+                } else {
+                    k_pf_qsa_attn_fp8tc_v3<0, false><<<grid, 512, 0, stream>>>(
+                        d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], nullptr, d_v_data[qsa_i], nullptr,
+                        d_pf_core_out, start_pos, C, max_seq, pf_lazy_margin, mxfp8_w, mxfp8_s, nvfp4_w, nvfp4_s
+                    );
+                }
+            } else if (kv_mode == 1) {
+                if (swizzle_sc) {
+                    k_pf_qsa_attn_fp8tc_v3<1, true><<<grid, 512, 0, stream>>>(
+                        d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
+                        d_pf_core_out, start_pos, C, max_seq, pf_lazy_margin, mxfp8_w, mxfp8_s, nvfp4_w, nvfp4_s
+                    );
+                } else {
+                    k_pf_qsa_attn_fp8tc_v3<1, false><<<grid, 512, 0, stream>>>(
+                        d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
+                        d_pf_core_out, start_pos, C, max_seq, pf_lazy_margin, mxfp8_w, mxfp8_s, nvfp4_w, nvfp4_s
+                    );
+                }
+            } else {
+                if (swizzle_sc) {
+                    k_pf_qsa_attn_fp8tc_v3<2, true><<<grid, 512, 0, stream>>>(
+                        d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
+                        d_pf_core_out, start_pos, C, max_seq, pf_lazy_margin, mxfp8_w, mxfp8_s, nvfp4_w, nvfp4_s
+                    );
+                } else {
+                    k_pf_qsa_attn_fp8tc_v3<2, false><<<grid, 512, 0, stream>>>(
+                        d_pf_q_rot, d_pf_attn_gate, d_k_data[qsa_i], d_k_sc[qsa_i], d_v_data[qsa_i], d_v_sc[qsa_i],
+                        d_pf_core_out, start_pos, C, max_seq, pf_lazy_margin, mxfp8_w, mxfp8_s, nvfp4_w, nvfp4_s
+                    );
+                }
+            }
+            return;
         }
         if (kv_mode == 0) {
             dim3 grid((C + 7) / 8, 2);
@@ -2065,9 +2490,15 @@ struct Qwen4Engine {
                 d_pf_qkvz, d_pf_ba, lw.gdn_neg_A, lw.gdn_dt_bias,
                 wy_W, wy_Ut, wy_Qs, wy_Ks, wy_Mq, wy_Gl, C, C_pad, n_chunks
             );
-            k_pf_gdn_wy_state_and_out_v2<<<dim3(32, 4), 256, 0, stream>>>(
-                wy_W, wy_Ut, wy_Qs, wy_Ks, wy_Mq, wy_Gl, d_gdn_state[gdn_i], d_pf_core_out, C, C_pad, n_chunks
-            );
+            if (w23_pf_cublaslt) {
+                k_pf_gdn_wy_state_and_out_v3<<<dim3(32, 4), 256, 0, stream>>>(
+                    wy_W, wy_Ut, wy_Qs, wy_Ks, wy_Mq, wy_Gl, d_gdn_state[gdn_i], d_pf_core_out, C, C_pad, n_chunks
+                );
+            } else {
+                k_pf_gdn_wy_state_and_out_v2<<<dim3(32, 4), 256, 0, stream>>>(
+                    wy_W, wy_Ut, wy_Qs, wy_Ks, wy_Mq, wy_Gl, d_gdn_state[gdn_i], d_pf_core_out, C, C_pad, n_chunks
+                );
+            }
         } else {
             k_pf_gdn_wy_prep<<<dim3(32, n_chunks), 128, 0, stream>>>(
                 d_pf_qkvz, d_pf_ba, lw.gdn_neg_A, lw.gdn_dt_bias,
@@ -2188,21 +2619,59 @@ struct Qwen4Engine {
         );
     }
 
-    // Wave 19: Fast Batched Chunked Prefill (C <= pf_max_c: 18k-25k+ tok/s!)
+    void run_pf_hc_mix_w23(const HCWeights& hc, int C, bool quant_mxfp8, bool quant_nvfp4, bool write_f16) {
+        cublaslt_mxfp8_gemm(
+            d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, hc.pf_down_w, hc.pf_down_s_swz,
+            d_pf_hc_down, C, HC_LOWRANK, HC_DIM
+        );
+        k_pf_hc_silu_quant_down_swz<<<C, 256, 0, stream>>>(
+            d_pf_hc_down, d_pf_hc_down_fp8, d_pf_hc_down_sc
+        );
+        cublaslt_mxfp8_gemm(
+            d_pf_hc_down_fp8, d_pf_hc_down_sc, hc.pf_up_w, hc.pf_up_s_swz,
+            d_pf_hc_up, C, HC_DIM, HC_LOWRANK
+        );
+        k_pf_hc_up_mix_swz_v2<<<C, 256, 0, stream>>>(
+            d_pf_hc_up, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, d_pf_x_in,
+            quant_mxfp8 ? d_pf_x_mxfp8_w : nullptr,
+            quant_mxfp8 ? d_pf_x_mxfp8_s : nullptr,
+            quant_nvfp4 ? d_pf_x_nvfp4_w : nullptr,
+            quant_nvfp4 ? d_pf_x_nvfp4_s : nullptr,
+            write_f16   ? d_pf_x_f16     : nullptr
+        );
+    }
+
+    void dispatch_pf_moe_bucket_w23(int C) {
+        int* blk_cnt = reinterpret_cast<int*>(d_pf_router); // Dead after topk_fast (32 KB << 512 KB..2 MB!)
+        int total = C * TOP_K;
+        k_pf_moe_bucket_par_count<<<PF_BUCKET_BLKS, 256, 0, stream>>>(d_pf_tok_eids, blk_cnt, total);
+        k_pf_moe_bucket_par_prefix<PF_MOE_TILE_W23><<<1, 256, 0, stream>>>(blk_cnt, d_pf_wl);
+        k_pf_moe_bucket_par_scatter<<<PF_BUCKET_BLKS, 256, 0, stream>>>(d_pf_tok_eids, d_pf_tok_ws, blk_cnt, d_pf_wl, total);
+    }
+
+    // Wave 19/23: Fast Batched Chunked Prefill (C <= pf_max_c: 40k-50k+ tok/s on Blackwell!)
     void forward_prefill_chunk(
         const int64_t* h_tokens, int C, int start_pos, int64_t ple_a, int64_t ple_b,
         bool capture_aux, bool run_lm_head
     ) {
         const int n_tiles = (C + 63) / 64;
+        const bool use_w23 = w23_pf_cublaslt && (C >= 16) && hc_use_fp8 && (shared_mode != 0) && (attn_mode != 0);
         CUDA_CHECK(cudaMemcpyAsync(d_pf_tok, h_tokens, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
         k_set_i64x2<<<1, 1, 0, stream>>>(d_ple_prev_ctx, ple_a, ple_b);
 
         k_embed_and_widen<<<dim3(C, 8), 256, 0, stream>>>(d_pf_tok, embed_tokens, d_pf_hyper, nullptr, nullptr);
-        k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(
-            d_pf_hyper, layers[0].ahc.norm, d_pf_hyper_norm,
-            hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr,
-            hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr
-        );
+        if (use_w23) {
+            k_pf_norm_and_inj_swz<<<C, 256, 0, stream>>>(
+                d_pf_hyper, layers[0].ahc.norm, layers[0].ahc.inj, nullptr,
+                d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, d_pf_hc_inj_w
+            );
+        } else {
+            k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(
+                d_pf_hyper, layers[0].ahc.norm, d_pf_hyper_norm,
+                hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr,
+                hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr
+            );
+        }
 
         int gdn_i = 0, qsa_i = 0;
         for (int l = 0; l < NUM_LAYERS; ++l) {
@@ -2222,26 +2691,43 @@ struct Qwen4Engine {
                     d_pf_tok, d_ple_prev_ctx, ple_mult, ple_offs, ple_vsizes,
                     ple_host.d_ptr, ple_wscale, ple_emb, C
                 );
-                k_pf_bf16_gemm<<<dim3(n_tiles, HC_DIM / 32), 128, 0, stream>>>(
-                    ple_emb, ple_key_proj, ple_k, C, HC_DIM, PLE_EMBED_DIM
-                );
-                k_pf_bf16_gemm<<<dim3(n_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
-                    ple_emb, ple_val_proj, ple_v, C, HIDDEN_SIZE, PLE_EMBED_DIM
-                );
+                if (use_w23) {
+                    cublaslt_bf16_gemm(ple_emb, ple_key_proj, ple_k, C, HC_DIM, PLE_EMBED_DIM);
+                    cublaslt_bf16_gemm(ple_emb, ple_val_proj, ple_v, C, HIDDEN_SIZE, PLE_EMBED_DIM);
+                } else {
+                    k_pf_bf16_gemm<<<dim3(n_tiles, HC_DIM / 32), 128, 0, stream>>>(
+                        ple_emb, ple_key_proj, ple_k, C, HC_DIM, PLE_EMBED_DIM
+                    );
+                    k_pf_bf16_gemm<<<dim3(n_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
+                        ple_emb, ple_val_proj, ple_v, C, HIDDEN_SIZE, PLE_EMBED_DIM
+                    );
+                }
                 k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(ple_k, ple_norm_k, ple_kn);
                 k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(d_pf_hyper, ple_norm_q, ple_qn);
                 k_ple_gate_streams<<<dim3(C, 4), 256, 0, stream>>>(ple_kn, ple_qn, ple_v, ple_norm_c, ple_gv, ple_gvn);
                 k_pf_ple_dilated_conv_add<<<HC_DIM / 256, 256, 0, stream>>>(
                     d_pf_hyper, ple_gv, ple_gvn, ple_conv1d, d_ple_conv_state, C
                 );
-                k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(
-                    d_pf_hyper, lw.ahc.norm, d_pf_hyper_norm,
-                    hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr,
-                    hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr
-                );
+                if (use_w23) {
+                    k_pf_norm_and_inj_swz<<<C, 256, 0, stream>>>(
+                        d_pf_hyper, lw.ahc.norm, lw.ahc.inj, nullptr,
+                        d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, d_pf_hc_inj_w
+                    );
+                } else {
+                    k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(
+                        d_pf_hyper, lw.ahc.norm, d_pf_hyper_norm,
+                        hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr,
+                        hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr
+                    );
+                }
             }
 
-            run_pf_hc_mix(lw.ahc, C, true, attn_mode != 2, false);
+            const bool pf_attn_nvfp4 = (use_w23 && attn_mode == 2);
+            if (use_w23) {
+                run_pf_hc_mix_w23(lw.ahc, C, !pf_attn_nvfp4, pf_attn_nvfp4, false);
+            } else {
+                run_pf_hc_mix(lw.ahc, C, true, attn_mode != 2, false);
+            }
 
             if (capture_aux) {
                 for (int slot = 0; slot < 5; ++slot) {
@@ -2256,203 +2742,345 @@ struct Qwen4Engine {
                 }
             }
 
-            if (attn_mode == 2) {
+            if (!use_w23 && attn_mode == 2) {
                 k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
                     d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, HIDDEN_SIZE
                 );
             }
 
             if (!lw.is_full_attn) {
-                if (attn_mode == 1) {
-                    dispatch_pf_mxfp6_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.qkv_fp6_lo4, lw.qkv_fp6_hi2, lw.qkv_fp6_sc,
-                        d_pf_qkvz, C, 12288, HIDDEN_SIZE
-                    );
-                } else if (attn_mode == 2) {
-                    dispatch_pf_nvfp4_gemm(
-                        d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
-                        lw.qkv_fp4_w, lw.qkv_fp4_s, lw.qkv_fp4_s2, d_pf_qkvz, C, 12288, HIDDEN_SIZE
-                    );
+                if (use_w23) {
+                    if (pf_attn_nvfp4) {
+                        cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, lw.pf_qkv_s2_host, d_pf_qkvz, C, 12288, HIDDEN_SIZE);
+                    } else {
+                        cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, d_pf_qkvz, C, 12288, HIDDEN_SIZE);
+                    }
+                    cublaslt_bf16_gemm(d_pf_x_in, lw.gdn_ba_w, d_pf_ba, C, 64, HIDDEN_SIZE);
+                    dispatch_pf_gdn_conv1d_silu(gdn_i, lw, C);
+                    dispatch_pf_gdn_wy(gdn_i, lw, C);
+                    if (pf_attn_nvfp4) {
+                        k_pf_gdn_rmsnorm_gated_swz<<<dim3(C, 32), 128, 0, stream>>>(
+                            d_pf_core_out, d_pf_qkvz, lw.gdn_norm, nullptr, nullptr, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s
+                        );
+                        cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_out_w, lw.pf_out_s_swz, lw.pf_out_s2_host, d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM);
+                    } else {
+                        k_pf_gdn_rmsnorm_gated_swz<<<dim3(C, 32), 128, 0, stream>>>(
+                            d_pf_core_out, d_pf_qkvz, lw.gdn_norm, d_pf_x_mxfp8_w, d_pf_x_mxfp8_s
+                        );
+                        cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_out_w, lw.pf_out_s_swz, d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM);
+                    }
                 } else {
-                    dispatch_pf_mxfp8_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.gdn_qkvz_w, lw.gdn_qkvz_s,
-                        d_pf_qkvz, C, 12288, HIDDEN_SIZE
+                    if (attn_mode == 1) {
+                        dispatch_pf_mxfp6_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.qkv_fp6_lo4, lw.qkv_fp6_hi2, lw.qkv_fp6_sc,
+                            d_pf_qkvz, C, 12288, HIDDEN_SIZE
+                        );
+                    } else if (attn_mode == 2) {
+                        dispatch_pf_nvfp4_gemm(
+                            d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
+                            lw.qkv_fp4_w, lw.qkv_fp4_s, lw.qkv_fp4_s2, d_pf_qkvz, C, 12288, HIDDEN_SIZE
+                        );
+                    } else {
+                        dispatch_pf_mxfp8_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.gdn_qkvz_w, lw.gdn_qkvz_s,
+                            d_pf_qkvz, C, 12288, HIDDEN_SIZE
+                        );
+                    }
+                    k_pf_bf16_gemm<<<dim3(n_tiles, 64 / 32), 128, 0, stream>>>(
+                        d_pf_x_in, lw.gdn_ba_w, d_pf_ba, C, 64, HIDDEN_SIZE
                     );
-                }
-                k_pf_bf16_gemm<<<dim3(n_tiles, 64 / 32), 128, 0, stream>>>(
-                    d_pf_x_in, lw.gdn_ba_w, d_pf_ba, C, 64, HIDDEN_SIZE
-                );
-                dispatch_pf_gdn_conv1d_silu(gdn_i, lw, C);
-                dispatch_pf_gdn_wy(gdn_i, lw, C);
-                k_gdn_rmsnorm_gated<<<dim3(C, 32), 128, 0, stream>>>(
-                    d_pf_core_out, d_pf_qkvz, lw.gdn_norm,
-                    (attn_mode != 2) ? d_pf_x_mxfp8_w : nullptr,
-                    (attn_mode != 2) ? d_pf_x_mxfp8_s : nullptr,
-                    nullptr
-                );
-                if (attn_mode == 1) {
-                    dispatch_pf_mxfp6_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.out_fp6_lo4, lw.out_fp6_hi2, lw.out_fp6_sc,
-                        d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM
+                    dispatch_pf_gdn_conv1d_silu(gdn_i, lw, C);
+                    dispatch_pf_gdn_wy(gdn_i, lw, C);
+                    k_gdn_rmsnorm_gated<<<dim3(C, 32), 128, 0, stream>>>(
+                        d_pf_core_out, d_pf_qkvz, lw.gdn_norm,
+                        (attn_mode != 2) ? d_pf_x_mxfp8_w : nullptr,
+                        (attn_mode != 2) ? d_pf_x_mxfp8_s : nullptr,
+                        nullptr
                     );
-                } else if (attn_mode == 2) {
-                    k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
-                        d_pf_core_out, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, GDN_VAL_DIM
-                    );
-                    dispatch_pf_nvfp4_gemm(
-                        d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
-                        lw.out_fp4_w, lw.out_fp4_s, lw.out_fp4_s2, d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM
-                    );
-                } else {
-                    dispatch_pf_mxfp8_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.gdn_out_w, lw.gdn_out_s,
-                        d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM
-                    );
+                    if (attn_mode == 1) {
+                        dispatch_pf_mxfp6_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.out_fp6_lo4, lw.out_fp6_hi2, lw.out_fp6_sc,
+                            d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM
+                        );
+                    } else if (attn_mode == 2) {
+                        k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
+                            d_pf_core_out, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, GDN_VAL_DIM
+                        );
+                        dispatch_pf_nvfp4_gemm(
+                            d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
+                            lw.out_fp4_w, lw.out_fp4_s, lw.out_fp4_s2, d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM
+                        );
+                    } else {
+                        dispatch_pf_mxfp8_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.gdn_out_w, lw.gdn_out_s,
+                            d_pf_block_out, C, HIDDEN_SIZE, GDN_VAL_DIM
+                        );
+                    }
                 }
                 gdn_i++;
             } else {
-                if (attn_mode == 1) {
-                    dispatch_pf_mxfp6_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.qkv_fp6_lo4, lw.qkv_fp6_hi2, lw.qkv_fp6_sc,
-                        d_pf_qkvz, C, 9216, HIDDEN_SIZE
+                if (use_w23) {
+                    if (pf_attn_nvfp4) {
+                        cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, lw.pf_qkv_s2_host, d_pf_qkvz, C, 9216, HIDDEN_SIZE);
+                    } else {
+                        cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, d_pf_qkvz, C, 9216, HIDDEN_SIZE);
+                    }
+                    dispatch_qsa_kvappend(
+                        qsa_i, d_pf_qkvz, lw.attn_q_norm, lw.attn_k_norm,
+                        d_pf_q_rot, d_pf_attn_gate, nullptr, start_pos, C
                     );
-                } else if (attn_mode == 2) {
-                    dispatch_pf_nvfp4_gemm(
-                        d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
-                        lw.qkv_fp4_w, lw.qkv_fp4_s, lw.qkv_fp4_s2, d_pf_qkvz, C, 9216, HIDDEN_SIZE
-                    );
+                    if (pf_attn_nvfp4) {
+                        dispatch_pf_qsa_attn(qsa_i, lw, start_pos, C, nullptr, nullptr, true, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s);
+                        cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_out_w, lw.pf_out_s_swz, lw.pf_out_s2_host, d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM);
+                    } else {
+                        dispatch_pf_qsa_attn(qsa_i, lw, start_pos, C, d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, true);
+                        cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_out_w, lw.pf_out_s_swz, d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM);
+                    }
                 } else {
-                    dispatch_pf_mxfp8_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.attn_qkv_w, lw.attn_qkv_s,
-                        d_pf_qkvz, C, 9216, HIDDEN_SIZE
+                    if (attn_mode == 1) {
+                        dispatch_pf_mxfp6_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.qkv_fp6_lo4, lw.qkv_fp6_hi2, lw.qkv_fp6_sc,
+                            d_pf_qkvz, C, 9216, HIDDEN_SIZE
+                        );
+                    } else if (attn_mode == 2) {
+                        dispatch_pf_nvfp4_gemm(
+                            d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
+                            lw.qkv_fp4_w, lw.qkv_fp4_s, lw.qkv_fp4_s2, d_pf_qkvz, C, 9216, HIDDEN_SIZE
+                        );
+                    } else {
+                        dispatch_pf_mxfp8_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.attn_qkv_w, lw.attn_qkv_s,
+                            d_pf_qkvz, C, 9216, HIDDEN_SIZE
+                        );
+                    }
+                    dispatch_qsa_kvappend(
+                        qsa_i, d_pf_qkvz, lw.attn_q_norm, lw.attn_k_norm,
+                        d_pf_q_rot, d_pf_attn_gate, nullptr, start_pos, C
                     );
-                }
-                dispatch_qsa_kvappend(
-                    qsa_i, d_pf_qkvz, lw.attn_q_norm, lw.attn_k_norm,
-                    d_pf_q_rot, d_pf_attn_gate, nullptr, start_pos, C
-                );
-                dispatch_pf_qsa_attn(
-                    qsa_i, lw, start_pos, C,
-                    (attn_mode != 2) ? d_pf_x_mxfp8_w : nullptr,
-                    (attn_mode != 2) ? d_pf_x_mxfp8_s : nullptr
-                );
-                if (attn_mode == 1) {
-                    dispatch_pf_mxfp6_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.out_fp6_lo4, lw.out_fp6_hi2, lw.out_fp6_sc,
-                        d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM
+                    dispatch_pf_qsa_attn(
+                        qsa_i, lw, start_pos, C,
+                        (attn_mode != 2) ? d_pf_x_mxfp8_w : nullptr,
+                        (attn_mode != 2) ? d_pf_x_mxfp8_s : nullptr,
+                        false
                     );
-                } else if (attn_mode == 2) {
-                    k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
-                        d_pf_core_out, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, ATTN_Q_DIM
-                    );
-                    dispatch_pf_nvfp4_gemm(
-                        d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
-                        lw.out_fp4_w, lw.out_fp4_s, lw.out_fp4_s2, d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM
-                    );
-                } else {
-                    dispatch_pf_mxfp8_gemm(
-                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.attn_o_w, lw.attn_o_s,
-                        d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM
-                    );
+                    if (attn_mode == 1) {
+                        dispatch_pf_mxfp6_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.out_fp6_lo4, lw.out_fp6_hi2, lw.out_fp6_sc,
+                            d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM
+                        );
+                    } else if (attn_mode == 2) {
+                        k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
+                            d_pf_core_out, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, ATTN_Q_DIM
+                        );
+                        dispatch_pf_nvfp4_gemm(
+                            d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
+                            lw.out_fp4_w, lw.out_fp4_s, lw.out_fp4_s2, d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM
+                        );
+                    } else {
+                        dispatch_pf_mxfp8_gemm(
+                            d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.attn_o_w, lw.attn_o_s,
+                            d_pf_block_out, C, HIDDEN_SIZE, ATTN_Q_DIM
+                        );
+                    }
                 }
                 qsa_i++;
             }
 
-            k_pf_hc_combine_and_norm<<<dim3(C, 4), 256, 0, stream>>>(
-                d_pf_hyper, d_pf_block_out, nullptr, nullptr, nullptr, d_pf_hc_inj_w,
-                lw.mhc.norm, d_pf_hyper_norm,
-                hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr,
-                hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr
-            );
-
+            int eff_w23_moe = 0;
+            if (use_w23) {
+                eff_w23_moe = (w23_pf_moe_mode >= 0) ? w23_pf_moe_mode : (moe_w4a4 ? 2 : 1);
+                if (eff_w23_moe == 1 && moe_w4a4) eff_w23_moe = 2; // mma64-interleaved weights -> W4A4
+            }
+            const bool use_w23_moe = (eff_w23_moe != 0);
             bool pf_use_w4a4 = moe_w4a4;
-            run_pf_hc_mix(lw.mhc, C, true, shared_mode != 0, !pf_use_w4a4);
 
-            const __nv_bfloat16* next_nw = nullptr;
-            if (l + 1 < NUM_LAYERS) {
-                next_nw = (l + 1 == PLE_LAYER_IDX) ? nullptr : layers[l + 1].ahc.norm;
+            if (use_w23) {
+                k_pf_hc_combine_and_norm_v2<true><<<C, 256, 0, stream>>>(
+                    d_pf_hyper, d_pf_block_out, nullptr, nullptr, nullptr, d_pf_hc_inj_w,
+                    lw.mhc.norm, lw.mhc.inj, nullptr,
+                    d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, d_pf_hc_inj_w
+                );
+                run_pf_hc_mix_w23(lw.mhc, C, true, false, !(use_w23_moe || pf_use_w4a4));
             } else {
-                next_nw = hc_mixer.norm;
+                k_pf_hc_combine_and_norm<<<dim3(C, 4), 256, 0, stream>>>(
+                    d_pf_hyper, d_pf_block_out, nullptr, nullptr, nullptr, d_pf_hc_inj_w,
+                    lw.mhc.norm, d_pf_hyper_norm,
+                    hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr,
+                    hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr
+                );
+                run_pf_hc_mix(lw.mhc, C, true, shared_mode != 0, !pf_use_w4a4);
+            }
+
+            const __nv_bfloat16* next_nw  = nullptr;
+            const __nv_bfloat16* next_inj = nullptr;
+            if (l + 1 < NUM_LAYERS) {
+                if (l + 1 != PLE_LAYER_IDX) {
+                    next_nw  = layers[l + 1].ahc.norm;
+                    next_inj = layers[l + 1].ahc.inj;
+                }
+            } else {
+                next_nw  = hc_mixer.norm;
+                next_inj = nullptr;
             }
 
             // Shared Expert
-            if (shared_mode == 2) {
-                dispatch_pf_mxfp8_gemm(
-                    d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.sh_gu_mxfp8_w, lw.sh_gu_mxfp8_s,
-                    d_pf_sh_gu, C, 2 * SHARED_INTER, HIDDEN_SIZE
+            if (use_w23) {
+                cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_sh_gu_w, lw.pf_sh_gu_s_swz, d_pf_sh_gu, C, 2 * SHARED_INTER, HIDDEN_SIZE);
+                k_pf_sh_swiglu_and_gate_swz<<<C, SHARED_INTER, 0, stream>>>(
+                    d_pf_sh_gu, d_pf_x_in, lw.sh_gate, nullptr, d_pf_sh_inter_fp8, d_pf_sh_inter_sc, d_pf_sh_gate_sig
                 );
-            } else if (shared_mode == 1) {
-                dispatch_pf_fp8_gemm(
-                    d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.sh_gu_fp8, lw.sh_gu_sc,
-                    d_pf_sh_gu, C, 2 * SHARED_INTER, HIDDEN_SIZE
-                );
+                cublaslt_mxfp8_gemm(d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.pf_sh_dn_w, lw.pf_sh_dn_s_swz, d_pf_sh_out, C, HIDDEN_SIZE, SHARED_INTER);
             } else {
-                k_pf_bf16_gemm<<<dim3(n_tiles, (2 * SHARED_INTER) / 32), 128, 0, stream>>>(
-                    d_pf_x_in, lw.sh_gu, d_pf_sh_gu, C, 2 * SHARED_INTER, HIDDEN_SIZE
+                if (shared_mode == 2) {
+                    dispatch_pf_mxfp8_gemm(
+                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.sh_gu_mxfp8_w, lw.sh_gu_mxfp8_s,
+                        d_pf_sh_gu, C, 2 * SHARED_INTER, HIDDEN_SIZE
+                    );
+                } else if (shared_mode == 1) {
+                    dispatch_pf_fp8_gemm(
+                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.sh_gu_fp8, lw.sh_gu_sc,
+                        d_pf_sh_gu, C, 2 * SHARED_INTER, HIDDEN_SIZE
+                    );
+                } else {
+                    k_pf_bf16_gemm<<<dim3(n_tiles, (2 * SHARED_INTER) / 32), 128, 0, stream>>>(
+                        d_pf_x_in, lw.sh_gu, d_pf_sh_gu, C, 2 * SHARED_INTER, HIDDEN_SIZE
+                    );
+                }
+                k_pf_sh_swiglu_and_gate<<<C, SHARED_INTER, 0, stream>>>(
+                    d_pf_sh_gu, d_pf_x_in, lw.sh_gate, d_pf_sh_inter,
+                    (shared_mode != 0) ? d_pf_sh_inter_fp8 : nullptr,
+                    (shared_mode != 0) ? d_pf_sh_inter_sc  : nullptr,
+                    d_pf_sh_gate_sig
                 );
-            }
-            k_pf_sh_swiglu_and_gate<<<C, SHARED_INTER, 0, stream>>>(
-                d_pf_sh_gu, d_pf_x_in, lw.sh_gate, d_pf_sh_inter,
-                (shared_mode != 0) ? d_pf_sh_inter_fp8 : nullptr,
-                (shared_mode != 0) ? d_pf_sh_inter_sc  : nullptr,
-                d_pf_sh_gate_sig
-            );
-            if (shared_mode == 2) {
-                dispatch_pf_mxfp8_gemm(
-                    d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.sh_down_mxfp8_w, lw.sh_down_mxfp8_s,
-                    d_pf_sh_out, C, HIDDEN_SIZE, SHARED_INTER
-                );
-            } else if (shared_mode == 1) {
-                dispatch_pf_fp8_gemm(
-                    d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.sh_down_fp8, lw.sh_down_sc,
-                    d_pf_sh_out, C, HIDDEN_SIZE, SHARED_INTER
-                );
-            } else {
-                k_pf_bf16_gemm<<<dim3(n_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
-                    d_pf_sh_inter, lw.sh_down, d_pf_sh_out, C, HIDDEN_SIZE, SHARED_INTER
-                );
-            }
-
-            // Batched 32-token-tiled MoE (W4A4 NVFP4-TC in --fp4, FP16-TC in --fp6!)
-            k_pf_bf16_gemm<<<dim3(n_tiles, NUM_EXPERTS / 32), 128, 0, stream>>>(
-                d_pf_x_in, lw.router, d_pf_router, C, NUM_EXPERTS, HIDDEN_SIZE
-            );
-            k_pf_moe_topk<<<C, NUM_EXPERTS, 0, stream>>>(d_pf_router, d_pf_tok_eids, d_pf_tok_ws);
-            k_pf_moe_bucket<<<1, 256, 0, stream>>>(d_pf_tok_eids, d_pf_tok_ws, d_pf_wl, C);
-            int max_tiles = std::min(C * TOP_K, (C * TOP_K) / PF_MOE_TILE + NUM_EXPERTS);
-            if (pf_use_w4a4) {
-                k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
-                    d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, HIDDEN_SIZE
-                );
-                k_pf_moe_gu_w4a4_t32<<<dim3(max_tiles, MOE_INTER / 16), 128, 0, stream>>>(
-                    d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
-                    d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
-                );
-                k_pf_moe_down_w4a4_t32<<<dim3(max_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
-                    d_pf_moe_inter, d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_pf_moe_part8
-                );
-            } else if (w21_pf_v2) {
-                k_pf_moe_gu_f16tc_t32_r64<<<dim3(max_tiles, MOE_INTER / 64), 256, 0, stream>>>(
-                    d_pf_x_f16, d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
-                );
-                k_pf_moe_down_f16tc_t32_r128<<<dim3(max_tiles, HIDDEN_SIZE / 128), 256, 0, stream>>>(
-                    d_pf_moe_inter, d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_pf_moe_part8
-                );
-            } else {
-                k_pf_moe_gu_f16tc_t32<<<dim3(max_tiles, MOE_INTER / 16), 128, 0, stream>>>(
-                    d_pf_x_f16, d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
-                );
-                k_pf_moe_down_f16tc_t32<<<dim3(max_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
-                    d_pf_moe_inter, d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_pf_moe_part8
-                );
+                if (shared_mode == 2) {
+                    dispatch_pf_mxfp8_gemm(
+                        d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.sh_down_mxfp8_w, lw.sh_down_mxfp8_s,
+                        d_pf_sh_out, C, HIDDEN_SIZE, SHARED_INTER
+                    );
+                } else if (shared_mode == 1) {
+                    dispatch_pf_fp8_gemm(
+                        d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.sh_down_fp8, lw.sh_down_sc,
+                        d_pf_sh_out, C, HIDDEN_SIZE, SHARED_INTER
+                    );
+                } else {
+                    k_pf_bf16_gemm<<<dim3(n_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
+                        d_pf_sh_inter, lw.sh_down, d_pf_sh_out, C, HIDDEN_SIZE, SHARED_INTER
+                    );
+                }
             }
 
-            k_pf_hc_combine_and_norm<<<dim3(C, 4), 256, 0, stream>>>(
-                d_pf_hyper, nullptr, d_pf_moe_part8, d_pf_sh_out, d_pf_sh_gate_sig, d_pf_hc_inj_w,
-                next_nw, d_pf_hyper_norm,
-                (next_nw && hc_use_fp8) ? d_pf_hyper_mxfp8_w : nullptr,
-                (next_nw && hc_use_fp8) ? d_pf_hyper_mxfp8_s : nullptr
-            );
+            // Batched MoE (Wave 23: 64-token W4A4 NVFP4-TC -> BF16 part8, or fallback F16TC!)
+            if (use_w23) {
+                cublaslt_bf16_gemm(d_pf_x_in, lw.router, d_pf_router, C, NUM_EXPERTS, HIDDEN_SIZE);
+                k_pf_moe_topk_fast<<<C, NUM_EXPERTS, 0, stream>>>(d_pf_router, d_pf_tok_eids, d_pf_tok_ws);
+            } else {
+                k_pf_bf16_gemm<<<dim3(n_tiles, NUM_EXPERTS / 32), 128, 0, stream>>>(
+                    d_pf_x_in, lw.router, d_pf_router, C, NUM_EXPERTS, HIDDEN_SIZE
+                );
+                k_pf_moe_topk<<<C, NUM_EXPERTS, 0, stream>>>(d_pf_router, d_pf_tok_eids, d_pf_tok_ws);
+            }
+
+            if (use_w23_moe) {
+                dispatch_pf_moe_bucket_w23(C);
+                int max_tiles_w23 = std::min(C * TOP_K, (C * TOP_K) / PF_MOE_TILE_W23 + NUM_EXPERTS);
+                if (eff_w23_moe == 1) {
+                    // Wave 23.4: Zero-loss W4A8 (MXFP8-TC 838 TFLOPS) Prefill MoE for --fp6!
+                    // Reuses d_pf_x_mxfp8_w/s from mhc (0 extra X quant!) and aliases inter_fp8 onto dead d_pf_qkvz!
+                    uint8_t* inter_fp8 = reinterpret_cast<uint8_t*>(d_pf_qkvz);
+                    k_pf_moe_gu_w4a8_t128_r64_db<<<dim3(max_tiles_w23, MOE_INTER / 64), 512, 0, stream>>>(
+                        d_pf_x_mxfp8_w, d_pf_x_mxfp8_s,
+                        d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
+                    );
+                    k_pf_quant_f16_512_to_mxfp8<<<(C * TOP_K + 3) / 4, 128, 0, stream>>>(
+                        d_pf_moe_inter, inter_fp8, d_pf_moe_inter_s, C * TOP_K
+                    );
+                    k_pf_moe_down_w4a8_t128_r128_db<<<dim3(max_tiles_w23, HIDDEN_SIZE / 128), 512, 0, stream>>>(
+                        inter_fp8, d_pf_moe_inter_s,
+                        d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, reinterpret_cast<__nv_bfloat16*>(d_pf_moe_part8)
+                    );
+                } else {
+                    k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
+                        d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, HIDDEN_SIZE
+                    );
+                    if (moe_w4a4) {
+                        k_pf_moe_gu_w4a4_t128_r64_db<true><<<dim3(max_tiles_w23, MOE_INTER / 64), 512, 0, stream>>>(
+                            d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
+                            d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
+                        );
+                    } else {
+                        k_pf_moe_gu_w4a4_t128_r64_db<false><<<dim3(max_tiles_w23, MOE_INTER / 64), 512, 0, stream>>>(
+                            d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
+                            d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
+                        );
+                    }
+                    k_pf_quant_f16_512_to_nvfp4_mma64<<<(C * TOP_K + 3) / 4, 128, 0, stream>>>(
+                        d_pf_moe_inter, d_pf_moe_inter_w, d_pf_moe_inter_s, d_pf_moe_inter_s2, C * TOP_K
+                    );
+                    if (moe_w4a4) {
+                        k_pf_moe_down_w4a4_t128_r128_db<true><<<dim3(max_tiles_w23, HIDDEN_SIZE / 128), 512, 0, stream>>>(
+                            d_pf_moe_inter_w, d_pf_moe_inter_s, d_pf_moe_inter_s2,
+                            d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, reinterpret_cast<__nv_bfloat16*>(d_pf_moe_part8)
+                        );
+                    } else {
+                        k_pf_moe_down_w4a4_t128_r128_db<false><<<dim3(max_tiles_w23, HIDDEN_SIZE / 128), 512, 0, stream>>>(
+                            d_pf_moe_inter_w, d_pf_moe_inter_s, d_pf_moe_inter_s2,
+                            d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, reinterpret_cast<__nv_bfloat16*>(d_pf_moe_part8)
+                        );
+                    }
+                }
+                k_pf_hc_combine_and_norm_v2<true><<<C, 256, 0, stream>>>(
+                    d_pf_hyper, nullptr, d_pf_moe_part8, d_pf_sh_out, d_pf_sh_gate_sig, d_pf_hc_inj_w,
+                    next_nw, next_inj, (next_nw && !next_inj) ? d_pf_hyper_norm : nullptr,
+                    (next_nw && next_inj) ? d_pf_hyper_mxfp8_w : nullptr,
+                    (next_nw && next_inj) ? d_pf_hyper_mxfp8_s : nullptr,
+                    next_inj ? d_pf_hc_inj_w : nullptr
+                );
+            } else {
+                k_pf_moe_bucket<<<1, 256, 0, stream>>>(d_pf_tok_eids, d_pf_tok_ws, d_pf_wl, C);
+                int max_tiles = std::min(C * TOP_K, (C * TOP_K) / PF_MOE_TILE + NUM_EXPERTS);
+                if (pf_use_w4a4) {
+                    k_quantize_bf16_to_nvfp4_intl<<<C, 128, 0, stream>>>(
+                        d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, C, HIDDEN_SIZE
+                    );
+                    k_pf_moe_gu_w4a4_t32<<<dim3(max_tiles, MOE_INTER / 16), 128, 0, stream>>>(
+                        d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2,
+                        d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
+                    );
+                    k_pf_moe_down_w4a4_t32<<<dim3(max_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
+                        d_pf_moe_inter, d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_pf_moe_part8
+                    );
+                } else if (w21_pf_v2) {
+                    k_pf_moe_gu_f16tc_t32_r64<<<dim3(max_tiles, MOE_INTER / 64), 256, 0, stream>>>(
+                        d_pf_x_f16, d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
+                    );
+                    k_pf_moe_down_f16tc_t32_r128<<<dim3(max_tiles, HIDDEN_SIZE / 128), 256, 0, stream>>>(
+                        d_pf_moe_inter, d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_pf_moe_part8
+                    );
+                } else {
+                    k_pf_moe_gu_f16tc_t32<<<dim3(max_tiles, MOE_INTER / 16), 128, 0, stream>>>(
+                        d_pf_x_f16, d_pf_wl, lw.gu_w, lw.gu_s, lw.gu_s2, d_pf_moe_inter
+                    );
+                    k_pf_moe_down_f16tc_t32<<<dim3(max_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(
+                        d_pf_moe_inter, d_pf_wl, lw.dn_w, lw.dn_s, lw.dn_s2, d_pf_moe_part8
+                    );
+                }
+                if (use_w23) {
+                    k_pf_hc_combine_and_norm_v2<false><<<C, 256, 0, stream>>>(
+                        d_pf_hyper, nullptr, d_pf_moe_part8, d_pf_sh_out, d_pf_sh_gate_sig, d_pf_hc_inj_w,
+                        next_nw, next_inj, (next_nw && !next_inj) ? d_pf_hyper_norm : nullptr,
+                        (next_nw && next_inj) ? d_pf_hyper_mxfp8_w : nullptr,
+                        (next_nw && next_inj) ? d_pf_hyper_mxfp8_s : nullptr,
+                        next_inj ? d_pf_hc_inj_w : nullptr
+                    );
+                } else {
+                    k_pf_hc_combine_and_norm<<<dim3(C, 4), 256, 0, stream>>>(
+                        d_pf_hyper, nullptr, d_pf_moe_part8, d_pf_sh_out, d_pf_sh_gate_sig, d_pf_hc_inj_w,
+                        next_nw, d_pf_hyper_norm,
+                        (next_nw && hc_use_fp8) ? d_pf_hyper_mxfp8_w : nullptr,
+                        (next_nw && hc_use_fp8) ? d_pf_hyper_mxfp8_s : nullptr
+                    );
+                }
+            }
         }
 
         if (run_lm_head) {
@@ -2462,14 +3090,20 @@ struct Qwen4Engine {
                 HC_DIM * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream
             ));
             if (hc_use_fp8) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    d_hyper_mxfp8_w, d_pf_hyper_mxfp8_w + (size_t)(C - 1) * HC_DIM,
-                    HC_DIM * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream
-                ));
-                CUDA_CHECK(cudaMemcpyAsync(
-                    d_hyper_mxfp8_s, d_pf_hyper_mxfp8_s + (size_t)(C - 1) * (HC_DIM / 32),
-                    (HC_DIM / 32) * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream
-                ));
+                if (use_w23) {
+                    k_quant_act_mxfp8<<<dim3(1, HC_DIM / 128), 128, 0, stream>>>(
+                        d_hyper_norm, d_hyper_mxfp8_w, d_hyper_mxfp8_s, HC_DIM
+                    );
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        d_hyper_mxfp8_w, d_pf_hyper_mxfp8_w + (size_t)(C - 1) * HC_DIM,
+                        HC_DIM * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream
+                    ));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        d_hyper_mxfp8_s, d_pf_hyper_mxfp8_s + (size_t)(C - 1) * (HC_DIM / 32),
+                        (HC_DIM / 32) * sizeof(uint8_t), cudaMemcpyDeviceToDevice, stream
+                    ));
+                }
             }
             run_hc_mix<1>(hc_mixer, 1, false, false);
             if (enable_sampling) {
@@ -4193,10 +4827,17 @@ struct Qwen4Engine {
         double t_pf_full = time_fn([&]() { forward_prefill_chunk(pf_ids.data(), PC, 0, PLE_EOS_TOKEN_ID, PLE_EOS_TOKEN_ID, false, false); }, 3);
         int pf_tiles = (PC + 63) / 64;
         bool pf_use_w4a4 = moe_w4a4;
+        bool prof_w23 = w23_pf_cublaslt && hc_use_fp8 && (shared_mode != 0) && (attn_mode != 0);
         double t_pf_hc = time_fn([&]() {
+            const bool pf_a4 = (prof_w23 && attn_mode == 2);
             for (int l = 0; l < NUM_LAYERS; ++l) {
-                run_pf_hc_mix(layers[l].ahc, PC, true, attn_mode != 2, false);
-                run_pf_hc_mix(layers[l].mhc, PC, true, shared_mode != 0, !pf_use_w4a4);
+                if (prof_w23) {
+                    run_pf_hc_mix_w23(layers[l].ahc, PC, !pf_a4, pf_a4, false);
+                    run_pf_hc_mix_w23(layers[l].mhc, PC, true, false, (w23_pf_moe_mode == 0 && !pf_use_w4a4));
+                } else {
+                    run_pf_hc_mix(layers[l].ahc, PC, true, attn_mode != 2, false);
+                    run_pf_hc_mix(layers[l].mhc, PC, true, shared_mode != 0, !pf_use_w4a4);
+                }
             }
         }, 2);
         double t_pf_gdn_conv = time_fn([&]() {
@@ -4215,8 +4856,9 @@ struct Qwen4Engine {
                 gi++;
             }
         }, 2);
-        k_pf_bf16_gemm<<<dim3(pf_tiles, NUM_EXPERTS / 32), 128, 0, stream>>>(d_pf_x_in, layers[0].router, d_pf_router, PC, NUM_EXPERTS, HIDDEN_SIZE);
-        k_pf_moe_topk<<<PC, NUM_EXPERTS, 0, stream>>>(d_pf_router, d_pf_tok_eids, d_pf_tok_ws);
+        if (prof_w23) cublaslt_bf16_gemm(d_pf_x_in, layers[0].router, d_pf_router, PC, NUM_EXPERTS, HIDDEN_SIZE);
+        else          k_pf_bf16_gemm<<<dim3(pf_tiles, NUM_EXPERTS / 32), 128, 0, stream>>>(d_pf_x_in, layers[0].router, d_pf_router, PC, NUM_EXPERTS, HIDDEN_SIZE);
+        k_pf_moe_topk_fast<<<PC, NUM_EXPERTS, 0, stream>>>(d_pf_router, d_pf_tok_eids, d_pf_tok_ws);
         k_pf_moe_bucket<<<1, 256, 0, stream>>>(d_pf_tok_eids, d_pf_tok_ws, d_pf_wl, PC);
         int max_t = std::min(PC * TOP_K, (PC * TOP_K) / PF_MOE_TILE + NUM_EXPERTS);
         double t_pf_moe_f16 = time_fn([&]() {
@@ -4230,15 +4872,142 @@ struct Qwen4Engine {
                 }
             }
         }, 2);
-        k_quantize_bf16_to_nvfp4_intl<<<PC, 128, 0, stream>>>(d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, PC, HIDDEN_SIZE);
+        dispatch_pf_moe_bucket_w23(PC);
+        int max_t128 = std::min(PC * TOP_K, (PC * TOP_K) / PF_MOE_TILE_W23 + NUM_EXPERTS);
+        double t_pf_moe_w4a8 = !moe_w4a4 ? time_fn([&]() {
+            uint8_t* inter_fp8 = reinterpret_cast<uint8_t*>(d_pf_qkvz);
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                k_pf_moe_gu_w4a8_t128_r64_db<<<dim3(max_t128, MOE_INTER / 64), 512, 0, stream>>>(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, d_pf_wl, layers[l].gu_w, layers[l].gu_s, layers[l].gu_s2, d_pf_moe_inter);
+                k_pf_quant_f16_512_to_mxfp8<<<(PC * TOP_K + 3) / 4, 128, 0, stream>>>(d_pf_moe_inter, inter_fp8, d_pf_moe_inter_s, PC * TOP_K);
+                k_pf_moe_down_w4a8_t128_r128_db<<<dim3(max_t128, HIDDEN_SIZE / 128), 512, 0, stream>>>(inter_fp8, d_pf_moe_inter_s, d_pf_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, reinterpret_cast<__nv_bfloat16*>(d_pf_moe_part8));
+            }
+        }, 2) : 0.0;
         double t_pf_moe_w4 = time_fn([&]() {
             for (int l = 0; l < NUM_LAYERS; ++l) {
-                k_pf_moe_gu_w4a4_t32<<<dim3(max_t, MOE_INTER / 16), 128, 0, stream>>>(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, d_pf_wl, layers[l].gu_w, layers[l].gu_s, layers[l].gu_s2, d_pf_moe_inter);
-                k_pf_moe_down_w4a4_t32<<<dim3(max_t, HIDDEN_SIZE / 32), 128, 0, stream>>>(d_pf_moe_inter, d_pf_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, d_pf_moe_part8);
+                k_quantize_bf16_to_nvfp4_intl<<<PC, 128, 0, stream>>>(d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, PC, HIDDEN_SIZE);
+                if (moe_w4a4) {
+                    k_pf_moe_gu_w4a4_t128_r64_db<true><<<dim3(max_t128, MOE_INTER / 64), 512, 0, stream>>>(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, d_pf_wl, layers[l].gu_w, layers[l].gu_s, layers[l].gu_s2, d_pf_moe_inter);
+                    k_pf_quant_f16_512_to_nvfp4_mma64<<<(PC * TOP_K + 3) / 4, 128, 0, stream>>>(d_pf_moe_inter, d_pf_moe_inter_w, d_pf_moe_inter_s, d_pf_moe_inter_s2, PC * TOP_K);
+                    k_pf_moe_down_w4a4_t128_r128_db<true><<<dim3(max_t128, HIDDEN_SIZE / 128), 512, 0, stream>>>(d_pf_moe_inter_w, d_pf_moe_inter_s, d_pf_moe_inter_s2, d_pf_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, reinterpret_cast<__nv_bfloat16*>(d_pf_moe_part8));
+                } else {
+                    k_pf_moe_gu_w4a4_t128_r64_db<false><<<dim3(max_t128, MOE_INTER / 64), 512, 0, stream>>>(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, d_pf_wl, layers[l].gu_w, layers[l].gu_s, layers[l].gu_s2, d_pf_moe_inter);
+                    k_pf_quant_f16_512_to_nvfp4_mma64<<<(PC * TOP_K + 3) / 4, 128, 0, stream>>>(d_pf_moe_inter, d_pf_moe_inter_w, d_pf_moe_inter_s, d_pf_moe_inter_s2, PC * TOP_K);
+                    k_pf_moe_down_w4a4_t128_r128_db<false><<<dim3(max_t128, HIDDEN_SIZE / 128), 512, 0, stream>>>(d_pf_moe_inter_w, d_pf_moe_inter_s, d_pf_moe_inter_s2, d_pf_wl, layers[l].dn_w, layers[l].dn_s, layers[l].dn_s2, reinterpret_cast<__nv_bfloat16*>(d_pf_moe_part8));
+                }
             }
         }, 2);
+        double t_pf_qsa_pos0 = time_fn([&]() {
+            const bool pf_a4 = (prof_w23 && attn_mode == 2);
+            for (int i = 0; i < 10; ++i)
+                dispatch_pf_qsa_attn(i, layers[i * 4 + 3], 0, PC, pf_a4 ? nullptr : d_pf_x_mxfp8_w, pf_a4 ? nullptr : d_pf_x_mxfp8_s, prof_w23, pf_a4 ? d_pf_x_nvfp4_w : nullptr, pf_a4 ? d_pf_x_nvfp4_s : nullptr);
+        }, 2);
+        double t_pf_attn_proj = time_fn([&]() {
+            const bool pf_a4 = (prof_w23 && attn_mode == 2);
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                const auto& lw = layers[l];
+                if (prof_w23) {
+                    if (!lw.is_full_attn) {
+                        if (pf_a4) cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, lw.pf_qkv_s2_host, d_pf_qkvz, PC, 12288, HIDDEN_SIZE);
+                        else       cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, d_pf_qkvz, PC, 12288, HIDDEN_SIZE);
+                        cublaslt_bf16_gemm(d_pf_x_in, lw.gdn_ba_w, d_pf_ba, PC, 64, HIDDEN_SIZE);
+                        if (pf_a4) cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_out_w, lw.pf_out_s_swz, lw.pf_out_s2_host, d_pf_block_out, PC, HIDDEN_SIZE, GDN_VAL_DIM);
+                        else       cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_out_w, lw.pf_out_s_swz, d_pf_block_out, PC, HIDDEN_SIZE, GDN_VAL_DIM);
+                    } else {
+                        if (pf_a4) cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, lw.pf_qkv_s2_host, d_pf_qkvz, PC, 9216, HIDDEN_SIZE);
+                        else       cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_qkv_w, lw.pf_qkv_s_swz, d_pf_qkvz, PC, 9216, HIDDEN_SIZE);
+                        if (pf_a4) cublaslt_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, lw.pf_out_w, lw.pf_out_s_swz, lw.pf_out_s2_host, d_pf_block_out, PC, HIDDEN_SIZE, ATTN_Q_DIM);
+                        else       cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_out_w, lw.pf_out_s_swz, d_pf_block_out, PC, HIDDEN_SIZE, ATTN_Q_DIM);
+                    }
+                    continue;
+                }
+                if (attn_mode == 2) k_quantize_bf16_to_nvfp4_intl<<<PC, 128, 0, stream>>>(d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, PC, HIDDEN_SIZE);
+                if (!lw.is_full_attn) {
+                    if (attn_mode == 1) dispatch_pf_mxfp6_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.qkv_fp6_lo4, lw.qkv_fp6_hi2, lw.qkv_fp6_sc, d_pf_qkvz, PC, 12288, HIDDEN_SIZE);
+                    else if (attn_mode == 2) dispatch_pf_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, lw.qkv_fp4_w, lw.qkv_fp4_s, lw.qkv_fp4_s2, d_pf_qkvz, PC, 12288, HIDDEN_SIZE);
+                    else dispatch_pf_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.gdn_qkvz_w, lw.gdn_qkvz_s, d_pf_qkvz, PC, 12288, HIDDEN_SIZE);
+                    k_pf_bf16_gemm<<<dim3(pf_tiles, 64 / 32), 128, 0, stream>>>(d_pf_x_in, lw.gdn_ba_w, d_pf_ba, PC, 64, HIDDEN_SIZE);
+                    if (attn_mode == 1) dispatch_pf_mxfp6_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.out_fp6_lo4, lw.out_fp6_hi2, lw.out_fp6_sc, d_pf_block_out, PC, HIDDEN_SIZE, GDN_VAL_DIM);
+                    else if (attn_mode == 2) {
+                        k_quantize_bf16_to_nvfp4_intl<<<PC, 128, 0, stream>>>(d_pf_core_out, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, PC, GDN_VAL_DIM);
+                        dispatch_pf_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, lw.out_fp4_w, lw.out_fp4_s, lw.out_fp4_s2, d_pf_block_out, PC, HIDDEN_SIZE, GDN_VAL_DIM);
+                    } else dispatch_pf_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.gdn_out_w, lw.gdn_out_s, d_pf_block_out, PC, HIDDEN_SIZE, GDN_VAL_DIM);
+                } else {
+                    if (attn_mode == 1) dispatch_pf_mxfp6_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.qkv_fp6_lo4, lw.qkv_fp6_hi2, lw.qkv_fp6_sc, d_pf_qkvz, PC, 9216, HIDDEN_SIZE);
+                    else if (attn_mode == 2) dispatch_pf_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, lw.qkv_fp4_w, lw.qkv_fp4_s, lw.qkv_fp4_s2, d_pf_qkvz, PC, 9216, HIDDEN_SIZE);
+                    else dispatch_pf_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.attn_qkv_w, lw.attn_qkv_s, d_pf_qkvz, PC, 9216, HIDDEN_SIZE);
+                    if (attn_mode == 1) dispatch_pf_mxfp6_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.out_fp6_lo4, lw.out_fp6_hi2, lw.out_fp6_sc, d_pf_block_out, PC, HIDDEN_SIZE, ATTN_Q_DIM);
+                    else if (attn_mode == 2) {
+                        k_quantize_bf16_to_nvfp4_intl<<<PC, 128, 0, stream>>>(d_pf_core_out, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, PC, ATTN_Q_DIM);
+                        dispatch_pf_nvfp4_gemm(d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2, lw.out_fp4_w, lw.out_fp4_s, lw.out_fp4_s2, d_pf_block_out, PC, HIDDEN_SIZE, ATTN_Q_DIM);
+                    } else dispatch_pf_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.attn_o_w, lw.attn_o_s, d_pf_block_out, PC, HIDDEN_SIZE, ATTN_Q_DIM);
+                }
+            }
+        }, 2);
+        double t_pf_shared = time_fn([&]() {
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                const auto& lw = layers[l];
+                if (prof_w23) {
+                    cublaslt_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.pf_sh_gu_w, lw.pf_sh_gu_s_swz, d_pf_sh_gu, PC, 2 * SHARED_INTER, HIDDEN_SIZE);
+                    k_pf_sh_swiglu_and_gate_swz<<<PC, SHARED_INTER, 0, stream>>>(d_pf_sh_gu, d_pf_x_in, lw.sh_gate, d_pf_sh_inter, d_pf_sh_inter_fp8, d_pf_sh_inter_sc, d_pf_sh_gate_sig);
+                    cublaslt_mxfp8_gemm(d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.pf_sh_dn_w, lw.pf_sh_dn_s_swz, d_pf_sh_out, PC, HIDDEN_SIZE, SHARED_INTER);
+                    continue;
+                }
+                if (shared_mode == 2) dispatch_pf_mxfp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.sh_gu_mxfp8_w, lw.sh_gu_mxfp8_s, d_pf_sh_gu, PC, 2 * SHARED_INTER, HIDDEN_SIZE);
+                else if (shared_mode == 1) dispatch_pf_fp8_gemm(d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, lw.sh_gu_fp8, lw.sh_gu_sc, d_pf_sh_gu, PC, 2 * SHARED_INTER, HIDDEN_SIZE);
+                else k_pf_bf16_gemm<<<dim3(pf_tiles, (2 * SHARED_INTER) / 32), 128, 0, stream>>>(d_pf_x_in, lw.sh_gu, d_pf_sh_gu, PC, 2 * SHARED_INTER, HIDDEN_SIZE);
+                k_pf_sh_swiglu_and_gate<<<PC, SHARED_INTER, 0, stream>>>(d_pf_sh_gu, d_pf_x_in, lw.sh_gate, d_pf_sh_inter, (shared_mode != 0) ? d_pf_sh_inter_fp8 : nullptr, (shared_mode != 0) ? d_pf_sh_inter_sc : nullptr, d_pf_sh_gate_sig);
+                if (shared_mode == 2) dispatch_pf_mxfp8_gemm(d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.sh_down_mxfp8_w, lw.sh_down_mxfp8_s, d_pf_sh_out, PC, HIDDEN_SIZE, SHARED_INTER);
+                else if (shared_mode == 1) dispatch_pf_fp8_gemm(d_pf_sh_inter_fp8, d_pf_sh_inter_sc, lw.sh_down_fp8, lw.sh_down_sc, d_pf_sh_out, PC, HIDDEN_SIZE, SHARED_INTER);
+                else k_pf_bf16_gemm<<<dim3(pf_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(d_pf_sh_inter, lw.sh_down, d_pf_sh_out, PC, HIDDEN_SIZE, SHARED_INTER);
+            }
+        }, 2);
+        double t_pf_router = time_fn([&]() {
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                if (prof_w23) {
+                    cublaslt_bf16_gemm(d_pf_x_in, layers[l].router, d_pf_router, PC, NUM_EXPERTS, HIDDEN_SIZE);
+                    k_pf_moe_topk_fast<<<PC, NUM_EXPERTS, 0, stream>>>(d_pf_router, d_pf_tok_eids, d_pf_tok_ws);
+                    dispatch_pf_moe_bucket_w23(PC);
+                } else {
+                    k_pf_bf16_gemm<<<dim3(pf_tiles, NUM_EXPERTS / 32), 128, 0, stream>>>(d_pf_x_in, layers[l].router, d_pf_router, PC, NUM_EXPERTS, HIDDEN_SIZE);
+                    k_pf_moe_topk<<<PC, NUM_EXPERTS, 0, stream>>>(d_pf_router, d_pf_tok_eids, d_pf_tok_ws);
+                    k_pf_moe_bucket<<<1, 256, 0, stream>>>(d_pf_tok_eids, d_pf_tok_ws, d_pf_wl, PC);
+                }
+            }
+        }, 2);
+        double t_pf_comb = time_fn([&]() {
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                if (prof_w23) {
+                    k_pf_hc_combine_and_norm_v2<true><<<PC, 256, 0, stream>>>(d_pf_hyper, d_pf_block_out, nullptr, nullptr, nullptr, d_pf_hc_inj_w, layers[l].mhc.norm, layers[l].mhc.inj, nullptr, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, d_pf_hc_inj_w);
+                    k_pf_hc_combine_and_norm_v2<true><<<PC, 256, 0, stream>>>(d_pf_hyper, nullptr, d_pf_moe_part8, d_pf_sh_out, d_pf_sh_gate_sig, d_pf_hc_inj_w, layers[l].ahc.norm, layers[l].ahc.inj, nullptr, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, d_pf_hc_inj_w);
+                } else {
+                    k_pf_hc_combine_and_norm<<<dim3(PC, 4), 256, 0, stream>>>(d_pf_hyper, d_pf_block_out, nullptr, nullptr, nullptr, d_pf_hc_inj_w, layers[l].mhc.norm, d_pf_hyper_norm, hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr);
+                    k_pf_hc_combine_and_norm<<<dim3(PC, 4), 256, 0, stream>>>(d_pf_hyper, nullptr, d_pf_moe_part8, d_pf_sh_out, d_pf_sh_gate_sig, d_pf_hc_inj_w, layers[l].ahc.norm, d_pf_hyper_norm, hc_use_fp8 ? d_pf_hyper_mxfp8_w : nullptr, hc_use_fp8 ? d_pf_hyper_mxfp8_s : nullptr);
+                }
+            }
+        }, 2);
+        double t_pf_ple = time_fn([&]() {
+            __nv_bfloat16* ple_emb = d_pf_block_out;
+            __nv_bfloat16* ple_v   = d_pf_x_in;
+            __nv_bfloat16* ple_k   = d_pf_hc_up;
+            __nv_bfloat16* ple_kn  = d_pf_qkvz;
+            __nv_bfloat16* ple_qn  = reinterpret_cast<__nv_bfloat16*>(d_pf_moe_part8);
+            __nv_bfloat16* ple_gv  = ple_qn + (size_t)pf_max_c * HC_DIM;
+            __nv_bfloat16* ple_gvn = ple_gv + (size_t)pf_max_c * HC_DIM;
+            k_ple_uva_hash_and_gather<<<dim3(PC, PLE_NGRAM_HEADS), PLE_HEAD_DIM, 0, stream>>>(d_pf_tok, d_ple_prev_ctx, ple_mult, ple_offs, ple_vsizes, ple_host.d_ptr, ple_wscale, ple_emb, PC);
+            if (prof_w23) {
+                cublaslt_bf16_gemm(ple_emb, ple_key_proj, ple_k, PC, HC_DIM, PLE_EMBED_DIM);
+                cublaslt_bf16_gemm(ple_emb, ple_val_proj, ple_v, PC, HIDDEN_SIZE, PLE_EMBED_DIM);
+            } else {
+                k_pf_bf16_gemm<<<dim3(pf_tiles, HC_DIM / 32), 128, 0, stream>>>(ple_emb, ple_key_proj, ple_k, PC, HC_DIM, PLE_EMBED_DIM);
+                k_pf_bf16_gemm<<<dim3(pf_tiles, HIDDEN_SIZE / 32), 128, 0, stream>>>(ple_emb, ple_val_proj, ple_v, PC, HIDDEN_SIZE, PLE_EMBED_DIM);
+            }
+            k_grouped_rmsnorm_2048<<<dim3(PC, 4), 256, 0, stream>>>(ple_k, ple_norm_k, ple_kn);
+            k_grouped_rmsnorm_2048<<<dim3(PC, 4), 256, 0, stream>>>(d_pf_hyper, ple_norm_q, ple_qn);
+            k_ple_gate_streams<<<dim3(PC, 4), 256, 0, stream>>>(ple_kn, ple_qn, ple_v, ple_norm_c, ple_gv, ple_gvn);
+            k_pf_ple_dilated_conv_add<<<HC_DIM / 256, 256, 0, stream>>>(d_pf_hyper, ple_gv, ple_gvn, ple_conv1d, d_ple_conv_state, PC);
+        }, 2);
         double t_pf_qsa_8k = time_fn([&]() {
-            for (int i = 0; i < 10; ++i) dispatch_pf_qsa_attn(i, layers[i * 4 + 3], 8192 - PC, PC, d_pf_x_mxfp8_w, d_pf_x_mxfp8_s);
+            for (int i = 0; i < 10; ++i) dispatch_pf_qsa_attn(i, layers[i * 4 + 3], 8192 - PC, PC, d_pf_x_mxfp8_w, d_pf_x_mxfp8_s, prof_w23);
         }, 2);
         double t_pf_qsa_128k = (max_seq >= 131072) ? time_fn([&]() {
             for (int i = 0; i < 10; ++i) dispatch_pf_qsa_attn(i, layers[i * 4 + 3], 131072 - PC, PC, d_pf_x_mxfp8_w, d_pf_x_mxfp8_s);
@@ -4282,11 +5051,18 @@ struct Qwen4Engine {
                PC, (qsa_sparse && kv_mode != 0) ? "QSA-Top2048" : "QSA-Dense");
         printf("  DFlash2 draft @ctx=2048:   %6.3f ms (TC Split-KV!)\n", t_df_draft_2k);
         printf("  PF full chunk(%d, pos=0): %6.2f ms (%.1f tok/s)\n", PC, t_pf_full, (double)PC * 1000.0 / t_pf_full);
+        printf("    PF PLE (1x):             %6.2f ms\n", t_pf_ple);
         printf("    PF HC (80x):             %6.2f ms\n", t_pf_hc);
+        printf("    PF AttnProj (40x):       %6.2f ms\n", t_pf_attn_proj);
         printf("    PF GDN Conv1D (30x):     %6.2f ms\n", t_pf_gdn_conv);
         printf("    PF GDN WY (30x):         %6.2f ms\n", t_pf_gdn_wy);
+        printf("    PF QSA @pos=0 (10x):     %6.2f ms\n", t_pf_qsa_pos0);
+        printf("    PF Shared (40x):         %6.2f ms\n", t_pf_shared);
+        printf("    PF Router+Bucket (40x):  %6.2f ms\n", t_pf_router);
         printf("    PF MoE F16TC-32 (40x):   %6.2f ms\n", t_pf_moe_f16);
-        printf("    PF MoE W4A4-32  (40x):   %6.2f ms\n", t_pf_moe_w4);
+        printf("    PF MoE W4A8-128 (40x):   %6.2f ms\n", t_pf_moe_w4a8);
+        printf("    PF MoE W4A4-128 (40x):   %6.2f ms\n", t_pf_moe_w4);
+        printf("    PF Combine+Norm (80x):   %6.2f ms\n", t_pf_comb);
         printf("    PF QSA FP8TC @ 8K (10x): %6.2f ms\n", t_pf_qsa_8k);
         if (max_seq >= 131072) {
             printf("    PF QSA FP8TC@128K (10x): %6.2f ms\n", t_pf_qsa_128k);
@@ -4362,6 +5138,11 @@ void Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, 
             int64_t ple_a = (pos >= 2) ? pr[pos - 2] : PLE_EOS_TOKEN_ID;
             int64_t ple_b = (pos >= 1) ? pr[pos - 1] : PLE_EOS_TOKEN_ID;
             forward_prefill_chunk(pr.data() + pos, C, pos, ple_a, ple_b, false, false);
+            if (hc_use_fp8 && w23_pf_cublaslt) {
+                k_quant_act_mxfp8<<<dim3(C, HC_DIM / 128), 128, 0, stream>>>(
+                    d_pf_hyper_norm, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, HC_DIM
+                );
+            }
             run_pf_hc_mix(hc_mixer, C, false, false, false);
             k_dump_lm_logits_bf16_to_fp16<<<dim3((VOCAB_SIZE + 3) / 4, C), 128, 0, stream>>>(
                 d_pf_x_in, lm_head, d_logits_f16, C
@@ -4413,6 +5194,8 @@ int main(int argc, char** argv) {
     bool w21_1stream         = false;
     bool w21_qsa_fp8tc       = true;
     bool w21_pf_v2           = true;
+    bool w23_pf_cublaslt     = true;
+    int  w23_pf_moe_mode     = -1;
     float jmeans_attn_margin = 1e9f;
     float pf_lazy_margin     = 16.6355f;
     bool quiet               = false;
@@ -4481,6 +5264,10 @@ int main(int argc, char** argv) {
         else if (a == "--w21-1stream") w21_1stream = true;
         else if (a == "--no-w21-qsa") w21_qsa_fp8tc = false;
         else if (a == "--no-w21-pf") w21_pf_v2 = false;
+        else if (a == "--no-w23-pf") { w23_pf_cublaslt = false; w23_pf_moe_mode = 0; }
+        else if (a == "--pf-moe-f16") w23_pf_moe_mode = 0;
+        else if (a == "--pf-moe-w4a8") w23_pf_moe_mode = 1;
+        else if (a == "--pf-moe-w4a4") w23_pf_moe_mode = 2;
         else if (a == "--jmeans-margin" && i + 1 < argc) jmeans_attn_margin = (float)atof(argv[++i]);
         else if (a == "--no-jmeans-attn") jmeans_attn_margin = 1e9f;
         else if (a == "--pf-lazy-margin" && i + 1 < argc) pf_lazy_margin = (float)atof(argv[++i]);
@@ -4552,6 +5339,8 @@ int main(int argc, char** argv) {
     eng.w21_1stream      = w21_1stream;
     eng.w21_qsa_fp8tc    = w21_qsa_fp8tc;
     eng.w21_pf_v2        = w21_pf_v2;
+    eng.w23_pf_cublaslt  = w23_pf_cublaslt;
+    eng.w23_pf_moe_mode  = w23_pf_moe_mode;
     eng.jmeans_attn_margin = jmeans_attn_margin;
     eng.pf_lazy_margin   = pf_lazy_margin;
     eng.df_vocab_limit   = df_vocab;

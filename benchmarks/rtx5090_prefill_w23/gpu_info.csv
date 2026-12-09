@@ -1,0 +1,2 @@
+name, driver_version, power.limit [W], power.default_limit [W], memory.total [MiB]
+NVIDIA GeForce RTX 5090, 610.57.04, 400.00 W, 575.00 W, 32607 MiB

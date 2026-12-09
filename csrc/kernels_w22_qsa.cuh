@@ -1361,7 +1361,8 @@ __global__ void __launch_bounds__(512, 1) k_pf_qsa_attn_fp8tc_sparse(
     __nv_bfloat16* __restrict__ attn_out,       // [C, 4096]
     int start_pos, int C, int kv_stride,
     uint8_t* __restrict__ mxfp8_w = nullptr,
-    uint8_t* __restrict__ mxfp8_s = nullptr
+    uint8_t* __restrict__ mxfp8_s = nullptr,
+    bool swizzle_sc = false
 ) {
     union {
         alignas(16) uint8_t s_q_init[16][8][256];      // 32,768 B
@@ -1681,7 +1682,31 @@ __global__ void __launch_bounds__(512, 1) k_pf_qsa_attn_fp8tc_sparse(
                         float2 f = __bfloat1622float2(op[j]);
                         out8[j * 2 + 0] = f.x; out8[j * 2 + 1] = f.y;
                     }
-                    subwarp4_store_mxfp8(out8, mxfp8_w, mxfp8_s, base_idx, lane);
+                    if (swizzle_sc) {
+                        float amax = 0.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(out8[j]));
+                        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                        float ratio = fmaxf(amax * (1.0f / 448.0f), 1e-30f);
+                        int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
+                        float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
+                        uint8_t q[8];
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            q[j] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(out8[j] * inv_sc, __NV_SATFINITE, __NV_E4M3));
+                        uint2 packed;
+                        memcpy(&packed, q, 8);
+                        *reinterpret_cast<uint2*>(mxfp8_w + base_idx) = packed;
+                        if ((lane & 3) == 0) {
+                            int kb = (h_abs * 256 + lane * 8) >> 5;
+                            int rt = q_idx >> 7, ri = q_idx & 127, kt = kb >> 2, ki = kb & 3;
+                            size_t swz_i = ((size_t)rt * 32 + kt) * 512 + (ri & 31) * 16 + (ri >> 5) * 4 + ki;
+                            mxfp8_s[swz_i] = static_cast<uint8_t>(e_i);
+                        }
+                    } else {
+                        subwarp4_store_mxfp8(out8, mxfp8_w, mxfp8_s, base_idx, lane);
+                    }
                 } else {
                     reinterpret_cast<uint4*>(attn_out + (size_t)q_idx * ATTN_Q_DIM + h_abs * 256)[lane] = o4;
                 }
