@@ -24,7 +24,7 @@ import {
 /* Static content                                                      */
 /* ------------------------------------------------------------------ */
 
-type DemoKey = 'code' | 'long' | 'chat';
+type DemoKey = 'code' | 'long' | 'chart' | 'chat';
 type ChatViewKey = 'artifacts' | 'workspace' | 'light';
 
 const DEMO_TABS: { value: DemoKey; label: ReactNode }[] = [
@@ -41,6 +41,14 @@ const DEMO_TABS: { value: DemoKey; label: ReactNode }[] = [
     label: (
       <>
         vs Strata · 20K Debug <span className="seg-meta">1.0×</span>
+      </>
+    ),
+  },
+  {
+    value: 'chart',
+    label: (
+      <>
+        5-Card vs Strata <span className="seg-meta">Chart</span>
       </>
     ),
   },
@@ -89,6 +97,16 @@ const DEMO_CAPTIONS: Record<DemoKey, ReactNode> = {
       <span className="mono">512</span> tokens): <span className="mono">qwen4_fast</span> finishes in{' '}
       <span className="mono">4.95 s</span> vs <span className="mono">Strata v0.2.29</span> in{' '}
       <span className="mono">5.81 s</span>.
+    </>
+  ),
+  chart: (
+    <>
+      Carbon-High-audited 5-card apples-to-apples comparison vs official <span className="mono">Strata v0.2.29</span>{' '}
+      from 8 GB (<span className="mono">RTX 3070</span>) to 32 GB (<span className="mono">RTX 5090</span>) on
+      identical GGUF Shard 1 weights — wins all 5 cards on both cold 16-prompt greedy (<span className="mono">+3.4%</span>{' '}
+      to <span className="mono">+36.5%</span>) and sampled (<span className="mono">+7.6%</span> to{' '}
+      <span className="mono">+40.6%</span>), plus <span className="mono">standard-v1</span> 16K decode and a{' '}
+      <span className="mono">53/60</span> sanity tie.
     </>
   ),
   chat: (
@@ -392,35 +410,50 @@ function Showcase() {
         <div className="stage-glow" aria-hidden="true" />
         {demo === 'code' && (
           <figure className="win">
-            <WindowChrome title="qwen4_fast vs Strata v0.2.29 · RTX 3090 UD-IQ4_XS · Code 1.0×" url={false} />
+            <WindowChrome title="qwen4_fast v0.3.1 (--mode hybrid) vs Strata v0.2.29 (--draft dflash2) · Code 1.0×" url={false} />
             <video
-              key="a2a-code"
+              key="a2a-code-v031b"
               className="win-media"
-              src="/demos/a2a_rtx3090_code_1x.mp4"
+              src="/demos/a2a_rtx3090_code_1x.mp4?v=031b"
+              poster="/demos/a2a_rtx3090_code_poster.png?v=031b"
               autoPlay={!reduce}
               muted
               loop={!reduce}
               playsInline
               controls
-              width={1280}
-              height={720}
+              width={1920}
+              height={1080}
             />
           </figure>
         )}
         {demo === 'long' && (
           <figure className="win">
-            <WindowChrome title="qwen4_fast vs Strata v0.2.29 · RTX 3090 UD-IQ4_XS · 20K Codebase Debug 1.0×" url={false} />
+            <WindowChrome title="qwen4_fast v0.3.1 (--mode hybrid) vs Strata v0.2.29 (--draft dflash2) · 20K Debug 1.0×" url={false} />
             <video
-              key="a2a-long"
+              key="a2a-long-v031b"
               className="win-media"
-              src="/demos/a2a_rtx3090_long16k_1x.mp4"
+              src="/demos/a2a_rtx3090_long16k_1x.mp4?v=031b"
+              poster="/demos/a2a_rtx3090_long16k_poster.png?v=031b"
               autoPlay={!reduce}
               muted
               loop={!reduce}
               playsInline
               controls
-              width={1280}
-              height={720}
+              width={1920}
+              height={1080}
+            />
+          </figure>
+        )}
+        {demo === 'chart' && (
+          <figure className="win">
+            <WindowChrome title="5-Card Apples-to-Apples vs Official Strata v0.2.29 · v0.3.1 Audited" url={false} />
+            <img
+              className="win-chart"
+              src="/charts/qwen4_fast_a2a_strata.png?v=031b"
+              alt="5-Card Apples-to-Apples benchmark vs official Strata v0.2.29 across RTX 3070 8 GB, RTX 4070 12 GB, RTX 3090, RTX 4090, and RTX 5090"
+              width={1440}
+              height={785}
+              decoding="async"
             />
           </figure>
         )}
@@ -674,6 +707,19 @@ function Explorer() {
                   <span className={`h2h-val mono ${selected.llamacpp.tg256 === null ? 'muted' : ''}`}>
                     {selected.llamacpp.tg256 !== null ? fmtTps(selected.llamacpp.tg256) : '— (see note)'}
                   </span>
+                </div>
+              ) : selected.id === 'rtx3070' || selected.id === 'rtx4070' ? (
+                <div className="h2h-row">
+                  <span className="h2h-label mono">Strata v0.2.29</span>
+                  <div className="h2h-track">
+                    <div
+                      className="h2h-fill base"
+                      style={{
+                        width: `${((selected.id === 'rtx3070' ? 160.6 : 368.5) / h2hMax) * 100}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="h2h-val mono">{selected.id === 'rtx3070' ? '161' : '369'}</span>
                 </div>
               ) : (
                 <p className="h2h-missing">No llama.cpp baseline recorded for this card.</p>

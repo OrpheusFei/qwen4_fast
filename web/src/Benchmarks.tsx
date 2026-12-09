@@ -269,6 +269,19 @@ export default function Benchmarks({
           <span className="mono">106,299</span> vocab) with all default per-arch speed switches ON.
         </p>
 
+        <figure className="chart-figure">
+          <a href="/charts/qwen4_fast_a2a_strata.png?v=031b" target="_blank" rel="noreferrer">
+            <img
+              src="/charts/qwen4_fast_a2a_strata.png?v=031b"
+              alt="5-Card Apples-to-Apples vs Official Strata v0.2.29 across RTX 3070 8 GB, RTX 4070 12 GB, RTX 3090, RTX 4090, and RTX 5090"
+              width={1440}
+              height={785}
+              loading="lazy"
+              decoding="async"
+            />
+          </a>
+        </figure>
+
         <TableWrap label="5-Card Apples-to-Apples vs Strata v0.2.29">
           <table className="table">
             <thead>
@@ -417,6 +430,19 @@ export default function Benchmarks({
             Raw receipts ↗
           </ExtLink>
         </p>
+        <figure className="chart-figure">
+          <a href="/charts/chart_engine_comparison.png?v=031b" target="_blank" rel="noreferrer">
+            <img
+              src="/charts/chart_engine_comparison.png?v=031b"
+              alt="Honest RTX 5090 575 W comparison: Basalt v0.7.2 NVFP4 vs qwen4_fast --fp4 and --fp6"
+              width={1440}
+              height={780}
+              loading="lazy"
+              decoding="async"
+            />
+          </a>
+        </figure>
+
         <TableWrap label="RTX 5090 Basalt v0.7.2 vs qwen4_fast NVFP4/MXFP6">
           <table className="table table-compact">
             <thead>
@@ -440,7 +466,7 @@ export default function Benchmarks({
           </table>
         </TableWrap>
         <p className="foot">
-          Honest summary: Basalt v0.7.2 wins Blackwell-only NVFP4 35K prefill, overall 5090 NVFP4 decode (
+          Honest summary: Basalt v0.7.2 wins Blackwell-only NVFP4 37K 16K prefill, overall 5090 NVFP4 decode (
           <span className="mono">708.9–727.5</span> vs <span className="mono">626.7–669.3 tok/s</span>), sample Edit (
           <span className="mono">1,093.5</span> vs <span className="mono">1,080.5</span>), 10K generation (
           <span className="mono">12.14s</span> vs <span className="mono">15.45s</span>), and lower VRAM (
@@ -629,6 +655,19 @@ export default function Benchmarks({
           <ExtLink href={`${data.repoUrl}/blob/main/${KLD_RECEIPT}`}>Raw JSON receipt ↗</ExtLink>
         </p>
 
+        <figure className="chart-figure">
+          <a href="/charts/chart_vram_accuracy.png?v=031b" target="_blank" rel="noreferrer">
+            <img
+              src="/charts/chart_vram_accuracy.png?v=031b"
+              alt="Head-to-Head Accuracy vs Strata v0.2.29 and Standalone qwen4_fast Dual-Track KLD vs BF16"
+              width={1440}
+              height={815}
+              loading="lazy"
+              decoding="async"
+            />
+          </a>
+        </figure>
+
         <div className="kld-grid">
           <div className="kld-col">
             <p className="track-label mono">
@@ -711,6 +750,19 @@ export default function Benchmarks({
           Every number measured directly on physical hardware (single-stream greedy <span className="mono">temp=0</span>,
           100% <span className="mono">0</span>-diff parity). Click any device&apos;s log link for raw receipts.
         </p>
+        <figure className="chart-figure">
+          <a href="/charts/qwen4_fast_gpu_bars.png?v=031b" target="_blank" rel="noreferrer">
+            <img
+              src="/charts/qwen4_fast_gpu_bars.png?v=031b"
+              alt="Qwen4-35B-A3B Home GPU and Apple Silicon Decode Speed vs Stock llama.cpp"
+              width={1440}
+              height={1050}
+              loading="lazy"
+              decoding="async"
+            />
+          </a>
+        </figure>
+
         <TableWrap label="Hardware Decode and Prefill Speeds">
           <table className="table table-hw">
             <thead>
@@ -763,6 +815,29 @@ export default function Benchmarks({
             </tbody>
           </table>
         </TableWrap>
+      </section>
+
+      <section className="block" id="long-context">
+        <div className="block-head">
+          <h2>Single-card long-context scaling (2K → 1M tokens)</h2>
+          <span className="block-kicker mono">100% Mid-Context Needle PASS · 0-Diff</span>
+        </div>
+        <p className="block-sub">
+          30 of Qwen4-35B-A3B&apos;s 40 layers are fixed-state FP32 Gated DeltaNet; only 10 attention layers use KV
+          cache (<span className="mono">BF16 / FP8 / INT8 / INT4</span>) with native QSA Top-2048 sparse attention.
+        </p>
+        <figure className="chart-figure">
+          <a href="/charts/chart_longctx_scaling.png?v=031b" target="_blank" rel="noreferrer">
+            <img
+              src="/charts/chart_longctx_scaling.png?v=031b"
+              alt="Single-card long-context decode scaling from 2K to 1M tokens on RTX 5090 and RTX 3090"
+              width={1440}
+              height={720}
+              loading="lazy"
+              decoding="async"
+            />
+          </a>
+        </figure>
       </section>
 
       <section className="block" id="metal-w13" tabIndex={-1}>
