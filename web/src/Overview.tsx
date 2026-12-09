@@ -24,45 +24,37 @@ import {
 /* Static content                                                      */
 /* ------------------------------------------------------------------ */
 
-type DemoKey = 'chat' | 'opencode' | 'fp6' | 'iq3';
-type ChatViewKey = 'video' | 'artifacts' | 'workspace' | 'light';
+type DemoKey = 'code' | 'long' | 'chat';
+type ChatViewKey = 'artifacts' | 'workspace' | 'light';
 
 const DEMO_TABS: { value: DemoKey; label: ReactNode }[] = [
+  {
+    value: 'code',
+    label: (
+      <>
+        vs Strata · Code <span className="seg-meta">1.0×</span>
+      </>
+    ),
+  },
+  {
+    value: 'long',
+    label: (
+      <>
+        vs Strata · 20K Debug <span className="seg-meta">1.0×</span>
+      </>
+    ),
+  },
   {
     value: 'chat',
     label: (
       <>
-        Local Chat UI <span className="seg-meta">1.0×</span>
-      </>
-    ),
-  },
-  {
-    value: 'opencode',
-    label: (
-      <>
-        1-Line → OpenCode <span className="seg-meta">RTX 3090</span>
-      </>
-    ),
-  },
-  {
-    value: 'fp6',
-    label: (
-      <>
-        RTX 5090 1.0× <span className="seg-meta">--fp6</span>
-      </>
-    ),
-  },
-  {
-    value: 'iq3',
-    label: (
-      <>
-        RTX 3090 1.0× <span className="seg-meta">IQ3_XXS</span>
+        Local Chat UI <span className="seg-meta">Preview</span>
       </>
     ),
   },
 ];
 
-const SHOTS: Record<Exclude<ChatViewKey, 'video'>, { src: string; alt: string; title: string }> = {
+const SHOTS: Record<ChatViewKey, { src: string; alt: string; title: string }> = {
   artifacts: {
     src: '/demos/chat_ui_artifact_split.png',
     alt: 'qwen4_fast local chat UI in dark mode with web search citations and a live HTML artifact split pane',
@@ -81,35 +73,29 @@ const SHOTS: Record<Exclude<ChatViewKey, 'video'>, { src: string; alt: string; t
 };
 
 const DEMO_CAPTIONS: Record<DemoKey, ReactNode> = {
+  code: (
+    <>
+      Unedited 1.0× real-time side-by-side on 1× RTX 3090 using identical SHA-256 verified{' '}
+      <span className="mono">UD-IQ4_XS</span> weights (64K INT8 KV, <span className="mono">temp=0</span>,{' '}
+      <span className="mono">512</span> tokens, Python LRU+TTL cache): <span className="mono">qwen4_fast</span> finishes
+      in <span className="mono">1.05 s</span> vs <span className="mono">Strata v0.2.29</span> in{' '}
+      <span className="mono">1.81 s</span>.
+    </>
+  ),
+  long: (
+    <>
+      Unedited 1.0× real-time side-by-side on 1× RTX 3090 using identical <span className="mono">UD-IQ4_XS</span>{' '}
+      weights on a cold <span className="mono">20,467</span>-token multi-file codebase debugging prompt (+{' '}
+      <span className="mono">512</span> tokens): <span className="mono">qwen4_fast</span> finishes in{' '}
+      <span className="mono">4.95 s</span> vs <span className="mono">Strata v0.2.29</span> in{' '}
+      <span className="mono">5.81 s</span>.
+    </>
+  ),
   chat: (
     <>
-      Unedited 1.0× real-time capture of the built-in browser workspace served by{' '}
-      <span className="mono">tools/serve.py</span> on <span className="mono">127.0.0.1:8080</span> (1× RTX 3090, Qwen4
-      sampling <span className="mono">temp=1.0 / top_p=0.95 / top_k=20</span>): <span className="mono">3,232</span>{' '}
-      tokens at <span className="mono">275.3 tok/s</span> (<span className="mono">3.77×</span> accept,{' '}
-      <span className="mono">225 ms</span> TTFT) — switch views to preview the upgraded Artifacts, Workspace, and Light
-      modes.
-    </>
-  ),
-  opencode: (
-    <>
-      Real end-to-end capture on 1× RTX 3090: the one-line installer, then OpenCode building a Pelican Boardwalk Ride
-      app — <span className="mono">5,155</span> tokens at <span className="mono">274.4 tok/s</span> (
-      <span className="mono">4.04×</span> accept).
-    </>
-  ),
-  fp6: (
-    <>
-      Unedited 1.0× real-time capture on 1× RTX 5090 (<span className="mono">--fp6</span>, exact BF16{' '}
-      <span className="mono">lm_head</span>, lossless BF16 KV, Thinking ON): <span className="mono">9,379</span> tokens in{' '}
-      <span className="mono">12.2 s</span> at <span className="mono">768 tok/s</span>.
-    </>
-  ),
-  iq3: (
-    <>
-      Unedited 1.0× real-time capture on 1× RTX 3090 (<span className="mono">GSQ-RCO-IQ3_XXS</span>, 15.95 GiB VRAM,
-      Thinking ON): <span className="mono">7,214</span> tokens outputting an 11 KB animated SVG with 14 animations at{' '}
-      <span className="mono">244 tok/s</span>.
+      Built-in single-file browser workspace served by <span className="mono">tools/serve.py</span> on{' '}
+      <span className="mono">127.0.0.1:8080</span> with live HTML/SVG/Mermaid artifact split preview, message branching,
+      and light/dark modes — or connect Strata Desktop, Unsloth Studio, Cherry Studio, or Open WebUI directly below.
     </>
   ),
 };
@@ -382,10 +368,10 @@ function WindowChrome({ title, light, url = true }: { title: string; light?: boo
 }
 
 function Showcase() {
-  const [demo, setDemo] = useState<DemoKey>('chat');
-  const [chatView, setChatView] = useState<ChatViewKey>('video');
+  const [demo, setDemo] = useState<DemoKey>('code');
+  const [chatView, setChatView] = useState<ChatViewKey>('artifacts');
   const reduce = prefersReducedMotion();
-  const s = chatView === 'video' ? null : SHOTS[chatView];
+  const s = SHOTS[chatView];
 
   return (
     <section className="showcase" aria-labelledby="showcase-heading">
@@ -396,48 +382,13 @@ function Showcase() {
 
       <div className={`stage stage-${demo}`}>
         <div className="stage-glow" aria-hidden="true" />
-        {demo === 'chat' && (
+        {demo === 'code' && (
           <figure className="win">
-            <WindowChrome
-              title={s ? s.title : 'Local Chat UI · RTX 3090 · 1.0× real-time (275.3 tok/s)'}
-              light={chatView === 'light'}
-            />
-            {chatView === 'video' ? (
-              <video
-                key="chat-video"
-                className="win-media"
-                src="/demos/qwen4_fast_chat_ui_demo.mp4"
-                poster="/demos/local_chat_ui.png"
-                autoPlay={!reduce}
-                muted
-                loop={!reduce}
-                playsInline
-                controls
-                width={1280}
-                height={720}
-              />
-            ) : (
-              s && (
-                <img
-                  className="win-img"
-                  src={s.src}
-                  alt={s.alt}
-                  width={1440}
-                  height={900}
-                  decoding="async"
-                />
-              )
-            )}
-          </figure>
-        )}
-        {demo === 'opencode' && (
-          <figure className="win">
-            <WindowChrome title="1-line install → OpenCode · RTX 3090" url={false} />
+            <WindowChrome title="qwen4_fast vs Strata v0.2.29 · RTX 3090 UD-IQ4_XS · Code 1.0×" url={false} />
             <video
-              key="opencode"
+              key="a2a-code"
               className="win-media"
-              src="/demos/qwen4_fast_opencode_demo.mp4"
-              poster="/demos/opencode_pelican_poster.png"
+              src="/demos/a2a_rtx3090_code_1x.mp4"
               autoPlay={!reduce}
               muted
               loop={!reduce}
@@ -448,30 +399,34 @@ function Showcase() {
             />
           </figure>
         )}
-        {demo === 'fp6' && (
+        {demo === 'long' && (
           <figure className="win">
-            <WindowChrome title="RTX 5090 · --fp6 · Thinking ON · 1.0×" url={false} />
-            <div className="win-gif">
-              <img
-                src="/demos/pelican_bike_fp6_think_demo.gif"
-                alt="RTX 5090 --fp6 Thinking-ON 1.0x real-time SVG generation at 768 tok/s"
-                width={1000}
-                height={530}
-              />
-            </div>
+            <WindowChrome title="qwen4_fast vs Strata v0.2.29 · RTX 3090 UD-IQ4_XS · 20K Codebase Debug 1.0×" url={false} />
+            <video
+              key="a2a-long"
+              className="win-media"
+              src="/demos/a2a_rtx3090_long16k_1x.mp4"
+              autoPlay={!reduce}
+              muted
+              loop={!reduce}
+              playsInline
+              controls
+              width={1280}
+              height={720}
+            />
           </figure>
         )}
-        {demo === 'iq3' && (
+        {demo === 'chat' && (
           <figure className="win">
-            <WindowChrome title="RTX 3090 · GSQ-RCO-IQ3_XXS · Thinking ON · 1.0×" url={false} />
-            <div className="win-gif">
-              <img
-                src="/demos/pelican_beach_animated_rtx3090.gif"
-                alt="RTX 3090 GSQ-RCO-IQ3_XXS Thinking-ON 1.0x real-time animated SVG generation at 244 tok/s"
-                width={1000}
-                height={530}
-              />
-            </div>
+            <WindowChrome title={s.title} light={chatView === 'light'} />
+            <img
+              className="win-img"
+              src={s.src}
+              alt={s.alt}
+              width={1440}
+              height={900}
+              decoding="async"
+            />
           </figure>
         )}
       </div>
@@ -485,7 +440,6 @@ function Showcase() {
             value={chatView}
             onChange={setChatView}
             options={[
-              { value: 'video', label: '1.0× Video' },
               { value: 'artifacts', label: 'Artifacts' },
               { value: 'workspace', label: 'Workspace' },
               { value: 'light', label: 'Light' },

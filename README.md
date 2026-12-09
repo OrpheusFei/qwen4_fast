@@ -55,16 +55,14 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 </p>
 
 <p align="center">
-  <img src="assets/qwen4_fast_chat_ui_demo.gif" alt="qwen4_fast Built-in Local Browser Chat UI — 1.0x real-time on 1x RTX 3090 (275.3 tok/s)" width="100%" />
+  <img src="assets/a2a_rtx3090_code_1x.gif" alt="qwen4_fast vs Strata v0.2.29 — 1.0x real-time side-by-side coding on 1x RTX 3090 (identical UD-IQ4_XS weights)" width="100%" />
 </p>
 
 <details>
-<summary><b>More 1.0× real-time demos (Local Chat UI, HD OpenCode video, RTX 3090 SVG &amp; RTX 5090 <code>--fp6</code> thinking)</b></summary>
+<summary><b>More 1.0× real-time side-by-side comparisons (20K-token multi-file codebase debug &amp; HD MP4s)</b></summary>
 
-- **1-Line Install → Live OpenCode (`1× RTX 3090`, `5,155` tok @ `274.4 tok/s`, `4.04×` accept):** [`assets/qwen4_fast_opencode_demo.mp4`](assets/qwen4_fast_opencode_demo.mp4) · [`assets/qwen4_fast_opencode_demo.gif`](assets/qwen4_fast_opencode_demo.gif)
-- **Built-in Local Chat UI (`1× RTX 3090`, `275.3 tok/s`, `3.77×` accept, `225 ms` TTFT):** [`assets/qwen4_fast_chat_ui_demo.mp4`](assets/qwen4_fast_chat_ui_demo.mp4) · [`assets/qwen4_fast_chat_ui_demo.gif`](assets/qwen4_fast_chat_ui_demo.gif)
-- **RTX 3090 (`24 GB`, `IQ3_XXS`, Thinking ON, `243.9 tok/s`, `7,214` tok):** [`assets/pelican_beach_animated_rtx3090.gif`](assets/pelican_beach_animated_rtx3090.gif)
-- **RTX 5090 (`32 GB`, `--fp6 --kv bf16`, Thinking ON, `767.5 tok/s`, `9,379` tok):** [`assets/pelican_bike_fp6_think_demo.gif`](assets/pelican_bike_fp6_think_demo.gif)
+- **Side-by-Side Python Code (`1× RTX 3090`, identical `UD-IQ4_XS`, `1.05 s` vs `1.81 s`):** [`assets/a2a_rtx3090_code_1x.mp4`](assets/a2a_rtx3090_code_1x.mp4) · [`assets/a2a_rtx3090_code_1x.gif`](assets/a2a_rtx3090_code_1x.gif)
+- **Side-by-Side 20K Codebase Debugging (`1× RTX 3090`, identical `UD-IQ4_XS`, `20,467` cold prompt tok, `4.95 s` vs `5.81 s`):** [`assets/a2a_rtx3090_long16k_1x.mp4`](assets/a2a_rtx3090_long16k_1x.mp4) · [`assets/a2a_rtx3090_long16k_1x.gif`](assets/a2a_rtx3090_long16k_1x.gif)
 
 </details>
 
