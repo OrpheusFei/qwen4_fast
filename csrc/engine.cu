@@ -4589,8 +4589,8 @@ struct Qwen4Engine {
                 }
             });
             double t_gdn_core = time_fn([&]() {
-                k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, gdn_l.gdn_conv, d_gdn_conv_state[0], (BT > 1) ? nullptr : d_gdn_conv_state[0], nullptr, B, (BT > 1) ? 0 : B, nullptr, nullptr, (BT > 1) ? d_tree_spec : nullptr);
-                if constexpr (BT > 1) {
+                k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, gdn_l.gdn_conv, d_gdn_conv_state[0], (TagB::value > 1) ? nullptr : d_gdn_conv_state[0], nullptr, B, (TagB::value > 1) ? 0 : B, nullptr, nullptr, (TagB::value > 1) ? d_tree_spec : nullptr);
+                if constexpr (TagB::value > 1) {
                     k_fused_gdn_recurrent_v2<true><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, gdn_l.gdn_neg_A, gdn_l.gdn_dt_bias, d_gdn_state[0], nullptr, nullptr, d_core_out, B, nullptr, nullptr, d_tree_spec, nullptr);
                 } else {
                     k_fused_gdn_recurrent_v2<false><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, gdn_l.gdn_neg_A, gdn_l.gdn_dt_bias, d_gdn_state[0], d_gdn_state[0], nullptr, d_core_out, B);
@@ -4865,8 +4865,8 @@ struct Qwen4Engine {
                 int gi = 0;
                 for (int l = 0; l < NUM_LAYERS; ++l) {
                     if (layers[l].is_full_attn) continue;
-                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, layers[l].gdn_conv, d_gdn_conv_state[gi], (BT > 1) ? nullptr : d_gdn_conv_state[gi], nullptr, B, (BT > 1) ? 0 : B, nullptr, nullptr, (BT > 1) ? d_tree_spec : nullptr);
-                    if constexpr (BT > 1) {
+                    k_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(d_qkvz, layers[l].gdn_conv, d_gdn_conv_state[gi], (TagB::value > 1) ? nullptr : d_gdn_conv_state[gi], nullptr, B, (TagB::value > 1) ? 0 : B, nullptr, nullptr, (TagB::value > 1) ? d_tree_spec : nullptr);
+                    if constexpr (TagB::value > 1) {
                         k_fused_gdn_recurrent_v2<true><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, layers[l].gdn_neg_A, layers[l].gdn_dt_bias, d_gdn_state[gi], nullptr, nullptr, d_core_out, B, nullptr, nullptr, d_tree_spec, nullptr);
                     } else {
                         k_fused_gdn_recurrent_v2<false><<<dim3(32, 16), 128, 0, stream>>>(d_qkvz, d_ba, layers[l].gdn_neg_A, layers[l].gdn_dt_bias, d_gdn_state[gi], d_gdn_state[gi], nullptr, d_core_out, B);
