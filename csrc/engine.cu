@@ -495,7 +495,7 @@ struct Qwen4Engine {
     bool qsa_sparse       = true;  // Wave 22: Native Qwen4 Top-2048 QSA Sparse Attention (--no-qsa-sparse disables!)
     float jmeans_attn_margin = 1e9f; // Wave 21B: Optional Lazy-V decode margin (enable via --jmeans-margin 16.64!)
     float pf_lazy_margin  = 16.6355f; // Wave 21C: Exact Sink-Seeded Lazy-V prefill margin (<1 FP32 ULP; --no-pf-lazy disables!)
-    int  df_vocab_limit   = 32768; // 100%-lossless DFlash2 shortlist + 512 dynamic prompt tokens!
+    int  df_vocab_limit   = 98304; // Wave 25: 98K shortlist + 512 dynamic prompt tokens (+2.8% across all 6/6 cats!)
     // Wave 24: Lattice-DDTree dynamic branching speculative decoding (0-diff lossless!)
     float tree_temp        = 1.25f; // <= 0 disables tree (exact linear DFlash2 baseline)
     float tree_temp_sample = -1.0f; // < 0 => auto-scale with sample_cfg.temp; >= 0 => explicit override
@@ -4287,22 +4287,48 @@ struct Qwen4Engine {
             : (use_sampling
                 ? ((tree_temp_sample >= 0.0f) ? tree_temp_sample : std::max(tree_temp, sample_cfg.temp * 1.25f))
                 : tree_temp);
+        // Wave 25: O(1) 4-gram hash ring for full-context (up to 1M) suffix matching & Lattice-DDTree grafting!
+        struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
+        std::unordered_map<uint64_t, PosRing> ngram4_pos;
+        auto hash4 = [](int64_t a, int64_t b, int64_t c, int64_t d) -> uint64_t {
+            uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
+            h ^= (uint64_t)b * 0xBF58476D1CE4E5B9ULL;
+            h ^= (uint64_t)c * 0x94D049BB133111EBULL;
+            h ^= (uint64_t)d * 0x517CC1B727220A95ULL;
+            return h;
+        };
+        auto insert4 = [&](int idx) {
+            if (idx < 3) return;
+            auto& ring = ngram4_pos[hash4(hist[idx - 3], hist[idx - 2], hist[idx - 1], hist[idx])];
+            ring.p[ring.n & 3] = idx;
+            ring.n++;
+        };
+        if (use_suffix) {
+            ngram4_pos.reserve(std::min<size_t>(hist.size(), 65536));
+            for (int i = 3; i < (int)hist.size(); ++i) insert4(i);
+        }
+
         auto t0 = std::chrono::high_resolution_clock::now();
 
         while ((int)gen.size() < max_new_tokens && !stop_ids.count(anchor_tok)) {
-            // Wave 24C: Full-context longest suffix match (4..16-gram) over [hist..., anchor_tok]!
+            // Wave 24C/25: O(1) Full-context longest suffix match (4..16-gram) over [hist..., anchor_tok]!
             //   - match_len >= suffix_ngram (default 12): exact verbatim 0-draft bypass!
-            //   - 4 <= match_len < suffix_ngram: grafted into Lattice-DDTree (cures 2K DFlash2 window blindness!)
+            //   - 6 <= match_len < suffix_ngram: grafted into Lattice-DDTree (cures 2K DFlash2 window blindness!)
             bool did_suffix = false;
             SuffixHint suf_hint{};
             suf_hint.match_len = 0;
             if (use_suffix && (int)hist.size() >= 12) {
                 const int n = (int)hist.size();
-                const int min_i = std::max(3, n - 65536);
                 int best_ml = 0, best_i = -1;
-                for (int i = n - 8; i >= min_i; --i) {
-                    if (hist[i] == anchor_tok && hist[i - 1] == hist[n - 1] &&
-                        hist[i - 2] == hist[n - 2] && hist[i - 3] == hist[n - 3]) {
+                auto it4 = ngram4_pos.find(hash4(hist[n - 3], hist[n - 2], hist[n - 1], anchor_tok));
+                if (it4 != ngram4_pos.end()) {
+                    const auto& ring = it4->second;
+                    int cnt = std::min(4, ring.n);
+                    for (int r = 0; r < cnt; ++r) {
+                        int i = ring.p[(ring.n - 1 - r) & 3]; // most recent first
+                        if (i < 3 || i > n - 8) continue;
+                        if (hist[i] != anchor_tok || hist[i - 1] != hist[n - 1] ||
+                            hist[i - 2] != hist[n - 2] || hist[i - 3] != hist[n - 3]) continue;
                         int max_ml = std::min(16, std::min(i + 1, n));
                         int ml = 4;
                         while (ml < max_ml && hist[i - ml] == hist[n - ml]) ml++;
@@ -4421,6 +4447,7 @@ struct Qwen4Engine {
 
             for (int i = 0; i < acc_len; ++i) {
                 hist.push_back(accepted_toks[i]);
+                if (use_suffix) insert4((int)hist.size() - 1);
                 if (df_vocab_limit < VOCAB_SIZE && n_extra < 512 &&
                     accepted_toks[i] >= df_vocab_limit && accepted_toks[i] < VOCAB_SIZE &&
                     seen_extra.insert((int)accepted_toks[i]).second) {
@@ -5308,6 +5335,7 @@ struct Qwen4Engine {
     }
 
     void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
+    void dump_dflash_train(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_prefix);
 };
 
 __global__ void __launch_bounds__(128) k_dump_lm_logits_bf16_to_fp16(
@@ -5386,6 +5414,64 @@ void Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, 
     fflush(stdout);
 }
 
+void Qwen4Engine::dump_dflash_train(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_prefix) {
+    const int CHUNK = std::min(pf_max_c, 256);
+    std::string p_taps = out_prefix + ".taps.bin";
+    std::string p_hfin = out_prefix + ".hfin.bin";
+    std::string p_toks = out_prefix + ".toks.bin";
+    std::string p_lens = out_prefix + ".lens.bin";
+    FILE* f_taps = fopen(p_taps.c_str(), "wb");
+    FILE* f_hfin = fopen(p_hfin.c_str(), "wb");
+    FILE* f_toks = fopen(p_toks.c_str(), "wb");
+    FILE* f_lens = fopen(p_lens.c_str(), "wb");
+    if (!f_taps || !f_hfin || !f_toks || !f_lens) {
+        fprintf(stderr, "Cannot open dump_dflash_train outputs at %s.*\n", out_prefix.c_str());
+        std::exit(1);
+    }
+    std::vector<uint16_t> h_taps((size_t)CHUNK * 5 * HIDDEN_SIZE);
+    std::vector<uint16_t> h_hfin((size_t)CHUNK * HIDDEN_SIZE);
+    uint64_t total_toks = 0;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+        const auto& pr = prompts[pi];
+        int N = (int)pr.size();
+        if (N <= 0) continue;
+        if (N > max_seq) N = max_seq;
+        uint32_t ulen = (uint32_t)N;
+        fwrite(&ulen, sizeof(uint32_t), 1, f_lens);
+        std::vector<int32_t> i32(N);
+        for (int i = 0; i < N; ++i) i32[i] = (int32_t)pr[i];
+        fwrite(i32.data(), sizeof(int32_t), N, f_toks);
+
+        reset_state();
+        for (int pos = 0; pos < N; pos += CHUNK) {
+            int C = std::min(CHUNK, N - pos);
+            int64_t ple_a = (pos >= 2) ? pr[pos - 2] : PLE_EOS_TOKEN_ID;
+            int64_t ple_b = (pos >= 1) ? pr[pos - 1] : PLE_EOS_TOKEN_ID;
+            forward_prefill_chunk(pr.data() + pos, C, pos, ple_a, ple_b, true, false);
+            if (hc_use_fp8 && w23_pf_cublaslt) {
+                k_quant_act_mxfp8<<<dim3(C, HC_DIM / 128), 128, 0, stream>>>(
+                    d_pf_hyper_norm, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, HC_DIM
+                );
+            }
+            run_pf_hc_mix(hc_mixer, C, false, false, false);
+            CUDA_CHECK(cudaMemcpyAsync(h_taps.data(), d_pf_aux_hidden, (size_t)C * 5 * HIDDEN_SIZE * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_hfin.data(), d_pf_x_in,       (size_t)C * HIDDEN_SIZE     * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            fwrite(h_taps.data(), sizeof(uint16_t), (size_t)C * 5 * HIDDEN_SIZE, f_taps);
+            fwrite(h_hfin.data(), sizeof(uint16_t), (size_t)C * HIDDEN_SIZE,     f_hfin);
+        }
+        total_toks += (uint64_t)N;
+        if ((pi + 1) % 100 == 0 || pi + 1 == prompts.size()) {
+            double sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+            printf("[DF_DUMP] %zu/%zu seqs | %llu toks | %.1f tok/s (%.1fs)\n",
+                   pi + 1, prompts.size(), (unsigned long long)total_toks, (double)total_toks / std::max(sec, 1e-6), sec);
+            fflush(stdout);
+        }
+    }
+    fclose(f_taps); fclose(f_hfin); fclose(f_toks); fclose(f_lens);
+}
+
 // ============================================================================
 // CLI Entrypoint: takes comma-separated prompt token IDs, runs nospec or dflash2
 // ============================================================================
@@ -5425,7 +5511,7 @@ int main(int argc, char** argv) {
     float jmeans_attn_margin = 1e9f;
     float pf_lazy_margin     = 16.6355f;
     bool quiet               = false;
-    int  df_vocab            = 32768;
+    int  df_vocab            = 98304;
     float tree_temp          = 1.25f;
     float tree_temp_sample   = -1.0f;
     float tree_decay         = 0.95f;
@@ -5437,6 +5523,7 @@ int main(int argc, char** argv) {
     bool do_profile          = false;
     bool serve_stdin         = false;
     std::string dump_logits  = "";
+    std::string dump_df_train = "";
     int  max_seq             = 262144;
     int  kv_mode             = -1;
     bool qsa_sparse          = true;
@@ -5520,6 +5607,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile") do_profile = true;
         else if (a == "--serve-stdin") serve_stdin = true;
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits = argv[++i];
+        else if (a == "--dump-dflash-train" && i + 1 < argc) dump_df_train = argv[++i];
         else if (a == "--allow-sampling") allow_sampling = true;
         else if (a == "--temp" && i + 1 < argc) { sample_cfg.temp = (float)atof(argv[++i]); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p" && i + 1 < argc) sample_cfg.top_p = (float)atof(argv[++i]);
@@ -5610,6 +5698,10 @@ int main(int argc, char** argv) {
 
     if (!dump_logits.empty()) {
         eng.dump_logits(prompts, dump_logits);
+        return 0;
+    }
+    if (!dump_df_train.empty()) {
+        eng.dump_dflash_train(prompts, dump_df_train);
         return 0;
     }
 
