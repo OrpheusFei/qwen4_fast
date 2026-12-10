@@ -112,7 +112,7 @@ def _load_json(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -810,6 +810,8 @@ def start_or_reuse_daemon(
     host: str,
     port: int,
     api_key: str,
+    max_seq: Optional[int] = None,
+    kv: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any], bool]:
     """
     Reuse an already-warm qwen4_fast server if present; otherwise spawn a detached daemon
@@ -820,6 +822,8 @@ def start_or_reuse_daemon(
     st, data = probe_qwen4_health(host, port)
     if st == "qwen4_fast":
         print(f"  ✓ Reusing warm qwen4_fast server on http://127.0.0.1:{port} ({data.get('backend', 'ready')})", flush=True)
+        if max_seq and data.get("max_seq") and int(data.get("max_seq")) != int(max_seq):
+            print(f"  ! Note: warm server runs max_seq={data.get('max_seq')}, but {max_seq} was requested — reusing it as-is. Run with --stop first to apply the new context size.", flush=True)
         return port, data, False
 
     if st == "other":
@@ -837,6 +841,10 @@ def start_or_reuse_daemon(
     ]
     if prec_flag in ("--fp4", "--fp6"):
         serve_cmd.append(prec_flag)
+    if max_seq:
+        serve_cmd.extend(["--max-seq", str(int(max_seq))])
+    if kv:
+        serve_cmd.extend(["--kv", kv])
     if api_key:
         serve_cmd.extend(["--api-key", api_key])
 
@@ -2101,6 +2109,8 @@ def main() -> None:
     ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto")
     ap.add_argument("--fp6", action="store_true")
     ap.add_argument("--fp4", action="store_true")
+    ap.add_argument("--max-seq", type=int, default=None, help="Context window in tokens (e.g. 65536, 262144, 524288). Default: serve.py/engine preset for the track")
+    ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision (default: serve.py auto per track/VRAM)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--harness", choices=sorted(ALL_HARNESSES), default="auto")
@@ -2167,6 +2177,8 @@ def main() -> None:
 
     track = args.track if args.track != "auto" else prev.get("track", "auto")
     prec_flag = "--fp4" if args.fp4 else ("--fp6" if args.fp6 else prev.get("prec_flag", "--fp6"))
+    max_seq = args.max_seq or prev.get("max_seq")
+    kv_mode = args.kv or prev.get("kv")
     project_dir = resolve_project_dir(project_raw, repo_root)
 
     # Save choices for instant Day-2 relaunch!
@@ -2177,6 +2189,8 @@ def main() -> None:
         "models_dir": str(models_dir),
         "track": track,
         "prec_flag": prec_flag,
+        "max_seq": max_seq,
+        "kv": kv_mode,
         "port": args.port,
         "phone": phone,
     })
@@ -2184,7 +2198,7 @@ def main() -> None:
     install_qwen4_cli_shim(repo_root, sys.executable)
 
     if args.dry_run:
-        ctx_win = 262144 if track == "nvfp4" else (16384 if track == "metal" else 65536)
+        ctx_win = max_seq or (262144 if track == "nvfp4" else (16384 if track == "metal" else 65536))
         base_url = f"http://127.0.0.1:{args.port}/v1"
         created = scaffold_project_files(project_dir, harness, base_url, ctx_win)
         print(f"[dry-run] harness={harness} project={project_dir} ctx={ctx_win} created={created}")
@@ -2202,6 +2216,8 @@ def main() -> None:
         host=bind_host,
         port=args.port,
         api_key=api_key,
+        max_seq=max_seq,
+        kv=kv_mode,
     )
     launch_harness_session(
         harness=harness,
