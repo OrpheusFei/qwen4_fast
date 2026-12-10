@@ -41,6 +41,7 @@
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
+#include "kernels_kv_stream.cuh"
 
 using namespace q4iq;
 
@@ -445,6 +446,23 @@ struct Qwen4IQEngine {
     __nv_bfloat16* d_df_k_cache[DF_NUM_LAYERS]{};
     __nv_bfloat16* d_df_v_cache[DF_NUM_LAYERS]{};
 
+    // KV streaming (host-authoritative QSA K/V + VRAM slot pool + CLOCK residency)
+    bool kv_stream = false;
+    int  kv_stream_slots = 0;
+    QsaStreamCtx* d_stream_ctx = nullptr;              // [NUM_QSA_LAYERS] in VRAM
+    void* h_stream_k[NUM_QSA_LAYERS]{};                // pinned UVA host K (device pointers via cudaHostGetDevicePointer)
+    void* h_stream_v[NUM_QSA_LAYERS]{};
+    void* h_stream_ks[NUM_QSA_LAYERS]{};
+    void* h_stream_vs[NUM_QSA_LAYERS]{};
+    void* d_slot_pool[NUM_QSA_LAYERS]{};
+    int*  d_page_table[NUM_QSA_LAYERS]{};
+    int*  d_slot_block[NUM_QSA_LAYERS]{};
+    int*  d_slot_stamp[NUM_QSA_LAYERS]{};
+    int*  d_slot_ref[NUM_QSA_LAYERS]{};
+    int*  d_stream_ctl[NUM_QSA_LAYERS]{};
+    int*  d_stream_miss[NUM_QSA_LAYERS]{};
+    int*  d_stream_task[NUM_QSA_LAYERS]{};
+
     // Scratch / Activations (sized for pf_chunk = 256!)
     int64_t* d_tok_ids    = nullptr; // [pf_chunk]
     int64_t* d_out_ids    = nullptr; // [max_verify_T]
@@ -789,7 +807,9 @@ struct Qwen4IQEngine {
         int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4
         int vram_reserve_mb,
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
-        float cvec_scale
+        float cvec_scale,
+        int req_kv_stream = 0,        // >0: KV streaming (host-authoritative K/V + VRAM slot pool)
+        int req_kv_stream_slots = 0   // slot pool size per layer (0 = default 8192)
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
@@ -1168,6 +1188,8 @@ struct Qwen4IQEngine {
                 kv_mode = (max_seq <= 32768) ? 1 : 2; // 8 GB GPU tier: INT8 up to 32K, INT4 above 32K
             }
         }
+        kv_stream = req_kv_stream > 0;
+        kv_stream_slots = req_kv_stream_slots;
         allocate_states_and_scratch(!disable_wy && eff_total_b >= (7ULL << 30), eff_total_b < (20ULL << 30));
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
@@ -1497,9 +1519,76 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpy(d_gdn_dt_bias_ptrs,   h_dt_bias,       30 * sizeof(const float*),   cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_gdn_state_ptrs,     d_gdn_state,     30 * sizeof(float*),         cudaMemcpyHostToDevice));
 
+        // KV streaming setup: host-authoritative K/V pools (pinned UVA) + VRAM slot pool + CLOCK residency tables.
+        // d_k_cache/d_v_cache/d_k_scales/d_v_scales then point at the HOST pools: kernels' flat arithmetic (and the
+        // miss fallback read path) work unchanged against pinned host memory; see kernels_kv_stream.cuh.
+        if (kv_stream) {
+            if (kv_mode == 0) {
+                fprintf(stderr, "ERROR: --kv-stream requires --kv int8 or int4 (bf16 KV is not supported in streaming mode)\n");
+                std::exit(1);
+            }
+            if (kv_stream_slots <= 0) kv_stream_slots = 8192;
+            const int page_bytes = kStreamPageBytes(kv_mode);
+            CUDA_CHECK(cudaMalloc(&d_stream_ctx, NUM_QSA_LAYERS * sizeof(QsaStreamCtx)));
+            QsaStreamCtx h_ctx[NUM_QSA_LAYERS];
+            double host_total = 0.0;
+            for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+                size_t kb = (kv_mode == 1) ? (size_t)max_seq * 2 * 256 * sizeof(int8_t)
+                                           : (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
+                size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+                host_total += (double)(2 * kb + 2 * sb);
+                void* hk = nullptr; void* hv = nullptr; void* hks = nullptr; void* hvs = nullptr;
+                if (!alloc_host_mapped(reinterpret_cast<uint8_t**>(&hk), kb) ||
+                    !alloc_host_mapped(reinterpret_cast<uint8_t**>(&hv), kb) ||
+                    !alloc_host_mapped(reinterpret_cast<uint8_t**>(&hks), sb) ||
+                    !alloc_host_mapped(reinterpret_cast<uint8_t**>(&hvs), sb)) {
+                    fprintf(stderr, "ERROR: Failed to allocate streaming host KV pools for layer %d (K+V %.2f GiB)\n",
+                            q, (double)(2 * kb + 2 * sb) / 1073741824.0);
+                    std::exit(1);
+                }
+                void* dk = nullptr; void* dv = nullptr; void* dks = nullptr; void* dvs = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dk, hk, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dv, hv, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dks, hks, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer(&dvs, hvs, 0));
+                h_stream_k[q] = hk; h_stream_v[q] = hv; h_stream_ks[q] = hks; h_stream_vs[q] = hvs;
+                d_k_cache[q] = dk;
+                d_v_cache[q] = dv;
+                d_k_scales[q] = reinterpret_cast<half*>(dks);
+                d_v_scales[q] = reinterpret_cast<half*>(dvs);
+                CUDA_CHECK(cudaMalloc(&d_slot_pool[q], (size_t)kv_stream_slots * page_bytes));
+                CUDA_CHECK(cudaMalloc(&d_page_table[q], (size_t)max_groups * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_page_table[q], 0xFF, (size_t)max_groups * sizeof(int)));  // -1 = unresident
+                CUDA_CHECK(cudaMalloc(&d_slot_block[q], (size_t)kv_stream_slots * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_slot_block[q], 0xFF, (size_t)kv_stream_slots * sizeof(int)));  // -1 = empty
+                CUDA_CHECK(cudaMalloc(&d_slot_stamp[q], (size_t)kv_stream_slots * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_slot_stamp[q], 0, (size_t)kv_stream_slots * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_slot_ref[q], (size_t)kv_stream_slots * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_slot_ref[q], 0, (size_t)kv_stream_slots * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_stream_ctl[q], 16 * sizeof(int)));
+                CUDA_CHECK(cudaMemset(d_stream_ctl[q], 0, 16 * sizeof(int)));
+                int epoch0 = 1;
+                CUDA_CHECK(cudaMemcpy(d_stream_ctl[q], &epoch0, sizeof(int), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMalloc(&d_stream_miss[q], (size_t)kv_stream_slots * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_stream_task[q], (size_t)kv_stream_slots * sizeof(int)));
+                h_ctx[q] = QsaStreamCtx{
+                    d_page_table[q], d_slot_block[q], d_slot_stamp[q], d_slot_ref[q], d_stream_ctl[q],
+                    d_stream_miss[q], d_stream_task[q], reinterpret_cast<uint8_t*>(d_slot_pool[q]),
+                    reinterpret_cast<const uint8_t*>(dk), reinterpret_cast<const uint8_t*>(dv),
+                    reinterpret_cast<const uint16_t*>(dks), reinterpret_cast<const uint16_t*>(dvs),
+                    kv_stream_slots, kv_stream_slots, page_bytes, kv_mode, max_groups
+                };
+            }
+            CUDA_CHECK(cudaMemcpy(d_stream_ctx, h_ctx, NUM_QSA_LAYERS * sizeof(QsaStreamCtx), cudaMemcpyHostToDevice));
+            printf("KV streaming ON: %d slots/layer (%d MB/layer), host KV pools %.2f GiB pinned, page=%dB\n",
+                   kv_stream_slots, (int)((size_t)kv_stream_slots * page_bytes >> 20), host_total / 1073741824.0, page_bytes);
+        }
+
         // KV Cache (10 QSA layers)
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            if (kv_mode == 0) {
+            if (kv_stream) {
+                // d_k_cache/d_v_cache/scales already point at the pinned host pools (set up above).
+            } else if (kv_mode == 0) {
                 size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
@@ -1934,6 +2023,16 @@ struct Qwen4IQEngine {
         }
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
             CUDA_CHECK(cudaMemsetAsync(d_idx_tail[q], 0, 3 * 128 * sizeof(__nv_bfloat16), stream));
+            if (kv_stream) {
+                // Fresh conversation: every block becomes unresident (stale slots would be misread as new KV!).
+                CUDA_CHECK(cudaMemsetAsync(d_page_table[q], 0xFF, (size_t)max_groups * sizeof(int), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_slot_block[q], 0xFF, (size_t)kv_stream_slots * sizeof(int), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_slot_stamp[q], 0, (size_t)kv_stream_slots * sizeof(int), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_slot_ref[q], 0, (size_t)kv_stream_slots * sizeof(int), stream));
+                int ctl_reset[16] = {0};
+                ctl_reset[0] = 1;   // epoch restarts at 1; stamps are 0, so nothing looks "in use"
+                CUDA_CHECK(cudaMemcpyAsync(d_stream_ctl[q], ctl_reset, 16 * sizeof(int), cudaMemcpyHostToDevice, stream));
+            }
         }
         int z = 0;
         int64_t one = 1;
@@ -2135,7 +2234,8 @@ struct Qwen4IQEngine {
                     d_idx_k_grp[qi], d_idx_k_sc[qi],
                     is_verify ? d_idx_raw_save[qi] : nullptr,
                     pos_ptr, pos_imm, kv_mode, ts,
-                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr);
+                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr,
+                    kv_stream ? &d_stream_ctx[qi] : nullptr);
                 if (!is_verify) {
                     k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
                         d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
@@ -2176,6 +2276,14 @@ struct Qwen4IQEngine {
                     topk_arg = d_qsa_topk;
                 }
 
+                // KV streaming resolve: make the selected blocks resident before attention reads them.
+                // Correctness never depends on this (attention falls back to the host copy on a miss).
+                if (kv_stream) {
+                    QsaStreamCtx* sc = &d_stream_ctx[qi];
+                    k_kv_stream_resolve_mark<<<B, 256, 0, stream>>>(sc, topk_arg, pos_ptr, pos_imm, B);
+                    k_kv_stream_copy<<<128, 256, 0, stream>>>(sc);
+                }
+
                 // Wave 5/24D: Universal GQA-8 FP16-TC QSA Attention (0-overhead 1-CTA-per-query Tree-QSA!)
                 int n_splits = (is_verify || B == 1) ? 16 : 1;
                 if (kv_mode == 0) {
@@ -2185,11 +2293,13 @@ struct Qwen4IQEngine {
                 } else if (kv_mode == 1) {
                     k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts,
+                        kv_stream ? &d_stream_ctx[qi] : nullptr);
                 } else {
                     k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts,
+                        kv_stream ? &d_stream_ctx[qi] : nullptr);
                 }
                 k_qsa_splitkv_stage2_gate_q8<<<dim3(B, 16), 256, 0, stream>>>(
                     d_part_O, d_part_m, d_part_l, d_q_gate, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, n_splits);
@@ -2942,13 +3052,16 @@ struct Qwen4IQEngine {
         if (cpath != nullptr && n_acc > 1) {
             if (kv_mode == 0) {
                 k_qsa_kv_compact_commit_iq<0><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
+                    kv_stream ? d_stream_ctx : nullptr);
             } else if (kv_mode == 1) {
                 k_qsa_kv_compact_commit_iq<1><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
+                    kv_stream ? d_stream_ctx : nullptr);
             } else {
                 k_qsa_kv_compact_commit_iq<2><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
+                    kv_stream ? d_stream_ctx : nullptr);
             }
         }
         // Single all-10-layer launch for QSA Group-4 commit (on tree) + tail commit!
@@ -3426,6 +3539,7 @@ int main(int argc, char** argv) {
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
+    int kv_stream_req = 0, kv_stream_slots_req = 0;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
@@ -3473,6 +3587,8 @@ int main(int argc, char** argv) {
         else if (a == "--quiet")           { /* accepted for eval_accuracy.py compatibility */ }
         else if (a == "--stop-ids")        stop_str     = next();
         else if (a == "--max-seq")         max_seq      = std::stoi(next());
+        else if (a == "--kv-stream")       kv_stream_req = 1;
+        else if (a == "--kv-stream-slots") kv_stream_slots_req = std::stoi(next());
         else if (a == "--max-new")         max_new      = std::stoi(next());
         else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
         else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
@@ -3500,7 +3616,8 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
-    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale,
+             kv_stream_req, kv_stream_slots_req);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
 

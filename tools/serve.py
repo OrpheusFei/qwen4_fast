@@ -2444,6 +2444,8 @@ def main() -> None:
     ap.add_argument("--default-top-p", type=float, default=0.95, help="Default top_p when omitted by client (Qwen4 official: 0.95)")
     ap.add_argument("--default-top-k", type=int, default=20, help="Default top_k when omitted by client (Qwen4 official: 20)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
+    ap.add_argument("--kv-stream", action="store_true", help="KV streaming for QSA layers: host-authoritative K/V + VRAM slot pool + CLOCK residency (needs an engine with streaming support; requires --kv int8/int4)")
+    ap.add_argument("--kv-stream-slots", type=int, default=0, help="Streaming slot-pool size per layer (0 = engine default 8192)")
     args = ap.parse_args()
 
     # Resolve shared models_dir seamlessly (never misses ~/.qwen4_fast/models or ./models)
@@ -2492,6 +2494,10 @@ def main() -> None:
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
         )
+        if args.kv_stream:
+            cmd.append("--kv-stream")
+            if args.kv_stream_slots > 0:
+                cmd.extend(["--kv-stream-slots", str(args.kv_stream_slots)])
 
     eff_max_seq = 65536
     if "--max-seq" in cmd:

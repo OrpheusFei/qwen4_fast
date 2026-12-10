@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cmath>
+#include "kernels_kv_stream.cuh"
 
 namespace q4iq {
 
@@ -2002,7 +2003,8 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
-    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr,
+    const QsaStreamCtx* __restrict__ sctx = nullptr
 ) {
     int b  = blockIdx.x;
     int kh = blockIdx.y;
@@ -2014,6 +2016,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     int gth = lane & 3;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     const bool do_tree = (tree_spec != nullptr && !tree_spec->is_linear);
+    // KV streaming: resident slot pages (sctx == nullptr -> flat VRAM cache, unchanged behavior)
+    const uint8_t* slot_pool = sctx ? sctx->slot_pool : nullptr;
+    const int page_bytes = sctx ? sctx->page_bytes : 0;
 
     int valid_len   = do_tree ? (base_pos + (int)tree_spec->depth[b] + 1) : (base_pos + b + 1);
     int tail_start  = valid_len & ~3;
@@ -2033,6 +2038,7 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     __shared__ float s_m[8];
     __shared__ float s_l[8];
     __shared__ int   s_pos[16];
+    __shared__ int   s_slot[16];
 
     for (int idx = tid; idx < 8 * 32; idx += 128) {
         int qh_l = idx >> 5, c = (idx & 31) * 8;
@@ -2070,6 +2076,8 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
             } else {
                 s_pos[tid] = -1;
             }
+            // KV streaming: residency lookup for this position's block (page_table read coalesced across the 16 threads)
+            s_slot[tid] = (sctx && s_pos[tid] >= 0) ? sctx->page_table[s_pos[tid] >> 2] : -1;
         }
         __syncthreads();
 
@@ -2093,10 +2101,22 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     }
                 } else if constexpr (KV_MODE == 1) {
                     int blk32 = c >> 5;
-                    half2 ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
-                    half2 vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
-                    uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
-                    uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
+                    int slot = s_slot[kt];
+                    uint2 ku, vu;
+                    half2 ksc2, vsc2;
+                    if (slot >= 0) {   // KV streaming: resident slot page
+                        const uint8_t* pg = slot_pool + (size_t)slot * page_bytes;
+                        int t = pos & 3;
+                        ku   = *reinterpret_cast<const uint2*>(pg + (size_t)t * 512 + kh * 256 + c);
+                        vu   = *reinterpret_cast<const uint2*>(pg + 2048 + (size_t)t * 512 + kh * 256 + c);
+                        ksc2 = __half2half2(*reinterpret_cast<const half*>(pg + 4096 + (size_t)t * 32 + kh * 16 + blk32 * 2));
+                        vsc2 = __half2half2(*reinterpret_cast<const half*>(pg + 4224 + (size_t)t * 32 + kh * 16 + blk32 * 2));
+                    } else {           // flat VRAM cache, or host-copy fallback over UVA
+                        ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
+                        vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
+                        ku   = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
+                        vu   = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
+                    }
                     const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
                     const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
                     #pragma unroll
@@ -2106,10 +2126,22 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                     }
                 } else {
                     int blk32 = c >> 5;
-                    half2 ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
-                    half2 vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
-                    uint32_t kw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache) + kv_base * 128 + (c >> 1));
-                    uint32_t vw = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache) + kv_base * 128 + (c >> 1));
+                    int slot = s_slot[kt];
+                    uint32_t kw, vw;
+                    half2 ksc2, vsc2;
+                    if (slot >= 0) {   // KV streaming: resident slot page
+                        const uint8_t* pg = slot_pool + (size_t)slot * page_bytes;
+                        int t = pos & 3;
+                        kw   = *reinterpret_cast<const uint32_t*>(pg + (size_t)t * 256 + kh * 128 + (c >> 1));
+                        vw   = *reinterpret_cast<const uint32_t*>(pg + 1024 + (size_t)t * 256 + kh * 128 + (c >> 1));
+                        ksc2 = __half2half2(*reinterpret_cast<const half*>(pg + 2048 + (size_t)t * 32 + kh * 16 + blk32 * 2));
+                        vsc2 = __half2half2(*reinterpret_cast<const half*>(pg + 2176 + (size_t)t * 32 + kh * 16 + blk32 * 2));
+                    } else {           // flat VRAM cache, or host-copy fallback over UVA
+                        ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
+                        vsc2 = __half2half2(V_scales[kv_base * 8 + blk32]);
+                        kw   = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache) + kv_base * 128 + (c >> 1));
+                        vw   = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache) + kv_base * 128 + (c >> 1));
+                    }
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         uint8_t kb = (uint8_t)((kw >> (j * 8)) & 0xFFu);

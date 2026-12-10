@@ -812,6 +812,8 @@ def start_or_reuse_daemon(
     api_key: str,
     max_seq: Optional[int] = None,
     kv: Optional[str] = None,
+    kv_stream: bool = False,
+    kv_stream_slots: Optional[int] = None,
 ) -> Tuple[int, Dict[str, Any], bool]:
     """
     Reuse an already-warm qwen4_fast server if present; otherwise spawn a detached daemon
@@ -845,6 +847,10 @@ def start_or_reuse_daemon(
         serve_cmd.extend(["--max-seq", str(int(max_seq))])
     if kv:
         serve_cmd.extend(["--kv", kv])
+    if kv_stream:
+        serve_cmd.append("--kv-stream")
+        if kv_stream_slots:
+            serve_cmd.extend(["--kv-stream-slots", str(int(kv_stream_slots))])
     if api_key:
         serve_cmd.extend(["--api-key", api_key])
 
@@ -2111,6 +2117,8 @@ def main() -> None:
     ap.add_argument("--fp4", action="store_true")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window in tokens (e.g. 65536, 262144, 524288). Default: serve.py/engine preset for the track")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision (default: serve.py auto per track/VRAM)")
+    ap.add_argument("--kv-stream", action="store_true", help="KV streaming: host-authoritative K/V + VRAM slot pool (needs a streaming-capable engine; big win at 512K+/1M)")
+    ap.add_argument("--kv-stream-slots", type=int, default=None, help="Streaming slot-pool size per layer (engine default 8192; 49152 recommended for long-context prefill)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--harness", choices=sorted(ALL_HARNESSES), default="auto")
@@ -2179,6 +2187,8 @@ def main() -> None:
     prec_flag = "--fp4" if args.fp4 else ("--fp6" if args.fp6 else prev.get("prec_flag", "--fp6"))
     max_seq = args.max_seq or prev.get("max_seq")
     kv_mode = args.kv or prev.get("kv")
+    kv_stream = bool(args.kv_stream) or bool(prev.get("kv_stream"))
+    kv_stream_slots = args.kv_stream_slots if args.kv_stream_slots is not None else prev.get("kv_stream_slots")
     project_dir = resolve_project_dir(project_raw, repo_root)
 
     # Save choices for instant Day-2 relaunch!
@@ -2191,6 +2201,8 @@ def main() -> None:
         "prec_flag": prec_flag,
         "max_seq": max_seq,
         "kv": kv_mode,
+        "kv_stream": kv_stream,
+        "kv_stream_slots": kv_stream_slots,
         "port": args.port,
         "phone": phone,
     })
@@ -2218,6 +2230,8 @@ def main() -> None:
         api_key=api_key,
         max_seq=max_seq,
         kv=kv_mode,
+        kv_stream=kv_stream,
+        kv_stream_slots=kv_stream_slots,
     )
     launch_harness_session(
         harness=harness,
