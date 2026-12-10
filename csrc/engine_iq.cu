@@ -226,6 +226,27 @@ static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t&
     return data_start + toff;
 }
 
+// Mapped host allocation that survives WDDM mapped-memory-state poisoning.
+// On Windows, a FAILED cudaHostAlloc(Mapped) (e.g. an oversized full-expert
+// hybrid buffer) can leave the driver's mapped-memory subsystem in a state
+// where every later cudaHostAlloc(Mapped) fails with cudaErrorAlreadyMapped
+// ("resource already mapped") -- reproduced on RTX 3090 even for 1 KiB.
+// Plain host memory + cudaHostRegister keeps working in that state, and also
+// succeeds at sizes where a fresh cudaHostAlloc(Mapped) returns "out of
+// memory". Mirrors the Linux mmap+cudaHostRegister path below.
+static inline bool alloc_host_mapped(uint8_t** out_host, size_t bytes) {
+    void* p = malloc(bytes);
+    if (p) {
+        if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+            *out_host = reinterpret_cast<uint8_t*>(p);
+            return true;
+        }
+        cudaGetLastError();  // clear before falling through
+        free(p);
+    }
+    return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
+}
+
 static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
 #if defined(__linux__)
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -261,7 +282,13 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
         munmap(p, bytes);
     }
 #endif
+#if defined(_WIN32)
+    // WDDM: register-first (see alloc_host_mapped) -- cudaHostAlloc(Mapped) is
+    // unreliable here: it fails at large sizes and poisons later mapped allocations.
+    return alloc_host_mapped(out_host, bytes);
+#else
     return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
+#endif
 }
 
 // ============================================================================
@@ -1241,7 +1268,17 @@ struct Qwen4IQEngine {
             }
         }
         if (!hybrid_offload && uva_exp_bytes > 0) {
+#if defined(_WIN32)
+            // WDDM: a failed hybrid cudaHostAlloc(Mapped) above (if any) may have
+            // poisoned the driver mapped-memory state -> register-first allocation.
+            if (!alloc_host_mapped(&h_exp_uva, uva_exp_bytes)) {
+                fprintf(stderr, "ERROR: Failed to allocate cold-expert UVA buffer (%.2f GiB)\n",
+                        uva_exp_bytes / 1073741824.0);
+                std::exit(1);
+            }
+#else
             CUDA_CHECK(cudaHostAlloc(&h_exp_uva, uva_exp_bytes, cudaHostAllocMapped));
+#endif
             void* dp = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_uva, 0));
             d_exp_uva_dev = reinterpret_cast<uint8_t*>(dp);
