@@ -2088,7 +2088,7 @@ def make_handler(ctx: ServerContext):
             content_dec = IncrementalDecoder(ctx.tokenizer)
             tool_ids: List[int] = []
             tool_calls_out: List[Dict[str, Any]] = []
-            emitted_content_so_far = ""
+            held_stop_tail = ""
             hit_stop_string = False
             hit_eos_token = False
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
@@ -2105,6 +2105,30 @@ def make_handler(ctx: ServerContext):
                     "model": model_name,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
+
+            def emit_content(piece: str, final: bool = False) -> None:
+                nonlocal held_stop_tail, hit_stop_string
+                if hit_stop_string:
+                    return
+                if stop_strings:
+                    piece = held_stop_tail + piece
+                    held_stop_tail = ""
+                    cut = min((pos for ss in stop_strings if (pos := piece.find(ss)) >= 0), default=None)
+                    if cut is not None:
+                        piece = piece[:cut]
+                        hit_stop_string = True
+                    elif not final:
+                        # Only a suffix matching a proper stop prefix can span batches.
+                        hold = 0
+                        for ss in stop_strings:
+                            for k in range(min(len(ss) - 1, len(piece)), hold, -1):
+                                if piece.endswith(ss[:k]):
+                                    hold = k
+                                    break
+                        if hold:
+                            held_stop_tail, piece = piece[-hold:], piece[:-hold]
+                if piece:
+                    emit_delta({"content": piece})
 
             ctx.begin_request()
             try:
@@ -2123,7 +2147,7 @@ def make_handler(ctx: ServerContext):
                     batch_content: List[int] = []
 
                     def flush_batches() -> None:
-                        nonlocal just_left_think, emitted_content_so_far, hit_stop_string
+                        nonlocal just_left_think
                         if batch_think:
                             piece = think_dec.push_many(batch_think)
                             batch_think.clear()
@@ -2137,25 +2161,14 @@ def make_handler(ctx: ServerContext):
                                 if piece:
                                     just_left_think = False
                             if piece:
-                                if stop_strings:
-                                    cand = emitted_content_so_far + piece
-                                    cut_at = None
-                                    for ss in stop_strings:
-                                        pos = cand.find(ss)
-                                        if pos != -1 and (cut_at is None or pos < cut_at):
-                                            cut_at = pos
-                                    if cut_at is not None:
-                                        safe_tail = cand[len(emitted_content_so_far):cut_at]
-                                        if safe_tail:
-                                            emit_delta({"content": safe_tail})
-                                        hit_stop_string = True
-                                        return
-                                    emitted_content_so_far = cand
-                                emit_delta({"content": piece})
+                                emit_content(piece)
 
                     for tid in payload:
+                        if hit_stop_string:
+                            continue
                         if tid in ctx.stop_ids:
                             flush_batches()
+                            emit_content(content_dec.flush(), final=True)
                             hit_eos_token = True
                             continue
                         if in_tool:
@@ -2181,6 +2194,7 @@ def make_handler(ctx: ServerContext):
 
                         if tid == ctx.id_think_start:
                             flush_batches()
+                            emit_content(content_dec.flush(), final=True)
                             in_think = True
                             continue
                         if tid == ctx.id_think_end and in_think:
@@ -2194,10 +2208,7 @@ def make_handler(ctx: ServerContext):
                             continue
                         if tid == ctx.id_tc_start:
                             flush_batches()
-                            rem = content_dec.flush()
-                            if rem:
-                                emit_delta({"content": rem})
-                            content_dec.reset()
+                            emit_content(content_dec.flush(), final=True)
                             in_tool = True
                             tool_ids.clear()
                             continue
@@ -2227,10 +2238,8 @@ def make_handler(ctx: ServerContext):
                                 "function": parsed["function"],
                             }]
                         })
-                elif not hit_stop_string:
-                    rem = content_dec.flush()
-                    if rem:
-                        emit_delta({"content": rem})
+                else:
+                    emit_content(content_dec.flush(), final=True)
 
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
