@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# qwen4_fast vision installer — downloads models, builds the engine locally, serves.
+# qwen4_fast vision installer — venv bootstrap, model download, local build, serve.
 #
 #   bash install.sh [--serve] [extra serve.py args...]
 #
 # Linux (CUDA) and Windows (Git Bash + VS BuildTools + CUDA) are supported;
 # macOS uses the separate Metal engine (make -f Makefile.metal).
+# Python deps (pillow, tokenizers, jinja2) go into an in-tree venv (.venv),
+# so the system Python site-packages is never touched.
 # Env overrides: QWEN4_REPO_URL, QWEN4_DIR, QWEN4_MODELS_DIR, QWEN4_TRACK,
 #               QWEN4_GENCODES, QWEN4_AVX2 (0/1), QWEN4_VISION_CPU (1 => CPU tower),
 #               QWEN4_PORT, QWEN4_API_KEY, QWEN4_REBUILD (1), HF_ENDPOINT.
@@ -29,8 +31,8 @@ main() {
   esac
 
   command -v git >/dev/null 2>&1 || { echo "ERROR: git required" >&2; exit 1; }
-  local PY; PY="$(command -v python3 || command -v python || true)"
-  [[ -n "$PY" ]] || { echo "ERROR: python3 required" >&2; exit 1; }
+  local PY0; PY0="$(command -v python3 || command -v python || true)"
+  [[ -n "$PY0" ]] || { echo "ERROR: python3 required (base interpreter for the venv)" >&2; exit 1; }
 
   # ---- repo: use the checkout this script lives in, else clone ----
   local repo_url="${QWEN4_REPO_URL:-https://github.com/chenwainuo/qwen4_fast.git}"
@@ -47,6 +49,19 @@ main() {
     git clone --depth 1 -q "$repo_url" "$install_dir"
   fi
   cd "$install_dir"
+
+  # ---- in-tree venv with the runtime deps ----
+  local VENV_PY=""
+  if [[ -x ".venv/Scripts/python.exe" ]]; then VENV_PY=".venv/Scripts/python.exe"
+  elif [[ -x ".venv/bin/python" ]]; then VENV_PY=".venv/bin/python"; fi
+  if [[ -z "$VENV_PY" ]]; then
+    echo "  Creating venv at $install_dir/.venv ..."
+    "$PY0" -m venv .venv
+    if [[ -x ".venv/Scripts/python.exe" ]]; then VENV_PY=".venv/Scripts/python.exe"; else VENV_PY=".venv/bin/python"; fi
+  fi
+  echo "  Installing runtime deps into venv (pillow tokenizers jinja2) ..."
+  "$VENV_PY" -m pip install --quiet pillow tokenizers jinja2
+  local PY="$VENV_PY"
 
   # ---- models ----
   local models_dir="${QWEN4_MODELS_DIR:-$HOME/.qwen4_fast/models}"
