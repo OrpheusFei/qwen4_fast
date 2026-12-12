@@ -304,7 +304,8 @@ struct PleReadStats {
     double io_ms = 0;
 };
 
-static constexpr size_t PLE_DIRECT_CACHE_MAX = 262144;
+static constexpr size_t PLE_DIRECT_CACHE_DEFAULT = 262144;
+static constexpr size_t PLE_DIRECT_CACHE_MAX = 524288;
 
 // ============================================================================
 // Linux O_DIRECT reader: one fd, persistent pread worker pool, bounded staging

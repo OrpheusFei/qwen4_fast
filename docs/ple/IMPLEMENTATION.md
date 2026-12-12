@@ -47,14 +47,15 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
   unspecified cache size selects 262144 rows for direct and zero for RAM.
   Unspecified prefetch follows the final I/O mode. Explicit zero and
   `--no-ple-prefetch` independently disable each feature. A positive
-  `--ple-direct-cache N` (maximum 262144)
+  `--ple-direct-cache N` (maximum 524288)
   enables the bounded exact-row FIFO cache in `PleDirect` (hits frozen per
   batch, both blocks of crossing misses read, insertion only after assembly).
-  `--ple-prefetch` starts the next prefill chunk's reads while the current
+  For a full prompt of 512 tokens through one chunk, prefetch overlaps staging with embedding and layer 0. Layer 1 waits for staging to finish.
+  For longer inputs, `--ple-prefetch` starts the next prefill chunk's reads while the current
   chunk runs, into a pageable host buffer; at the next chunk it waits for that
   read, synchronizes the staging event, and copies the rows into mapped
   staging (no re-read). Both require `--ple-io direct`; parse errors
-  (non-integer, >262144, or combined with `--ple-io ram`) exit nonzero.
+  (non-integer, >524288, or combined with `--ple-io ram`) exit nonzero.
   Enabling the cache also accelerates decode staging because `read_rows`
   defaults to `use_cache=true`. Lookahead is skipped for tiny chunks
   (`nb <= 64`) so decode graphs are untouched.
@@ -62,14 +63,14 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
 ### `csrc/ple_table_iq.hpp` (bounded row cache)
 - `PleDirect::set_row_cache(cap, err)` allocates `cap` FIFO slots of
   `row_bytes` plus a row→slot `unordered_map`; `cap` is bounded by
-  `PLE_DIRECT_CACHE_MAX = 262144`, and allocation failure reports an error.
+  `PLE_DIRECT_CACHE_MAX = 524288`, and allocation failure reports an error.
 - `read_rows(..., use_cache=true)`: cache hits are frozen at batch start
   (each becomes an exact-row copy, no block read); misses read the union of
   *all* blocks they touch (crossing rows need both blocks) into the existing
   arena; rows are inserted into the FIFO only after the batch is assembled
   (a crossing row is never half-cached, and eviction cannot overwrite a hit
   still pending in the same batch). The optional `PleReadStats` records counts at the reader.
-- Memory at the 262144 cap: 18.0 MiB payload (72 B) / 34.0 MiB (136 B) /
+- Memory at the 262144 default: 18.0 MiB payload (72 B) / 34.0 MiB (136 B) /
   64.0 MiB (256 B), plus the unordered_map index (~8 MiB).
 - Direct mode allocates one mapped pinned staging buffer of `max(pf_chunk, max_verify_T, 8) × 16`
   rows. One CUDA event tracks that buffer. The host waits on the event before overwriting the
@@ -123,22 +124,20 @@ Omit the debug flag or use `--debug=false` for normal runs. Both skip the
 measurement path. RAM mode has no Direct I/O statistics.
 
 Each completed generation writes two `[ple-debug]` lines to stderr, one for
-prefill and one for decode. Counters reset per request. Cached prefix tokens
-skip row lookups. Decode includes speculative verification work.
+prefill and one for decode. Counters reset per request. Decode includes speculative verification work.
 
 - `rows`, `hits`, `hit_pct` count PLE row lookups and hits in the row cache.
-  Use `[prefix-cache] reused` separately for token reuse.
 - `blocks` and `read_bytes` count reads after deduplication within each batch.
   Bytes include alignment overhead and the actual partial file tail. These
   measure file reads at the engine, not physical SSD controller traffic.
 - `io_ms` sums wall time from dispatch to completion of each worker batch,
   including prefetch that can overlap GPU execution. `sync_io_ms` is the
   synchronous subset of prefill I/O.
-- `prefetch_batches` counts lookahead batches. `prefetch_wait_ms` measures
+- `prefetch_batches` counts asynchronous staging batches. `prefetch_wait_ms` measures
   host time waiting for those futures, including any unfinished row preparation.
   It can overlap GPU work. Do not add it to `io_ms`.
 
 For a field report include GPU, build revision, PLE format, chunk size,
-row-cache and prefix-slot settings, plus the two debug lines and corresponding
-`[prefix-cache]` (when enabled) and `[gen]` lines. Label a cold run and its
+row-cache settings, plus the two debug lines and corresponding
+`[gen]` lines. Label a cold run and its
 immediate repeat. Omit prompts, access keys and full command lines.

@@ -19,6 +19,7 @@ def check(engine_args):
         (["--ple-io", "direct"], (262144, "on")),
         (["--debug=true", "--ple-prefetch", "--ple-direct-cache", "262144", "--ple-io", "direct"], (262144, "on")),
         (["--debug=false", "--no-ple-prefetch", "--ple-io", "direct"], (262144, "off")),
+        (["--ple-io", "direct", "--ple-direct-cache", "524288"], (524288, "on")),
         (["--ple-io", "direct", "--ple-direct-cache", "0"], (0, "on")),
         (["--ple-io", "direct", "--ple-direct-cache", "0", "--no-ple-prefetch"], (0, "off")),
     ]
@@ -63,7 +64,7 @@ def check(engine_args):
         assert streams == reference, flags
         print(f"PASS {flags or ['implicit RAM']}: {actual}, {len(streams)} matching streams", flush=True)
     for flags in (["--debug=1"], ["--ple-prefetch"], ["--ple-io", "ram", "--ple-direct-cache", "1"],
-                  ["--ple-direct-cache", "-1"], ["--ple-direct-cache", "262145"]):
+                  ["--ple-direct-cache", "-1"], ["--ple-direct-cache", "524289"]):
         r = subprocess.run(engine_args[:1] + flags, capture_output=True, text=True, timeout=15)
         assert r.returncode == 1 and "ERROR: " in r.stderr, flags
     print("PASS invalid options")

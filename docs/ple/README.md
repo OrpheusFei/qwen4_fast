@@ -14,11 +14,11 @@ Append one of the following argument sets to your normal `qwen4_fast_iq` command
 | `--ple-io direct --ple-direct-cache 0` | Linux direct I/O | 0 | On |
 | `--ple-io direct --ple-direct-cache 0 --no-ple-prefetch` | Linux direct I/O | 0 | Off |
 
-Use `--ple-direct-cache N` for a smaller cache (integer, 0 through 262144 inclusive). Existing explicit `--ple-prefetch` still enables lookahead. Positive cache sizes or explicit prefetch with RAM produce a CLI error. RAM accepts explicit disable flags and never allocates the direct row cache or lookahead buffer. The direct engine prints the effective cache capacity and prefetch setting at startup.
+Use `--ple-direct-cache N` to set the cache size (integer, 0 through 524288 inclusive). Existing explicit `--ple-prefetch` still enables lookahead. Positive cache sizes or explicit prefetch with RAM produce a CLI error. RAM accepts explicit disable flags and never allocates the direct row cache or lookahead buffer. The direct engine prints the effective cache capacity and prefetch setting at startup.
 
 ## Why both options default on for direct
 
-While the GPU processes the current prefill chunk, the reader can fetch the known rows for the next one. The engine starts this work only when the next chunk has more than 64 tokens. Single-chunk inputs incur no asynchronous read or lookahead buffer allocation. The row cache serves both prefill and decode. Its data capacity at the default is 18 MiB for IQ4_NL, 34 MiB for Q8_0 and 64 MiB for BF16, plus keys and index storage. A long prompt may also need one extra host staging buffer (9 MiB for IQ4_NL at pf8192). The full direct table stays on disk.
+While the GPU processes the current prefill chunk, the reader can fetch the known rows for the next one. The engine starts this work only when the next chunk has more than 64 tokens. For a single chunk of at least 512 tokens, prefetch overlaps the read with embedding and layer 0 using the existing staging buffer. The row cache serves both prefill and decode. Its data capacity at the default is 18 MiB for IQ4_NL, 34 MiB for Q8_0 and 64 MiB for BF16, plus keys and index storage. A long prompt may also need one extra host staging buffer (9 MiB for IQ4_NL at pf8192). The full direct table stays on disk.
 
 On an RTX 3080 Ti with IQ4_NL PLE and pf8192, two cold 40,962-token prompts gained 25.8% and 27.1% in hybrid prefill with both options on, averaged over three fresh processes per case. Hybrid decode gained 2.0% and 5.9%. Prefetch alone delivered most of the prefill gain. Caching also improved decode on the low-reuse document from 292.1 to 307.4 tok/s compared with prefetch alone.
 

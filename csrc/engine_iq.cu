@@ -3839,7 +3839,7 @@ int main(int argc, char** argv) {
     }
 
     const bool direct = ple_io == "direct";
-    const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_MAX : 0);
+    const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_DEFAULT : 0);
     const bool ple_prefetch = ple_prefetch_cli.value_or(direct);
     if (!direct && (ple_cache_rows || ple_prefetch)) {
         fprintf(stderr, "ERROR: PLE cache and lookahead require --ple-io direct\n");
