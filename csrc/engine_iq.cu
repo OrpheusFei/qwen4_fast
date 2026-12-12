@@ -2099,7 +2099,8 @@ struct Qwen4IQEngine {
         return false;
     }
 
-    void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false) {
+    void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
+                             std::future<void>* ple_fill = nullptr) {
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
@@ -2159,6 +2160,11 @@ struct Qwen4IQEngine {
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
             if (l == 1) {
                 if (ple_direct_mode) {
+                    if (ple_fill && ple_fill->valid()) {  // single-chunk direct staging overlapped with layer 0
+                        const double wait_start = ple_debug ? now_sec() : 0;
+                        ple_fill->get();
+                        if (ple_debug) ple_prefetch_wait_ms += (now_sec() - wait_start) * 1000;
+                    }
                     k_ple_lookup_iq<<<dim3(B, 16), 128, 0, stream>>>(
                         (const uint8_t*)d_ple_stage, ple_fmt, ple_row_bytes,
                         nullptr, nullptr, nullptr, nullptr, nullptr, d_ple_emb);
@@ -3052,6 +3058,7 @@ struct Qwen4IQEngine {
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+            std::future<void> single_ple;
             if (next_ple.valid()) {
                 const double wait_start = ple_debug ? now_sec() : 0;
                 const std::string err = next_ple.get();
@@ -3065,6 +3072,12 @@ struct Qwen4IQEngine {
                 }
                 CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
                 memcpy(h_ple_stage, ple_prefetch_stage.data(), (size_t)B * PLE_NUM_HEADS * ple_row_bytes);
+            } else if (ple_direct_mode && ple_prefetch && B >= 512 && p == 0 && B == N) {
+                // Single-chunk prefill: overlap the whole direct staging with embed/L0.
+                single_ple = std::async(std::launch::async, [this, toks = ids.data(), B] {
+                    ple_stage_batch(toks, B, nullptr);
+                });
+                if (ple_debug) ++ple_prefetch_batches;
             } else {
                 const double before = ple_debug ? ple_pf.io_ms : 0;
                 ple_stage_batch(ids.data() + p, B, nullptr);
@@ -3084,7 +3097,7 @@ struct Qwen4IQEngine {
                     return err;
                 });
             }
-            forward_target_body(B, false, sparse, nullptr, p, is_last);
+            forward_target_body(B, false, sparse, nullptr, p, is_last, false, &single_ple);
             ple_stage_done();
             // Mirror k_ple_prev_commit_iq (non-verify: commits the chunk's last two tokens)
             if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }

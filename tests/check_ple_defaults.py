@@ -5,10 +5,11 @@ import sys
 
 
 def check(engine_args):
-    # The longer input exercises prefetch at both 4096 and 8192 chunk sizes.
+    # Short warm, a 512-token single-chunk overlap case, and a long input that
+    # exercises prefetch at both 4096 and 8192 chunk sizes.
     requests = [
         f"GEN {mode} 16 -1 {','.join(['13', '198'] * pairs)}"
-        for pairs in (20, 4200)
+        for pairs in (20, 256, 4200)
         for mode in ("nospec", "dflash2", "hybrid")
     ]
     reference = None
@@ -38,7 +39,10 @@ def check(engine_args):
                 tokens = request.count(",") + 1
                 assert pf["phase"] == "prefill" and int(pf["rows"]) == 16 * tokens, pf
                 assert dec["phase"] == "decode" and int(dec["rows"]) > 0, dec
-                assert (int(pf["prefetch_batches"]) > 0) == (tokens > 4096), pf
+                if tokens == 512:  # single-chunk direct prefill still overlaps one staging batch
+                    assert int(pf["prefetch_batches"]) == 1 and float(pf["sync_io_ms"]) == 0, pf
+                else:
+                    assert (int(pf["prefetch_batches"]) > 0) == (tokens > 4096), pf
                 assert 0 <= float(pf["sync_io_ms"]) <= float(pf["io_ms"]), pf
             assert int(stats[2]["hits"]) == 40 * 16 and int(stats[2]["read_bytes"]) == 0
         else:
@@ -53,11 +57,11 @@ def check(engine_args):
                 streams.append(tokens)
                 tokens = []
         assert len(streams) == len(requests)
-        assert streams[0] == streams[1] == streams[2] and streams[3] == streams[4] == streams[5]
+        assert all(streams[i] == streams[i+1] == streams[i+2] for i in range(0, len(streams), 3))
         if reference is None:
             reference = streams
         assert streams == reference, flags
-        print(f"PASS {flags or ['implicit RAM']}: {actual}, six matching streams", flush=True)
+        print(f"PASS {flags or ['implicit RAM']}: {actual}, {len(streams)} matching streams", flush=True)
     for flags in (["--debug=1"], ["--ple-prefetch"], ["--ple-io", "ram", "--ple-direct-cache", "1"],
                   ["--ple-direct-cache", "-1"], ["--ple-direct-cache", "262145"]):
         r = subprocess.run(engine_args[:1] + flags, capture_output=True, text=True, timeout=15)
