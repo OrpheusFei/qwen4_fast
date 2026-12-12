@@ -1936,15 +1936,17 @@ def make_handler(ctx: ServerContext):
             output_items: List[Dict[str, Any]] = []
             acc_text = ""
             msg_started = False
+            msg_index = -1
             stats = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
             finish_reason = ""
 
             def ensure_msg_started():
-                nonlocal msg_started, alive
+                nonlocal msg_started, msg_index, alive
                 if not msg_started and alive:
                     msg_started = True
+                    msg_index = len(output_items)
                     alive = self._send_sse_event("response.output_item.added", {
-                        "type": "response.output_item.added", "output_index": 0,
+                        "type": "response.output_item.added", "output_index": msg_index,
                         "item": {"id": msg_item_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []},
                     })
 
@@ -1954,6 +1956,7 @@ def make_handler(ctx: ServerContext):
                     "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
                     "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
                 }
+                # msg occupies msg_index once started; fc indexes skip over it.
                 out_idx = len(output_items) + (1 if msg_started else 0)
                 output_items.append(fc_item)
                 if alive:
@@ -1986,7 +1989,7 @@ def make_handler(ctx: ServerContext):
                             rem = content_dec.flush()
                             if rem and alive:
                                 ensure_msg_started(); acc_text += rem
-                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": rem})
+                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
                             content_dec.reset(); in_tool = True; tool_ids.clear(); continue
                         if not in_think:
                             piece = content_dec.push(tid)
@@ -1995,7 +1998,7 @@ def make_handler(ctx: ServerContext):
                                 if piece: just_left_think = False
                             if piece and alive:
                                 ensure_msg_started(); acc_text += piece
-                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": piece})
+                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": piece})
 
                 if in_tool and tool_ids:
                     parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
@@ -2005,15 +2008,15 @@ def make_handler(ctx: ServerContext):
                 rem = content_dec.flush()
                 if rem and alive:
                     ensure_msg_started(); acc_text += rem
-                    alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": rem})
-                final_items: List[Dict[str, Any]] = []
+                    alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
                 if msg_started:
                     msg_done = {"id": msg_item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": acc_text, "annotations": []}]}
-                    final_items.append(msg_done)
                     if alive:
-                        alive = self._send_sse_event("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "text": acc_text})
-                        alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": msg_done})
-                final_items.extend(output_items)
+                        alive = self._send_sse_event("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "text": acc_text})
+                        alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": msg_index, "item": msg_done})
+                final_items = list(output_items)
+                if msg_started:
+                    final_items.insert(msg_index, msg_done)
                 out_toks = stats.get("completion_tokens", 0)
                 finish_reason = "tool_calls" if output_items else "completed"
                 if alive:
