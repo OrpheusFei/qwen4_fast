@@ -68,8 +68,7 @@ Worktree `feature/ple-direct-formats`, base `a44fa90` (= production HEAD). Both 
   *all* blocks they touch (crossing rows need both blocks) into the existing
   arena; rows are inserted into the FIFO only after the batch is assembled
   (a crossing row is never half-cached, and eviction cannot overwrite a hit
-  still pending in the same batch). Counters `stat_row_hits` and
-  `stat_blocks_read` expose reader-observed reads/hits for tests.
+  still pending in the same batch). The optional `PleReadStats` records counts at the reader.
 - Memory at the 262144 cap: 18.0 MiB payload (72 B) / 34.0 MiB (136 B) /
   64.0 MiB (256 B), plus the unordered_map index (~8 MiB).
 - Direct mode allocates one mapped pinned staging buffer of `max(pf_chunk, max_verify_T, 8) × 16`
@@ -114,3 +113,32 @@ missing `tensor_off` in row assembly; EOF-tail partial block.
 The host has an Intel Core Ultra 7 265K and NVIDIA driver 620.85.02. PM verified the actual token streams and file sizes. See ACCEPTANCE.md and gpu/logs for the results and their scope.
 
 The logits path on the 12 GB hybrid-offload profile needs the same CPU MoE pool guard as generation. The old production binary timed out. The corrected build emitted complete FP16 logits. The validation script rejects missing, empty, truncated and oversized artifacts before comparing content.
+
+
+### Per-request diagnostics for IQ direct mode
+
+Add `--debug=true` to the native `qwen4_fast_iq --ple-io direct` command.
+For `tools/serve.py`, put both flags inside the quoted `--engine-cmd`.
+Omit the debug flag or use `--debug=false` for normal runs. Both skip the
+measurement path. RAM mode has no Direct I/O statistics.
+
+Each completed generation writes two `[ple-debug]` lines to stderr, one for
+prefill and one for decode. Counters reset per request. Cached prefix tokens
+skip row lookups. Decode includes speculative verification work.
+
+- `rows`, `hits`, `hit_pct` count PLE row lookups and hits in the row cache.
+  Use `[prefix-cache] reused` separately for token reuse.
+- `blocks` and `read_bytes` count reads after deduplication within each batch.
+  Bytes include alignment overhead and the actual partial file tail. These
+  measure file reads at the engine, not physical SSD controller traffic.
+- `io_ms` sums wall time from dispatch to completion of each worker batch,
+  including prefetch that can overlap GPU execution. `sync_io_ms` is the
+  synchronous subset of prefill I/O.
+- `prefetch_batches` counts lookahead batches. `prefetch_wait_ms` measures
+  host time waiting for those futures, including any unfinished row preparation.
+  It can overlap GPU work. Do not add it to `io_ms`.
+
+For a field report include GPU, build revision, PLE format, chunk size,
+row-cache and prefix-slot settings, plus the two debug lines and corresponding
+`[prefix-cache]` (when enabled) and `[gen]` lines. Label a cold run and its
+immediate repeat. Omit prompts, access keys and full command lines.

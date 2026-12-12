@@ -290,7 +290,9 @@ int main(int argc, char** argv) {
 
             // Bounded row cache: cold/warm byte identity, all-hit accounting, and
             // eviction with a tiny capacity (crossing rows included in probe).
+            PleReadStats stats;
             PleDirect cd;
+            cd.stats = &stats;
             if (cd.open(fx(dir, g.gguf), info, err)) {
                 check(!cd.set_row_cache(PLE_DIRECT_CACHE_MAX + 1, err),
                       std::string("reject excessive row cache ") + fmts[fi]);
@@ -298,13 +300,16 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> got((size_t)probe.size() * info.row_bytes);
                 const bool cold = cd.read_rows(probe.data(), probe.size(), got.data(), err);
                 check(cold && got == direct_ref, std::string("cache cold read ") + fmts[fi]);
-                const uint64_t blocks1 = cd.stat_blocks_read, hits1 = cd.stat_row_hits;
+                const PleReadStats first = stats;
+                check(first.rows == probe.size() && first.hits == 0 && first.blocks > 0 &&
+                      first.bytes == (first.blocks - 1) * cd.alg + info.file_size % cd.alg,
+                      std::string("cold read counts partial EOF block ") + fmts[fi]);
                 std::fill(got.begin(), got.end(), 0);
                 const bool warm = cd.read_rows(probe.data(), probe.size(), got.data(), err);
                 check(warm && got == direct_ref, std::string("cache warm read ") + fmts[fi]);
-                check(cd.stat_row_hits == hits1 + probe.size(),
+                check(stats.rows == 2 * probe.size() && stats.hits == probe.size(),
                       std::string("cache warm rows all hit ") + fmts[fi]);
-                check(cd.stat_blocks_read == blocks1,
+                check(stats.blocks == first.blocks && stats.bytes == first.bytes && stats.io_ms == first.io_ms,
                       std::string("cache warm read skips blocks ") + fmts[fi]);
 
                 // 4-row FIFO with 8 distinct rows: two passes must still be byte-exact.
@@ -327,7 +332,7 @@ int main(int argc, char** argv) {
                     fclose(bf2);
                     check(eg == er, std::string("cache eviction bytes ") + fmts[fi]);
                 }
-                check(cd.stat_row_hits > hits1 + probe.size(),
+                check(stats.hits > probe.size(),
                       std::string("cache eviction produced hits ") + fmts[fi]);
                 cd.close();
                 printf("%s row cache: cold/warm/hit/evict PASS\n", fmts[fi]);

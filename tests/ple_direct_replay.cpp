@@ -104,7 +104,9 @@ int main(int argc, char** argv) {
     std::vector<int64_t> ids = load_ids(ids_path, line_no, repeat);
     if (ids.empty()) { fprintf(stderr, "empty ids\n"); return 2; }
 
+    PleReadStats stats;
     PleDirect pd;
+    pd.stats = &stats;
     std::string err;
     if (!pd.open(gguf, info, err)) { fprintf(stderr, "%s\n", err.c_str()); return 2; }
     if (cache_rows && !pd.set_row_cache(cache_rows, err)) { fprintf(stderr, "%s\n", err.c_str()); return 2; }
@@ -140,13 +142,13 @@ int main(int argc, char** argv) {
         blocks_expected += blocks.size();
         req_rows += n;
 
-        uint64_t b0 = pd.stat_blocks_read, h0 = pd.stat_row_hits;
+        uint64_t b0 = stats.blocks, h0 = stats.hits;
         double s0 = now_s();
         if (!pd.read_rows(rows.data(), n, stage.data(), err)) { fprintf(stderr, "%s\n", err.c_str()); return 3; }
         double stage_ms = (now_s() - s0) * 1e3;
         t_stage += stage_ms;
-        uint64_t stage_blocks = pd.stat_blocks_read - b0;
-        uint64_t stage_hits = pd.stat_row_hits - h0;
+        uint64_t stage_blocks = stats.blocks - b0;
+        uint64_t stage_hits = stats.hits - h0;
 
         if (B >= 2) { prev2[0] = ids[p + B - 2]; prev2[1] = ids[p + B - 1]; }
         else        { prev2[0] = prev2[1]; prev2[1] = ids[p]; }
@@ -158,8 +160,8 @@ int main(int argc, char** argv) {
     printf("totals: rows=%llu expected_distinct_blocks=%llu reader_blocks=%llu row_hits=%llu "
            "stage_ms=%.1f total_io_ms=%.1f MiB_read=%.1f cache_data_MiB=%.1f\n",
            (unsigned long long)req_rows, (unsigned long long)blocks_expected,
-           (unsigned long long)pd.stat_blocks_read, (unsigned long long)pd.stat_row_hits,
-           t_stage, t_total, pd.stat_blocks_read * (double)pd.alg / (1024 * 1024),
+           (unsigned long long)stats.blocks, (unsigned long long)stats.hits,
+           t_stage, t_total, stats.bytes / (1024 * 1024),
            cache_rows * info.row_bytes / (1024.0 * 1024.0));
     pd.close();
     return 0;

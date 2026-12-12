@@ -7,6 +7,7 @@
 //   IQ4_NL: 4 x 18 B = 72 B/row, Q8_0: 4 x 34 B = 136 B/row, BF16: 128 x 2 B = 256 B/row.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -298,6 +299,11 @@ static void ple_dequant_row_cpu(uint32_t fmt, const uint8_t* row, float* out128)
     }
 }
 
+struct PleReadStats {
+    uint64_t rows = 0, hits = 0, blocks = 0, bytes = 0;
+    double io_ms = 0;
+};
+
 static constexpr size_t PLE_DIRECT_CACHE_MAX = 262144;
 
 // ============================================================================
@@ -325,7 +331,7 @@ struct PleDirect {
     std::unordered_map<uint32_t, uint32_t> cache_map;
     std::vector<uint32_t> cache_keys;
     std::vector<uint8_t> cache_data;
-    uint64_t stat_row_hits = 0, stat_blocks_read = 0;
+    PleReadStats* stats = nullptr;
 
     std::vector<std::thread> workers;
     std::mutex mu;
@@ -480,7 +486,14 @@ struct PleDirect {
 
     // Reads `rows[n]` (validated table row indices) into dst[n * row_bytes] using O_DIRECT.
     bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool use_cache = true) {
+        if (stats) return read_batch<true>(rows, n, dst, err, use_cache);
+        return read_batch<false>(rows, n, dst, err, use_cache);
+    }
+
+    template<bool measure>
+    bool read_batch(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool use_cache) {
         if (n == 0) return true;
+        if constexpr (measure) stats->rows += n;
         io_failed = false;
         io_err.clear();
         // Freeze hits before collecting both blocks of each crossing miss.
@@ -496,7 +509,7 @@ struct PleDirect {
                 auto it = cache_map.find((uint32_t)r);
                 if (it != cache_map.end()) {
                     row_slots[i] = it->second;
-                    ++stat_row_hits;
+                    if constexpr (measure) ++stats->hits;
                     continue;
                 }
             }
@@ -518,6 +531,9 @@ struct PleDirect {
                 }
             }
             // Keep the extra I/O workers asleep for small decode/verify batches.
+            using Clock = std::chrono::steady_clock;
+            Clock::time_point start;
+            if constexpr (measure) start = Clock::now();
             const bool bulk = blocks_v.size() >= 256;
             const size_t participants = bulk ? workers.size() : small_workers;
             {
@@ -535,7 +551,13 @@ struct PleDirect {
                 cv_done.wait(lk, [&] { return done_cnt.load() == participants; });
             }
             if (io_failed) { err = io_err; return false; }
-            stat_blocks_read += blocks_v.size();
+            if constexpr (measure) {
+                stats->io_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                stats->blocks += blocks_v.size();
+                // Successful reads fill every unique block except the buffered EOF tail.
+                uint64_t last = uint64_t(blocks_v.back()) * alg;
+                stats->bytes += (blocks_v.size() - 1) * uint64_t(alg) + std::min<uint64_t>(alg, file_size - last);
+            }
         }
         // 3. assemble rows into the caller's (pinned) staging buffer; cache hits come
         //    from the row cache, misses from the arena.
@@ -588,8 +610,7 @@ struct PleDirect {
         return false;
     }
     bool set_row_cache(size_t, std::string&) { return false; }
-    uint64_t stat_row_hits() const { return 0; }
-    uint64_t stat_blocks_read() const { return 0; }
+    PleReadStats* stats = nullptr;
     size_t row_cache_rows() const { return 0; }
     void close() {}
     bool read_rows(const int64_t*, size_t, uint8_t*, std::string& err, bool = true) { err = "direct I/O unavailable"; return false; }

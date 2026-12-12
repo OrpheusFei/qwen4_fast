@@ -16,8 +16,8 @@ def check(engine_args):
         ([], None),
         (["--ple-io", "ram", "--no-ple-prefetch", "--ple-direct-cache", "0"], None),
         (["--ple-io", "direct"], (262144, "on")),
-        (["--ple-prefetch", "--ple-direct-cache", "262144", "--ple-io", "direct"], (262144, "on")),
-        (["--no-ple-prefetch", "--ple-io", "direct"], (262144, "off")),
+        (["--debug=true", "--ple-prefetch", "--ple-direct-cache", "262144", "--ple-io", "direct"], (262144, "on")),
+        (["--debug=false", "--no-ple-prefetch", "--ple-io", "direct"], (262144, "off")),
         (["--ple-io", "direct", "--ple-direct-cache", "0"], (0, "on")),
         (["--ple-io", "direct", "--ple-direct-cache", "0", "--no-ple-prefetch"], (0, "off")),
     ]
@@ -30,6 +30,19 @@ def check(engine_args):
         assert actual == expected, (flags, actual, expected)
         if expected is None:
             assert "into zero-copy UVA RAM" in output
+        stats = [dict(item.split("=") for item in line.split()[1:])
+                 for line in output.splitlines() if line.startswith("[ple-debug] ")]
+        if "--debug=true" in flags:
+            assert len(stats) == 2 * len(requests), stats
+            for request, pf, dec in zip(requests, stats[::2], stats[1::2]):
+                tokens = request.count(",") + 1
+                assert pf["phase"] == "prefill" and int(pf["rows"]) == 16 * tokens, pf
+                assert dec["phase"] == "decode" and int(dec["rows"]) > 0, dec
+                assert (int(pf["prefetch_batches"]) > 0) == (tokens > 4096), pf
+                assert 0 <= float(pf["sync_io_ms"]) <= float(pf["io_ms"]), pf
+            assert int(stats[2]["hits"]) == 40 * 16 and int(stats[2]["read_bytes"]) == 0
+        else:
+            assert not stats, flags
         streams = []
         tokens = []
         for line in output.splitlines():
@@ -45,7 +58,7 @@ def check(engine_args):
             reference = streams
         assert streams == reference, flags
         print(f"PASS {flags or ['implicit RAM']}: {actual}, six matching streams", flush=True)
-    for flags in (["--ple-prefetch"], ["--ple-io", "ram", "--ple-direct-cache", "1"],
+    for flags in (["--debug=1"], ["--ple-prefetch"], ["--ple-io", "ram", "--ple-direct-cache", "1"],
                   ["--ple-direct-cache", "-1"], ["--ple-direct-cache", "262145"]):
         r = subprocess.run(engine_args[:1] + flags, capture_output=True, text=True, timeout=15)
         assert r.returncode == 1 and "ERROR: " in r.stderr, flags

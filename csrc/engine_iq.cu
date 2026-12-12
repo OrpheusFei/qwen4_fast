@@ -325,6 +325,26 @@ struct Qwen4IQEngine {
     std::vector<int64_t> ple_row_scratch;
     cudaEvent_t ple_stage_ev = nullptr;
     int64_t     h_ple_prev_cpu[2] = {PLE_EOS_ID, PLE_EOS_ID};  // replica of d_ple_prev for staging
+    bool ple_debug = false;
+    PleReadStats ple_pf, ple_dec;
+    double ple_prefetch_wait_ms = 0, ple_sync_io_ms = 0;
+    int ple_prefetch_batches = 0;
+
+    void log_ple_stats() const {
+        if (!ple_debug) return;
+        auto report = [](const char* phase, const PleReadStats& stats) {
+            fprintf(stderr, "[ple-debug] phase=%s rows=%llu hits=%llu hit_pct=%.2f blocks=%llu read_bytes=%llu io_ms=%.3f",
+                    phase, (unsigned long long)stats.rows, (unsigned long long)stats.hits,
+                    stats.rows ? 100.0 * stats.hits / stats.rows : 0.0,
+                    (unsigned long long)stats.blocks, (unsigned long long)stats.bytes, stats.io_ms);
+        };
+        report("prefill", ple_pf);
+        fprintf(stderr, " sync_io_ms=%.3f prefetch_batches=%d prefetch_wait_ms=%.3f\n",
+                ple_sync_io_ms, ple_prefetch_batches, ple_prefetch_wait_ms);
+        report("decode", ple_dec);
+        fprintf(stderr, "\n");
+    }
+
     // Optional lookahead writes pageable memory while CUDA reads mapped staging.
     bool ple_prefetch = false;
     std::vector<uint8_t> ple_prefetch_stage;
@@ -3014,6 +3034,13 @@ struct Qwen4IQEngine {
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
         reset_state();
         int N = (int)ids.size();
+        if (ple_debug) {
+            ple_pf = {};
+            ple_dec = {};
+            ple_prefetch_wait_ms = ple_sync_io_ms = 0;
+            ple_prefetch_batches = 0;
+            ple_direct.stats = &ple_pf;
+        }
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
@@ -3026,7 +3053,12 @@ struct Qwen4IQEngine {
             bool sparse  = (p + B > 2051);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             if (next_ple.valid()) {
+                const double wait_start = ple_debug ? now_sec() : 0;
                 const std::string err = next_ple.get();
+                if (ple_debug) {
+                    ++ple_prefetch_batches;
+                    ple_prefetch_wait_ms += (now_sec() - wait_start) * 1000;
+                }
                 if (!err.empty()) {
                     fprintf(stderr, "ERROR: PLE lookahead failed: %s\n", err.c_str());
                     std::exit(1);
@@ -3034,7 +3066,9 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
                 memcpy(h_ple_stage, ple_prefetch_stage.data(), (size_t)B * PLE_NUM_HEADS * ple_row_bytes);
             } else {
+                const double before = ple_debug ? ple_pf.io_ms : 0;
                 ple_stage_batch(ids.data() + p, B, nullptr);
+                if (ple_debug) ple_sync_io_ms += ple_pf.io_ms - before;
             }
             // Launch the next chunk rows (overlapping with this chunk forward).
             const int nb = std::min(pf_chunk, N - (p + B));
@@ -3083,6 +3117,7 @@ struct Qwen4IQEngine {
             // Promote this prompt's hottest cold experts into VRAM BEFORE Token 1 decode!
             maybe_adapt_vram_cache(192, 0.60f, true, false);
         }
+        if (ple_debug) ple_direct.stats = &ple_dec;
         return next_tok;
     }
 
@@ -3717,6 +3752,7 @@ int main(int argc, char** argv) {
     bool no_wy = false;
     bool embed_uva = false;
     bool serve_stdin = false;
+    bool debug = false;
     bool allow_sampling = false;
     q4_sample::SampleConfig sample_cfg;
 
@@ -3726,6 +3762,12 @@ int main(int argc, char** argv) {
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
         else if (a == "--ple-io")          ple_io       = next();
+        else if (a == "--debug=true") debug = true;
+        else if (a == "--debug=false") debug = false;
+        else if (a == "--debug" || a.rfind("--debug=", 0) == 0) {
+            fprintf(stderr, "ERROR: expected --debug=true or --debug=false\n");
+            return 1;
+        }
         else if (a == "--ple-direct-cache") {
             const std::string value = next();
             const auto end = value.data() + value.size();
@@ -3809,6 +3851,7 @@ int main(int argc, char** argv) {
     if (ple_row_check_flag) {
         return eng.ple_row_check_gpu() ? 0 : 1;
     }
+    eng.ple_debug = debug && direct;
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
 
@@ -3899,6 +3942,7 @@ int main(int argc, char** argv) {
                 bool use_pl = (req_mode == "hybrid");
                 out = eng.generate_spec(req_prompt, req_max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true);
             }
+            eng.log_ple_stats();
             double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
             printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
@@ -3932,6 +3976,7 @@ int main(int argc, char** argv) {
         if (mode == "nospec" || mode == "both" || mode == "hybrid-both") {
             double pf_s = 0, dec_s = 0;
             ns_out = eng.generate_nospec(pr, max_new, stop_ids, pf_s, dec_s);
+            eng.log_ple_stats();
             double dec_tps = (ns_out.size() > 1) ? ((ns_out.size() - 1) / dec_s) : 0.0;
             printf("[NOSPEC]  %zu tokens | %.1f tok/s | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
                    ns_out.size(), dec_tps, pr.size() / pf_s, pf_s);
@@ -3944,6 +3989,7 @@ int main(int argc, char** argv) {
             double pf_s = 0, dec_s = 0, avg_acc = 1.0;
             bool use_pl = (mode == "hybrid" || mode == "hybrid-both");
             df_out = eng.generate_spec(pr, max_new, stop_ids, use_pl, pf_s, dec_s, avg_acc);
+            eng.log_ple_stats();
             double dec_tps = (df_out.size() > 1) ? ((df_out.size() - 1) / dec_s) : 0.0;
             printf("[%s] %zu tokens | %.1f tok/s | avg_accept=%.3f | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
                    use_pl ? "HYBRID" : "DFLASH2", df_out.size(), dec_tps, avg_acc, pr.size() / pf_s, pf_s);
