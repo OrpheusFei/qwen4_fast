@@ -587,6 +587,121 @@ class StopSequenceFilter:
         return self.feed("", final=True)
 
 
+def _anthropic_system_text(sys_val: Any) -> str:
+    if isinstance(sys_val, str):
+        return sys_val
+    if isinstance(sys_val, list):
+        return "\n".join(str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def _anthropic_content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return str(content)
+
+
+def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+    """Shared Anthropic Messages -> (OpenAI messages, tools, fake OpenAI body).
+
+    Used by both /v1/messages and /v1/messages/count_tokens so their token
+    accounting (and reasoning settings) can never drift apart.
+    """
+    oa_msgs: List[Dict[str, Any]] = []
+    sys_val = body.get("system")
+    sys_txt = _anthropic_system_text(sys_val)
+    if sys_txt:
+        oa_msgs.append({"role": "system", "content": sys_txt})
+
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, str):
+            oa_msgs.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            oa_msgs.append({"role": role, "content": str(content)})
+            continue
+        text_parts: List[str] = []
+        tool_calls: List[Dict[str, Any]] = []
+        tool_results: List[Dict[str, Any]] = []
+        for blk in content:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "text":
+                text_parts.append(str(blk.get("text", "")))
+            elif btype == "tool_use":
+                tool_calls.append({
+                    "id": blk.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {
+                        "name": blk.get("name", ""),
+                        "arguments": json.dumps(blk.get("input", {}), ensure_ascii=False),
+                    },
+                })
+            elif btype == "tool_result":
+                tool_results.append({
+                    "role": "tool",
+                    "tool_call_id": blk.get("tool_use_id", ""),
+                    "content": _anthropic_content_text(blk.get("content", "")),
+                })
+            elif btype in ("thinking", "redacted_thinking"):
+                # Keep reasoning visible to the template instead of dropping it.
+                txt = blk.get("thinking") or blk.get("text") or ""
+                if txt:
+                    text_parts.append(str(txt))
+        if role == "assistant":
+            msg_obj: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
+            if tool_calls:
+                msg_obj["tool_calls"] = tool_calls
+            oa_msgs.append(msg_obj)
+        else:
+            for tr in tool_results:
+                oa_msgs.append(tr)
+            if text_parts:
+                oa_msgs.append({"role": role, "content": "\n".join(text_parts)})
+            elif not tool_results:
+                oa_msgs.append({"role": role, "content": ""})
+
+    oa_tools: Optional[List[Dict[str, Any]]] = None
+    if isinstance(body.get("tools"), list) and body["tools"]:
+        oa_tools = []
+        for t in body["tools"]:
+            if isinstance(t, dict) and t.get("name"):
+                oa_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                    },
+                })
+
+    fake_oa_body: Dict[str, Any] = {}
+    th = body.get("thinking")
+    if isinstance(th, dict) and th.get("type") == "disabled":
+        fake_oa_body["reasoning_effort"] = "off"
+    elif isinstance(th, dict) and th.get("type") == "enabled":
+        fake_oa_body["reasoning_effort"] = "high"
+    elif body.get("reasoning_effort"):
+        fake_oa_body["reasoning_effort"] = body["reasoning_effort"]
+    # Preserve other reasoning knobs so count_tokens encodes identically.
+    for key in ("thinking_budget", "thinking_token_budget", "reasoning_budget_tokens",
+                "chat_template_kwargs", "reasoning"):
+        if body.get(key) is not None:
+            fake_oa_body[key] = body[key]
+    if isinstance(th, dict) and th.get("budget_tokens") is not None:
+        fake_oa_body["thinking"] = th
+    return oa_msgs, oa_tools, fake_oa_body
+
+
 def _close_generator(gen: Any) -> None:
     close = getattr(gen, "close", None)
     if callable(close):
@@ -1740,27 +1855,12 @@ def make_handler(ctx: ServerContext):
 
         def _handle_anthropic_count_tokens(self, body: Dict[str, Any]) -> None:
             """Native Anthropic POST /v1/messages/count_tokens for Claude Code."""
-            raw_msgs = body.get("messages") or []
-            oa_msgs: List[Dict[str, Any]] = []
-            sys_val = body.get("system")
-            if isinstance(sys_val, str) and sys_val:
-                oa_msgs.append({"role": "system", "content": sys_val})
-            elif isinstance(sys_val, list):
-                st = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
-                if st:
-                    oa_msgs.append({"role": "system", "content": st})
-            for m in raw_msgs:
-                if not isinstance(m, dict):
-                    continue
-                c = m.get("content", "")
-                if isinstance(c, list):
-                    c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
-                oa_msgs.append({"role": m.get("role", "user"), "content": str(c)})
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)
             if not oa_msgs:
                 self._send_json(200, {"input_tokens": 0})
                 return
             try:
-                ids, _ = ctx.encode_chat(oa_msgs, None, {})
+                ids, _ = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
                 self._send_json(200, {"input_tokens": len(ids)})
             except Exception:
                 approx = sum(len(str(m.get("content", ""))) for m in oa_msgs) // 4
@@ -1773,84 +1873,7 @@ def make_handler(ctx: ServerContext):
                 self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages must be a non-empty list"}})
                 return
 
-            oa_msgs: List[Dict[str, Any]] = []
-            sys_val = body.get("system")
-            if isinstance(sys_val, str) and sys_val:
-                oa_msgs.append({"role": "system", "content": sys_val})
-            elif isinstance(sys_val, list):
-                sys_txt = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
-                if sys_txt:
-                    oa_msgs.append({"role": "system", "content": sys_txt})
-
-            for m in raw_msgs:
-                role = m.get("role", "user")
-                content = m.get("content", "")
-                if isinstance(content, str):
-                    oa_msgs.append({"role": role, "content": content})
-                    continue
-                if not isinstance(content, list):
-                    oa_msgs.append({"role": role, "content": str(content)})
-                    continue
-                text_parts: List[str] = []
-                tool_calls: List[Dict[str, Any]] = []
-                tool_results: List[Dict[str, Any]] = []
-                for blk in content:
-                    if not isinstance(blk, dict):
-                        continue
-                    btype = blk.get("type")
-                    if btype == "text":
-                        text_parts.append(blk.get("text", ""))
-                    elif btype == "tool_use":
-                        tool_calls.append({
-                            "id": blk.get("id") or f"call_{uuid.uuid4().hex[:12]}",
-                            "type": "function",
-                            "function": {
-                                "name": blk.get("name", ""),
-                                "arguments": json.dumps(blk.get("input", {}), ensure_ascii=False),
-                            },
-                        })
-                    elif btype == "tool_result":
-                        rc = blk.get("content", "")
-                        if isinstance(rc, list):
-                            rc = "\n".join(x.get("text", "") for x in rc if isinstance(x, dict) and x.get("type") == "text")
-                        tool_results.append({
-                            "role": "tool",
-                            "tool_call_id": blk.get("tool_use_id", ""),
-                            "content": str(rc),
-                        })
-                if role == "assistant":
-                    msg_obj: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
-                    if tool_calls:
-                        msg_obj["tool_calls"] = tool_calls
-                    oa_msgs.append(msg_obj)
-                else:
-                    for tr in tool_results:
-                        oa_msgs.append(tr)
-                    if text_parts:
-                        oa_msgs.append({"role": "user", "content": "\n".join(text_parts)})
-
-            oa_tools: Optional[List[Dict[str, Any]]] = None
-            if isinstance(body.get("tools"), list) and body["tools"]:
-                oa_tools = []
-                for t in body["tools"]:
-                    if isinstance(t, dict) and t.get("name"):
-                        oa_tools.append({
-                            "type": "function",
-                            "function": {
-                                "name": t["name"],
-                                "description": t.get("description", ""),
-                                "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
-                            },
-                        })
-
-            fake_oa_body: Dict[str, Any] = {}
-            th = body.get("thinking")
-            if isinstance(th, dict) and th.get("type") == "disabled":
-                fake_oa_body["reasoning_effort"] = "off"
-            elif isinstance(th, dict) and th.get("type") == "enabled":
-                fake_oa_body["reasoning_effort"] = "high"
-            elif body.get("reasoning_effort"):
-                fake_oa_body["reasoning_effort"] = body["reasoning_effort"]
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
