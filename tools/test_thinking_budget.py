@@ -358,7 +358,9 @@ class TestBudgetSources(BudgetCase):
             ({"thinking_budget": 10, "thinking_token_budget": 11, "reasoning": {"max_tokens": 12}}, 10),
             ({"thinking_token_budget": 11, "reasoning": {"max_tokens": 12}}, 11),
             ({"reasoning": {"max_tokens": 12}, "chat_template_kwargs": {"thinking_budget": 13}}, 12),
+            ({"reasoning_budget_tokens": 14, "reasoning": {"max_tokens": 12}}, 14),
             ({"chat_template_kwargs": {"thinking_budget": 13}}, 13),
+            ({"chat_template_kwargs": {"reasoning_budget_tokens": 15}}, 15),
         ):
             r = self.srv.post("/v1/chat/completions", chat_body(**extra))
             self.assertEqual(r["choices"][0]["message"]["content"], ANSWER, extra)

@@ -889,8 +889,10 @@ class ServerContext:
     ) -> Optional[Tuple[int, float]]:
         """Thinking budget for this reply as (tokens, answer temperature), or None when no budget applies.
 
-        First field present wins: `thinking_budget`, `thinking_token_budget`, `reasoning.max_tokens`,
-        `chat_template_kwargs.thinking_budget`, Anthropic `thinking.budget_tokens`; else --thinking-budget.
+        First field present wins: `thinking_budget`, `thinking_token_budget`, `reasoning_budget_tokens`,
+        `reasoning.max_tokens`, `chat_template_kwargs.thinking_budget`,
+        `chat_template_kwargs.reasoning_budget_tokens`, Anthropic `thinking.budget_tokens`;
+        else --thinking-budget.
         A value that is not a positive integer means no budget for this request.
         """
         if not starts_in_think:
@@ -902,8 +904,10 @@ class ServerContext:
         for raw in (
             body.get("thinking_budget"),
             body.get("thinking_token_budget"),
+            body.get("reasoning_budget_tokens"),
             reasoning.get("max_tokens") if isinstance(reasoning, dict) else None,
             ctk.get("thinking_budget") if isinstance(ctk, dict) else None,
+            ctk.get("reasoning_budget_tokens") if isinstance(ctk, dict) else None,
             th.get("budget_tokens") if isinstance(th, dict) else None,
         ):
             if raw is not None:

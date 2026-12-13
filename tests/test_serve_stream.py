@@ -13,7 +13,10 @@ def run_stream(token_ids):
     )
     ctx.encode_chat.return_value = ([1], False)
     ctx.extract_sampling.return_value = (0, 1, 1, 0)
-    ctx.worker.stream_tokens.return_value = [("tokens", token_ids), ("done", {})]
+    ctx.extract_thinking_budget.return_value = None
+    stream_events = [("tokens", token_ids), ("done", {})]
+    ctx.worker.stream_tokens.return_value = stream_events
+    ctx.stream_reply.return_value = stream_events
     handler = Mock()
     handler._peer_closed.return_value = False
     events = []
@@ -36,9 +39,11 @@ def run_chat_stream(chunks, stop_strings):
         id_think_start=-1, id_think_end=-2,
         tokenizer=SimpleNamespace(decode=lambda ids, **kw: "".join(map(chr, ids))),
     )
-    ctx.worker.stream_tokens.return_value = [
+    stream_events = [
         ("tokens", ids(c)) for c in chunks
     ] + [("done", {})]
+    ctx.worker.stream_tokens.return_value = stream_events
+    ctx.stream_reply.return_value = stream_events
     handler = Mock(wfile=io.BytesIO())
     handler._peer_closed.return_value = False
     events = []
@@ -85,8 +90,10 @@ class ChatStreamStopStringTests(unittest.TestCase):
             id_think_start=-1, id_think_end=-2,
             tokenizer=SimpleNamespace(decode=lambda ids, **kw: "".join(map(chr, ids))),
         )
-        ctx.worker.stream_tokens.return_value = [
+        stream_events = [
             ("tokens", ids("okST")), ("tokens", tool), ("done", {})]
+        ctx.worker.stream_tokens.return_value = stream_events
+        ctx.stream_reply.return_value = stream_events
         handler = Mock(wfile=io.BytesIO())
         handler._peer_closed.return_value = False
         events = []
@@ -104,8 +111,10 @@ class ChatStreamStopStringTests(unittest.TestCase):
             id_think_start=601, id_think_end=602,
             tokenizer=SimpleNamespace(decode=lambda ids, **kw: "".join(map(chr, ids))),
         )
-        ctx.worker.stream_tokens.return_value = [
+        stream_events = [
             ("tokens", [601, *ids("reason"), 602, *ids("okST")]), ("done", {})]
+        ctx.worker.stream_tokens.return_value = stream_events
+        ctx.stream_reply.return_value = stream_events
         handler = Mock(wfile=io.BytesIO())
         handler._peer_closed.return_value = False
         events = []
@@ -123,8 +132,10 @@ class ChatStreamStopStringTests(unittest.TestCase):
             id_think_start=-1, id_think_end=-2,
             tokenizer=SimpleNamespace(decode=lambda ids, **kw: "".join(map(chr, ids))),
         )
-        ctx.worker.stream_tokens.return_value = [
+        stream_events = [
             ("tokens", ids("okSTOP") + tool), ("tokens", ids("more")), ("done", {})]
+        ctx.worker.stream_tokens.return_value = stream_events
+        ctx.stream_reply.return_value = stream_events
         handler = Mock(wfile=io.BytesIO())
         handler._peer_closed.return_value = False
         events = []
