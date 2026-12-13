@@ -3575,6 +3575,9 @@ int main(int argc, char** argv) {
             auto req_stops = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
+#if defined(SIGUSR1)
+            g_q4_cancel_req = 0;  // clear any late SIGUSR1 from the previous request
+#endif
             if (req_mode == "nospec" || !eng.has_dflash) {
                 out = eng.generate_nospec(req_prompt, req_max_new, req_stops, pf_s, dec_s, true);
             } else {

@@ -5863,6 +5863,9 @@ int main(int argc, char** argv) {
             }
             double tps = 0.0, al = 1.0;
             std::vector<int64_t> out;
+#if defined(SIGUSR1)
+            g_q4_cancel_req = 0;  // clear any late SIGUSR1 from the previous request
+#endif
             if (req_mode == "nospec") {
                 out = eng.generate_nospec(req_prompt, req_max_new, tps, true);
             } else {

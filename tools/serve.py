@@ -1238,12 +1238,15 @@ def make_handler(ctx: ServerContext):
 
         def _peer_closed(self) -> bool:
             """True when the client already sent FIN/RST (closed tab, dropped network, …)."""
+            conn = getattr(self, "connection", None)
+            if conn is None:
+                return False
             try:
-                readable, _, _ = select.select([self.connection], [], [], 0)
+                readable, _, _ = select.select([conn], [], [], 0)
                 if not readable:
                     return False
-                return self.connection.recv(1, socket.MSG_PEEK) == b""
-            except (BlockingIOError, InterruptedError):
+                return conn.recv(1, socket.MSG_PEEK) == b""
+            except (BlockingIOError, InterruptedError, TypeError, ValueError):
                 return False
             except OSError:
                 return True

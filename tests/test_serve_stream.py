@@ -15,6 +15,7 @@ def run_stream(token_ids):
     ctx.extract_sampling.return_value = (0, 1, 1, 0)
     ctx.worker.stream_tokens.return_value = [("tokens", token_ids), ("done", {})]
     handler = Mock()
+    handler._peer_closed.return_value = False
     events = []
     handler._send_sse_event = lambda key, obj: events.append(obj) or True
     make_handler(ctx)._handle_openai_responses(
@@ -39,6 +40,7 @@ def run_chat_stream(chunks, stop_strings):
         ("tokens", ids(c)) for c in chunks
     ] + [("done", {})]
     handler = Mock(wfile=io.BytesIO())
+    handler._peer_closed.return_value = False
     events = []
     handler._send_sse = lambda obj: events.append(obj) or True
     make_handler(ctx)._handle_stream(
@@ -86,6 +88,7 @@ class ChatStreamStopStringTests(unittest.TestCase):
         ctx.worker.stream_tokens.return_value = [
             ("tokens", ids("okST")), ("tokens", tool), ("done", {})]
         handler = Mock(wfile=io.BytesIO())
+        handler._peer_closed.return_value = False
         events = []
         handler._send_sse = lambda obj: events.append(obj) or True
         make_handler(ctx)._handle_stream(
@@ -104,6 +107,7 @@ class ChatStreamStopStringTests(unittest.TestCase):
         ctx.worker.stream_tokens.return_value = [
             ("tokens", [601, *ids("reason"), 602, *ids("okST")]), ("done", {})]
         handler = Mock(wfile=io.BytesIO())
+        handler._peer_closed.return_value = False
         events = []
         handler._send_sse = lambda obj: events.append(obj) or True
         make_handler(ctx)._handle_stream(
@@ -122,6 +126,7 @@ class ChatStreamStopStringTests(unittest.TestCase):
         ctx.worker.stream_tokens.return_value = [
             ("tokens", ids("okSTOP") + tool), ("tokens", ids("more")), ("done", {})]
         handler = Mock(wfile=io.BytesIO())
+        handler._peer_closed.return_value = False
         events = []
         handler._send_sse = lambda obj: events.append(obj) or True
         make_handler(ctx)._handle_stream(
