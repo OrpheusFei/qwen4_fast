@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -224,7 +225,12 @@ int main(int argc, char** argv) {
             if (fread(row.data(), 1, info.row_bytes, rf) != info.row_bytes) { check(false, "row read"); break; }
             float out128[PLE_HEAD_DIM];
             ple_dequant_row_cpu(g.fmt, row.data(), out128);
-            check(!memcmp(out128, s.vals, sizeof(s.vals)), std::string("decode parity ") + fmts[fi] +
+            bool same = true;
+            for (int d = 0; d < PLE_HEAD_DIM; ++d) {
+                if (std::isnan(out128[d]) && std::isnan(s.vals[d])) continue;
+                if (memcmp(&out128[d], &s.vals[d], sizeof(float)) != 0) { same = false; break; }
+            }
+            check(same, std::string("decode parity ") + fmts[fi] +
                   " tok=" + std::to_string(s.tok) + " head=" + std::to_string(s.head));
         }
         fclose(rf);
