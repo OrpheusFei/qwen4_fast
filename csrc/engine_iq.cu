@@ -2838,7 +2838,11 @@ struct Qwen4IQEngine {
                     }
                 } else {
                     // Wave 4.6/6 Prefill (B > 64, 100% VRAM): Coalesced Super-Tile & 64-Token Work-Tile Direct-INT8-TC!
-                    int wl_grid = (B <= 1024) ? 384 : 512;
+                    // The non-stile kernels handle one tile per block. Each expert can waste 63 rows.
+                    constexpr auto max_tiles = [](int rows) { return (rows * TOP_K + 63 * NUM_EXPERTS) / 64; };
+                    // 4096 tokens can route 129 rows to 252 experts and 65 rows to the other four.
+                    static_assert(max_tiles(4096) >= 252 * 3 + 4 * 2 && max_tiles(8192) <= PF_TILE_CAP);
+                    const int wl_grid = max_tiles(B);
                     if (use_stile_gu) {
                         #define CALL_MOE_GU_PFST(GT) k_moe_gu_silu_s8tc_pf_stile<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off)
                         DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_MOE_GU_PFST);
