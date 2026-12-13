@@ -542,6 +542,57 @@ class IncrementalDecoder:
         return text
 
 
+class StopSequenceFilter:
+    """Hold back a trailing suffix that is a proper prefix of a stop sequence.
+
+    Feed decoded text pieces as they arrive; a stop sequence split across
+    pieces (or across speculative bursts) is still caught, text before it is
+    emitted, and neither the stop text nor anything after it is leaked.
+    `matched` records the stop sequence that fired (or None).
+    """
+
+    def __init__(self, stop_sequences: Iterable[str]):
+        self.stops = [s for s in stop_sequences if isinstance(s, str) and s]
+        self.held = ""
+        self.matched: Optional[str] = None
+
+    def feed(self, piece: str, final: bool = False) -> str:
+        if self.matched is not None:
+            return ""
+        if not self.stops:
+            return piece
+        text = self.held + piece
+        self.held = ""
+        best_pos, best = None, None
+        for ss in self.stops:
+            pos = text.find(ss)
+            if pos >= 0 and (best_pos is None or pos < best_pos):
+                best_pos, best = pos, ss
+        if best is not None:
+            self.matched = best
+            return text[:best_pos]
+        if final:
+            return text
+        hold = 0
+        for ss in self.stops:
+            for k in range(min(len(ss) - 1, len(text)), hold, -1):
+                if text.endswith(ss[:k]):
+                    hold = k
+                    break
+        if hold:
+            self.held, text = text[-hold:], text[:-hold]
+        return text
+
+    def flush(self) -> str:
+        return self.feed("", final=True)
+
+
+def _close_generator(gen: Any) -> None:
+    close = getattr(gen, "close", None)
+    if callable(close):
+        close()
+
+
 class EngineWorker:
     """Thread-safe manager around the persistent `--serve-stdin` CUDA engine process."""
 
@@ -1828,11 +1879,14 @@ def make_handler(ctx: ServerContext):
             think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
 
+            stop_filter_sync = StopSequenceFilter(body.get("stop_sequences") or [])
             if not stream:
                 in_think = starts_in_think
                 in_tool = False
                 think_ids: List[int] = []
-                content_ids: List[int] = []
+                # Ordered (kind, ids) segments so a stop sequence in text can
+                # suppress later tool blocks without ever matching thinking/tools.
+                segments: List[Tuple[str, List[int]]] = []
                 tool_blocks: List[List[int]] = []
                 cur_tool: List[int] = []
                 hit_eos = False
@@ -1840,12 +1894,14 @@ def make_handler(ctx: ServerContext):
                 stop_reason = ""
                 ended = False
                 ctx.begin_request()
+                gen = None
                 try:
                     try:
-                        for ev_type, payload in ctx.stream_reply(
+                        gen = ctx.stream_reply(
                             prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                        ):
+                        )
+                        for ev_type, payload in gen:
                             if ev_type == "done":
                                 stats = payload
                                 break
@@ -1855,7 +1911,7 @@ def make_handler(ctx: ServerContext):
                                     continue
                                 if in_tool:
                                     if tid == ctx.id_tc_end:
-                                        tool_blocks.append(list(cur_tool)); cur_tool.clear(); in_tool = False
+                                        tool_blocks.append(list(cur_tool)); segments.append(("tool", list(cur_tool))); cur_tool.clear(); in_tool = False
                                     else:
                                         cur_tool.append(tid)
                                     continue
@@ -1865,23 +1921,57 @@ def make_handler(ctx: ServerContext):
                                     in_think = False; continue
                                 if tid == ctx.id_tc_start:
                                     in_tool = True; cur_tool.clear(); continue
-                                (think_ids if in_think else content_ids).append(tid)
+                                kind = "thinking" if in_think else "text"
+                                if segments and segments[-1][0] == kind:
+                                    segments[-1][1].append(tid)
+                                else:
+                                    segments.append((kind, [tid]))
+                                if in_think:
+                                    think_ids.append(tid)
                     except ValueError as e:
                         self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
                         return
                     except Exception as e:
                         self._send_json(500, {"type": "error", "error": {"type": "api_error", "message": str(e)}})
                         return
+                    finally:
+                        _close_generator(gen)
                     if cur_tool:
                         tool_blocks.append(cur_tool)
+                    # Apply stop_sequences only to (ordered) text segments.
+                    txt_parts: List[str] = []
+                    kept_tool_blocks: List[List[int]] = []
+                    ti = 0
+                    just_left_think_txt = bool(think_ids)
+                    for kind, seg_ids in segments:
+                        if stop_filter_sync.matched is not None:
+                            break
+                        if kind == "thinking":
+                            continue
+                        if kind == "tool":
+                            if ti < len(tool_blocks):
+                                kept_tool_blocks.append(tool_blocks[ti])
+                            ti += 1
+                            continue
+                        piece = ctx.tokenizer.decode(seg_ids, skip_special_tokens=False)
+                        # feed() holds a partial-prefix tail; final flush below releases it.
+                        emitted = stop_filter_sync.feed(piece)
+                        if stop_filter_sync.matched is not None:
+                            txt_parts.append(emitted)
+                            break
+                        txt_parts.append(emitted)
+                    if stop_filter_sync.matched is None:
+                        txt_parts.append(stop_filter_sync.flush())
+                    txt = "".join(txt_parts)
+                    if txt and just_left_think_txt:
+                        txt = txt.lstrip("\n")
                     blocks: List[Dict[str, Any]] = []
                     if think_ids:
                         blocks.append({"type": "thinking", "thinking": ctx.tokenizer.decode(think_ids, skip_special_tokens=False)})
-                    txt = ctx.tokenizer.decode(content_ids, skip_special_tokens=False).lstrip("\n") if think_ids else ctx.tokenizer.decode(content_ids, skip_special_tokens=False)
                     if txt:
                         blocks.append({"type": "text", "text": txt})
                     has_tools = False
-                    for tb in tool_blocks:
+                    for tb in kept_tool_blocks:
                         parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tb, skip_special_tokens=False), oa_tools)
                         if parsed:
                             has_tools = True
@@ -1893,7 +1983,12 @@ def make_handler(ctx: ServerContext):
                     if not blocks:
                         blocks.append({"type": "text", "text": ""})
                     out_toks = stats.get("completion_tokens", 0)
-                    stop_reason = "tool_use" if has_tools else ("end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens")
+                    if stop_filter_sync.matched is not None:
+                        stop_reason = "stop_sequence"
+                    elif has_tools:
+                        stop_reason = "tool_use"
+                    else:
+                        stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
                     ctx.end_request(in_toks, stats, stop_reason)
                     ended = True
                 finally:
@@ -1901,7 +1996,7 @@ def make_handler(ctx: ServerContext):
                         ctx.end_request()
                 self._send_json(200, {
                     "id": msg_id, "type": "message", "role": "assistant", "model": model_name,
-                    "content": blocks, "stop_reason": stop_reason, "stop_sequence": None,
+                    "content": blocks, "stop_reason": stop_reason, "stop_sequence": stop_filter_sync.matched,
                     "usage": {"input_tokens": in_toks, "output_tokens": out_toks},
                 })
                 sys.stderr.write(
@@ -1977,19 +2072,24 @@ def make_handler(ctx: ServerContext):
                 if alive:
                     alive = self._send_sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
 
+            stop_filter = StopSequenceFilter(body.get("stop_sequences") or [])
             ctx.begin_request()
+            gen = None
             try:
-                for ev_type, payload in ctx.stream_reply(
+                gen = ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                ):
+                )
+                for ev_type, payload in gen:
                     if ev_type == "done":
                         stats = payload; break
                     if not alive or self._peer_closed():
                         # Client is gone: stop decoding instead of burning the rest of max_tokens.
                         break
+                    if stop_filter.matched is not None:
+                        continue
                     for tid in payload:
-                        if not alive:
+                        if not alive or stop_filter.matched is not None:
                             break
                         if tid in ctx.stop_ids:
                             hit_eos = True; continue
@@ -2003,6 +2103,13 @@ def make_handler(ctx: ServerContext):
                                 tool_ids.append(tid)
                             continue
                         if tid == ctx.id_think_start:
+                            rem = stop_filter.feed(content_dec.flush(), final=True)
+                            if rem and alive:
+                                ensure_block("text")
+                                alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
+                            content_dec.reset()
+                            if stop_filter.matched is not None:
+                                break
                             in_think = True; continue
                         if tid == ctx.id_think_end and in_think:
                             rem = think_dec.flush()
@@ -2012,11 +2119,14 @@ def make_handler(ctx: ServerContext):
                             think_dec.reset(); in_think = False; just_left_think = True
                             close_block(); continue
                         if tid == ctx.id_tc_start:
-                            rem = content_dec.flush()
+                            rem = stop_filter.feed(content_dec.flush(), final=True)
                             if rem and alive:
                                 ensure_block("text")
                                 alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
-                            content_dec.reset(); close_block(); in_tool = True; tool_ids.clear(); continue
+                            content_dec.reset(); close_block()
+                            if stop_filter.matched is not None:
+                                break
+                            in_tool = True; tool_ids.clear(); continue
                         if in_think:
                             piece = think_dec.push(tid)
                             if piece and alive:
@@ -2028,28 +2138,35 @@ def make_handler(ctx: ServerContext):
                                 piece = piece.lstrip("\n")
                                 if piece:
                                     just_left_think = False
+                            piece = stop_filter.feed(piece) if piece else ""
                             if piece and alive:
                                 ensure_block("text")
                                 alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": piece}})
-                if in_think:
-                    rem = think_dec.flush()
-                    if rem and alive:
-                        ensure_block("thinking")
-                        alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": rem}})
-                elif in_tool and tool_ids:
-                    parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
-                    if parsed:
-                        emit_tool(parsed)
-                else:
-                    rem = content_dec.flush()
-                    if rem and alive:
-                        ensure_block("text")
-                        alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
+                if stop_filter.matched is None:
+                    if in_think:
+                        rem = think_dec.flush()
+                        if rem and alive:
+                            ensure_block("thinking")
+                            alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": rem}})
+                    elif in_tool and tool_ids:
+                        parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
+                        if parsed:
+                            emit_tool(parsed)
+                    else:
+                        rem = stop_filter.feed(content_dec.flush(), final=True)
+                        if rem and alive:
+                            ensure_block("text")
+                            alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
                 close_block()
                 out_toks = stats.get("completion_tokens", 0)
-                stop_reason = "tool_use" if has_tools else ("end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens")
+                if stop_filter.matched is not None:
+                    stop_reason = "stop_sequence"
+                elif has_tools:
+                    stop_reason = "tool_use"
+                else:
+                    stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
                 if alive:
-                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": out_toks}})
+                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": stop_filter.matched}, "usage": {"output_tokens": out_toks}})
                     self._send_sse_event("message_stop", {"type": "message_stop"})
                 sys.stderr.write(
                     f"[gen] anthropic-stream prompt={in_toks} comp={out_toks} "
@@ -2061,6 +2178,7 @@ def make_handler(ctx: ServerContext):
                 if alive:
                     self._send_sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(e)}})
             finally:
+                _close_generator(gen)
                 ctx.end_request(in_toks, stats, stop_reason)
 
         def _handle_openai_responses(self, body: Dict[str, Any]) -> None:
