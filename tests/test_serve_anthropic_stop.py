@@ -10,6 +10,11 @@ def ids(text):
     return list(map(ord, text))
 
 
+def ids_utf8(text):
+    # One token per UTF-8 byte, like a real BPE token for a multi-byte char.
+    return list(text.encode("utf-8"))
+
+
 TOOL = [501, *ids("<function=demo></function>"), 502]
 
 
@@ -18,7 +23,10 @@ def make_ctx(stream_events):
         stop_ids=[], max_seq=4096, id_tc_start=501, id_tc_end=502,
         id_think_start=601, id_think_end=602, model_id="model",
     )
-    ctx.tokenizer = SimpleNamespace(decode=lambda i, **kw: "".join(map(chr, i)))
+    def _decode(i, **kw):
+        # Real tokenizer decodes byte-token ids to UTF-8 text with replacement for splits.
+        return bytes(i).decode("utf-8", errors="replace")
+    ctx.tokenizer = SimpleNamespace(decode=_decode)
     ctx.encode_chat.side_effect = lambda msgs, tools, body: ([1, 2, 3], False)
     ctx.extract_sampling.return_value = (0, 1, 1, 0)
     ctx.extract_thinking_budget.return_value = None
@@ -88,6 +96,38 @@ class StopSequenceFilterTests(unittest.TestCase):
         self.assertIsNone(f.matched)
 
 
+class MalformedStopSequencesTests(unittest.TestCase):
+    def _run(self, stop_sequences):
+        ctx, closed = make_ctx([("tokens", ids("hi")), ("done", {})])
+        handler = Mock()
+        handler._peer_closed.return_value = False
+        sent = []
+        handler._send_json = lambda code, obj: sent.append((code, obj))
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 128}
+        if stop_sequences != "__missing__":
+            body["stop_sequences"] = stop_sequences
+        make_handler(ctx)._handle_anthropic_messages(handler, body)
+        return sent, ctx, closed
+
+    def test_non_list_rejected_before_generation(self):
+        for bad in ("STOP", 123, {"a": 1}):
+            sent, ctx, _ = self._run(bad)
+            self.assertEqual(sent[0][0], 400, bad)
+            ctx.stream_reply.assert_not_called()
+
+    def test_non_string_or_empty_entries_rejected(self):
+        for bad in ([123], [""], ["ok", ""], [None], ["ok", 7]):
+            sent, ctx, _ = self._run(bad)
+            self.assertEqual(sent[0][0], 400, bad)
+            ctx.stream_reply.assert_not_called()
+
+    def test_valid_list_and_missing_accepted(self):
+        for good in ([], ["STOP"], "__missing__"):
+            sent, ctx, _ = self._run(good)
+            self.assertEqual(sent[0][0], 200, good)
+            ctx.stream_reply.assert_called()
+
+
 class AnthropicSyncStopTests(unittest.TestCase):
     def test_stop_truncates_and_reports(self):
         body, _ = run_sync([("tokens", ids("okSTOPmore")), ("done", {})], ["STOP"])
@@ -106,6 +146,38 @@ class AnthropicSyncStopTests(unittest.TestCase):
         body, _ = run_sync([("tokens", tool), ("done", {})], ["STOP"])
         self.assertEqual(body["stop_reason"], "tool_use")
         self.assertEqual(body["content"][0]["input"], {"x": "STOP"})
+
+    def test_immediate_stop_usage_and_close(self):
+        # Stop fires mid-burst: usage counts only consumed tokens, generator closed.
+        body, closed = run_sync(
+            [("tokens", ids("okSTOPmore")), ("tokens", ids("later")), ("done", {"completion_tokens": 99})],
+            ["STOP"])
+        self.assertEqual(body["content"], [{"type": "text", "text": "ok"}])
+        self.assertEqual(body["usage"]["output_tokens"], 6)
+        self.assertTrue(closed["closed"])
+
+    def test_stop_split_across_bursts_sync(self):
+        body, closed = run_sync(
+            [("tokens", ids("okST")), ("tokens", ids("OPtail")), ("done", {"completion_tokens": 99})],
+            ["STOP"])
+        self.assertEqual(body["content"], [{"type": "text", "text": "ok"}])
+        self.assertEqual(body["usage"]["output_tokens"], 6)
+        self.assertTrue(closed["closed"])
+
+    def test_utf8_safe_stop_sync(self):
+        # 'é' is 2 UTF-8 bytes; tokens are single bytes, decoder must reassemble.
+        toks = ids_utf8("caf\xe9STOPx")
+        body, _ = run_sync([("tokens", toks), ("done", {"completion_tokens": 99})], ["STOP"])
+        self.assertEqual(body["content"], [{"type": "text", "text": "caf\xe9"}])
+        self.assertEqual(body["stop_reason"], "stop_sequence")
+
+    def test_tool_before_stop_preserved_after_dropped(self):
+        tool = [501, *ids("<function=demo></function>"), 502]
+        body, _ = run_sync(
+            [("tokens", tool + ids("midSTOP") + TOOL), ("done", {})], ["STOP"])
+        kinds = [b["type"] for b in body["content"]]
+        self.assertEqual(kinds.count("tool_use"), 1)
+        self.assertEqual(body["stop_reason"], "stop_sequence")
 
     def test_stop_in_thinking_not_matched(self):
         toks = [601, *ids("STOP"), 602, *ids("hi")]

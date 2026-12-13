@@ -2034,7 +2034,12 @@ def make_handler(ctx: ServerContext):
 
         def _handle_anthropic_messages(self, body: Dict[str, Any]) -> None:
             """Native Anthropic /v1/messages endpoint for official Claude Code (`claude`)."""
-            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)  # shape validated in do_POST
+            stop_seqs = body.get("stop_sequences", [])
+            if not isinstance(stop_seqs, list) or any(not isinstance(s, str) or not s for s in stop_seqs):
+                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stop_sequences must be a list of non-empty strings"}})
+                return
+
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)  # shape validated in do_POST via _validate_body
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
@@ -2064,20 +2069,22 @@ def make_handler(ctx: ServerContext):
             think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
 
-            stop_filter_sync = StopSequenceFilter(body.get("stop_sequences") or [])
+            stop_filter_sync = StopSequenceFilter(stop_seqs)
             if not stream:
                 in_think = starts_in_think
                 in_tool = False
-                think_ids: List[int] = []
-                # Ordered (kind, ids) segments so a stop sequence in text can
-                # suppress later tool blocks without ever matching thinking/tools.
-                segments: List[Tuple[str, List[int]]] = []
+                think_parts: List[str] = []
+                txt_parts: List[str] = []
                 tool_blocks: List[List[int]] = []
                 cur_tool: List[int] = []
                 hit_eos = False
+                consumed = 0
                 stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
                 stop_reason = ""
                 ended = False
+                just_left_think = False
+                think_dec = IncrementalDecoder(ctx.tokenizer)
+                content_dec = IncrementalDecoder(ctx.tokenizer)
                 ctx.begin_request()
                 gen = None
                 try:
@@ -2091,28 +2098,55 @@ def make_handler(ctx: ServerContext):
                                 stats = payload
                                 break
                             for tid in payload:
+                                consumed += 1
                                 if tid in ctx.stop_ids:
                                     hit_eos = True
                                     continue
                                 if in_tool:
                                     if tid == ctx.id_tc_end:
-                                        tool_blocks.append(list(cur_tool)); segments.append(("tool", list(cur_tool))); cur_tool.clear(); in_tool = False
+                                        tool_blocks.append(list(cur_tool)); cur_tool.clear(); in_tool = False
                                     else:
                                         cur_tool.append(tid)
                                     continue
                                 if tid == ctx.id_think_start:
+                                    if not in_think:
+                                        rem = stop_filter_sync.feed(content_dec.flush(), final=True)
+                                        if rem:
+                                            txt_parts.append(rem)
+                                        content_dec.reset()
+                                        if stop_filter_sync.matched is not None:
+                                            break
                                     in_think = True; continue
                                 if tid == ctx.id_think_end and in_think:
-                                    in_think = False; continue
+                                    rem = think_dec.flush()
+                                    if rem:
+                                        think_parts.append(rem)
+                                    think_dec.reset(); in_think = False; just_left_think = True; continue
                                 if tid == ctx.id_tc_start:
+                                    rem = stop_filter_sync.feed(content_dec.flush(), final=True)
+                                    if rem:
+                                        txt_parts.append(rem)
+                                    content_dec.reset()
+                                    if stop_filter_sync.matched is not None:
+                                        break
                                     in_tool = True; cur_tool.clear(); continue
-                                kind = "thinking" if in_think else "text"
-                                if segments and segments[-1][0] == kind:
-                                    segments[-1][1].append(tid)
-                                else:
-                                    segments.append((kind, [tid]))
                                 if in_think:
-                                    think_ids.append(tid)
+                                    piece = think_dec.push(tid)
+                                    if piece:
+                                        think_parts.append(piece)
+                                else:
+                                    piece = content_dec.push(tid)
+                                    if just_left_think and piece:
+                                        piece = piece.lstrip("\n")
+                                        if piece:
+                                            just_left_think = False
+                                    piece = stop_filter_sync.feed(piece) if piece else ""
+                                    if piece:
+                                        txt_parts.append(piece)
+                                    if stop_filter_sync.matched is not None:
+                                        break
+                            if stop_filter_sync.matched is not None:
+                                break
                     except ValueError as e:
                         self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -2121,42 +2155,27 @@ def make_handler(ctx: ServerContext):
                         return
                     finally:
                         _close_generator(gen)
-                    if cur_tool:
-                        tool_blocks.append(cur_tool)
-                    # Apply stop_sequences only to (ordered) text segments.
-                    txt_parts: List[str] = []
-                    kept_tool_blocks: List[List[int]] = []
-                    ti = 0
-                    just_left_think_txt = bool(think_ids)
-                    for kind, seg_ids in segments:
-                        if stop_filter_sync.matched is not None:
-                            break
-                        if kind == "thinking":
-                            continue
-                        if kind == "tool":
-                            if ti < len(tool_blocks):
-                                kept_tool_blocks.append(tool_blocks[ti])
-                            ti += 1
-                            continue
-                        piece = ctx.tokenizer.decode(seg_ids, skip_special_tokens=False)
-                        # feed() holds a partial-prefix tail; final flush below releases it.
-                        emitted = stop_filter_sync.feed(piece)
-                        if stop_filter_sync.matched is not None:
-                            txt_parts.append(emitted)
-                            break
-                        txt_parts.append(emitted)
                     if stop_filter_sync.matched is None:
-                        txt_parts.append(stop_filter_sync.flush())
+                        if cur_tool:
+                            tool_blocks.append(list(cur_tool))
+                        if in_think:
+                            rem = think_dec.flush()
+                            if rem:
+                                think_parts.append(rem)
+                            think_dec.reset()
+                        elif not in_tool:
+                            rem = stop_filter_sync.feed(content_dec.flush(), final=True)
+                            if rem:
+                                txt_parts.append(rem)
                     txt = "".join(txt_parts)
-                    if txt and just_left_think_txt:
-                        txt = txt.lstrip("\n")
+                    thinking_text = "".join(think_parts)
                     blocks: List[Dict[str, Any]] = []
-                    if think_ids:
-                        blocks.append({"type": "thinking", "thinking": ctx.tokenizer.decode(think_ids, skip_special_tokens=False)})
+                    if thinking_text:
+                        blocks.append({"type": "thinking", "thinking": thinking_text})
                     if txt:
                         blocks.append({"type": "text", "text": txt})
                     has_tools = False
-                    for tb in kept_tool_blocks:
+                    for tb in tool_blocks:
                         parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tb, skip_special_tokens=False), oa_tools)
                         if parsed:
                             has_tools = True
@@ -2167,7 +2186,11 @@ def make_handler(ctx: ServerContext):
                             blocks.append({"type": "tool_use", "id": parsed["id"], "name": parsed["function"]["name"], "input": arg_obj})
                     if not blocks:
                         blocks.append({"type": "text", "text": ""})
-                    out_toks = stats.get("completion_tokens", 0)
+                    if stop_filter_sync.matched is not None:
+                        out_toks = consumed
+                        stats = {**stats, "completion_tokens": consumed}
+                    else:
+                        out_toks = stats.get("completion_tokens", 0)
                     if stop_filter_sync.matched is not None:
                         stop_reason = "stop_sequence"
                     elif has_tools:
@@ -2257,7 +2280,7 @@ def make_handler(ctx: ServerContext):
                 if alive:
                     alive = self._send_sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
 
-            stop_filter = StopSequenceFilter(body.get("stop_sequences") or [])
+            stop_filter = StopSequenceFilter(stop_seqs)
             ctx.begin_request()
             gen = None
             try:
