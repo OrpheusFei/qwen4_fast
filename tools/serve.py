@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import os
 import re
 import select
@@ -788,14 +789,21 @@ class EngineWorker:
             return False
 
     def stop(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
             try:
-                assert self.proc.stdin is not None
-                self.proc.stdin.write("QUIT\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
+                assert proc.stdin is not None
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                proc.wait(timeout=5)
             except Exception:
-                self.proc.kill()
+                try:
+                    proc.kill()
+                finally:
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
         self.proc = None
 
     def stream_tokens(
@@ -887,6 +895,148 @@ class EngineWorker:
                         sys.stderr.write(
                             f"[serve] warning: engine took {drain_dt:.1f}s to stop after cancel\n"
                         )
+
+
+def _req_number(v: Any, f: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        raise ValueError(f"{f} must be a finite number")
+    return float(v)
+
+
+def _req_int(v: Any, f: str) -> int:
+    if isinstance(v, bool):
+        raise ValueError(f"{f} must be an integer")
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and math.isfinite(v) and v.is_integer():
+        return int(v)
+    raise ValueError(f"{f} must be an integer")
+
+
+def _block_err(block: Any) -> Optional[str]:
+    if isinstance(block, str):
+        return None
+    if not isinstance(block, dict):
+        return "content blocks must be strings or objects"
+    text = block.get("text")
+    if ("text" in block and text is not None and not isinstance(text, str)) \
+            or (block.get("type") in ("text", "input_text", "output_text") and text is None):
+        return "text must be a string"
+    if isinstance(block.get("content"), list):
+        for sub in block["content"]:
+            err = _block_err(sub)
+            if err:
+                return err
+    return None
+
+
+def _msgs_err(messages: Any, *, allow_empty: bool = False) -> Optional[str]:
+    if not isinstance(messages, list):
+        return "messages must be a list"
+    if not allow_empty and not messages:
+        return "messages must be a non-empty list"
+    for m in messages:
+        if not isinstance(m, dict):
+            return "message must be an object"
+        if m.get("role") is not None and not isinstance(m.get("role"), str):
+            return "role must be a string"
+        c = m.get("content")
+        if c is None or isinstance(c, str):
+            continue
+        if not isinstance(c, list):
+            return "content must be a string, list, or null"
+        for b in c:
+            err = _block_err(b)
+            if err:
+                return err
+    return None
+
+
+_LENS = {"chat": ("max_completion_tokens", "max_tokens"), "anthropic": ("max_tokens",),
+         "responses": ("max_output_tokens",)}
+
+
+def _max_tokens(body: Dict[str, Any], kind: str, default: int) -> int:
+    """First present (non-null) length field wins; 0/negative/non-int is a 400, not 'use default'."""
+    for f in _LENS[kind]:
+        if f in body and body[f] is not None:
+            v = _req_int(body[f], f)
+            if v < 1:
+                raise ValueError(f"{f} must be a positive integer")
+            return v
+    return default
+
+
+def _validate_body(body: Any, kind: str) -> Optional[str]:
+    """Single shared gate for all 3 generation APIs + count_tokens. kind in _LENS or 'count'."""
+    if not isinstance(body, dict):
+        return "request body must be a JSON object"
+    try:
+        t = body.get("temperature")
+        if t is not None and _req_number(t, "temperature") < 0:
+            return "temperature must be >= 0"
+        p = body.get("top_p")
+        if p is not None and not 0.0 <= _req_number(p, "top_p") <= 1.0:
+            return "top_p must be between 0 and 1"
+        if body.get("top_k") is not None and _req_int(body["top_k"], "top_k") < 0:
+            return "top_k must be >= 0"
+        if body.get("seed") not in (None, ""):
+            _req_int(body["seed"], "seed")
+        if kind in _LENS:
+            _max_tokens(body, kind, 1)  # validate only; handlers re-read via _max_tokens
+        elif kind == "count" and body.get("max_tokens") is not None:
+            _max_tokens(body, "anthropic", 1)  # count_tokens ignores length, but 0/garbage must not pass
+        for f in ("thinking_budget", "thinking_token_budget", "reasoning_budget_tokens"):
+            v = body.get(f)
+            if isinstance(v, float) and not math.isfinite(v):
+                return f"{f} must be finite"
+        for nest, key in (("reasoning", "max_tokens"), ("thinking", "budget_tokens")):
+            v = body.get(nest, {}).get(key) if isinstance(body.get(nest), dict) else None
+            if isinstance(v, float) and not math.isfinite(v):
+                return f"{nest}.{key} must be finite"
+    except ValueError as e:
+        return str(e)
+    if body.get("model") is not None and not isinstance(body["model"], str):
+        return "model must be a string"
+    if body.get("tools") is not None and not isinstance(body["tools"], list):
+        return "tools must be a list"
+    if kind == "chat":
+        so = body.get("stream_options")
+        if so is not None and not isinstance(so, dict):
+            return "stream_options must be an object"
+        return _msgs_err(body.get("messages"))
+    if kind in ("anthropic", "count"):
+        err = _msgs_err(body.get("messages") if body.get("messages") is not None else [],
+                        allow_empty=(kind == "count"))
+        if err:
+            return err
+        sys_v = body.get("system")
+        if sys_v is not None and not isinstance(sys_v, (str, list)):
+            return "system must be a string or list"
+        if isinstance(sys_v, list):
+            for b in sys_v:
+                err = _block_err(b)
+                if err:
+                    return err
+        return None
+    # responses
+    if body.get("instructions") is not None and not isinstance(body["instructions"], str):
+        return "instructions must be a string"
+    inp = body.get("input", "")
+    if inp is not None and not isinstance(inp, (str, list)):
+        return "`input` must be a string or list"
+    if isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, dict) and item.get("type") in (None, "message"):
+                c = item.get("content")
+                if isinstance(c, list):
+                    for b in c:
+                        err = _block_err(b)
+                        if err:
+                            return err
+                elif c is not None and not isinstance(c, str):
+                    return "content must be a string or list"
+    return None
 
 
 class ServerContext:
@@ -1047,7 +1197,9 @@ class ServerContext:
     ) -> Tuple[float, float, int, Optional[int]]:
         temp = body.get("temperature")
         if temp is not None:
-            temp_f = max(0.0, float(temp))
+            temp_f = _req_number(temp, "temperature")  # _validate_body already rejected <0; keep guard for direct callers
+            if temp_f < 0:
+                raise ValueError("temperature must be >= 0")
         elif self._temp_explicit:
             temp_f = self.default_temp
         elif getattr(self.worker, "sampling_enabled", False):
@@ -1056,11 +1208,21 @@ class ServerContext:
         else:
             temp_f = 0.0
         tp = body.get("top_p")
-        top_p_f = self.default_top_p if tp is None else max(0.0, min(1.0, float(tp)))
+        if tp is not None:
+            top_p_f = _req_number(tp, "top_p")
+            if not 0.0 <= top_p_f <= 1.0:
+                raise ValueError("top_p must be between 0 and 1")
+        else:
+            top_p_f = self.default_top_p
         tk = body.get("top_k")
-        top_k_i = self.default_top_k if tk is None else max(0, int(tk))
+        if tk is not None:
+            top_k_i = _req_int(tk, "top_k")
+            if top_k_i < 0:
+                raise ValueError("top_k must be >= 0")
+        else:
+            top_k_i = self.default_top_k
         sd = body.get("seed")
-        seed_i = int(sd) if (sd is not None and sd != "") else None
+        seed_i = _req_int(sd, "seed") if (sd is not None and sd != "") else None
         return temp_f, top_p_f, top_k_i, seed_i
 
     def extract_thinking_budget(
@@ -1739,6 +1901,18 @@ def make_handler(ctx: ServerContext):
                 self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
                 return
 
+            kind = ("count" if path in ("/v1/messages/count_tokens", "/messages/count_tokens")
+                    else "anthropic" if path in ("/v1/messages", "/messages")
+                    else "responses" if path in ("/v1/responses", "/responses") else "chat")
+            err = _validate_body(body, kind)
+            if err:
+                # Anthropic shape for its endpoints, OpenAI shape otherwise.
+                payload = ({"type": "error", "error": {"type": "invalid_request_error", "message": err}}
+                           if kind in ("anthropic", "count")
+                           else {"error": {"message": err, "type": "invalid_request_error"}})
+                self._send_json(400, payload)
+                return
+
             if path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
                 self._handle_anthropic_count_tokens(body)
                 return
@@ -1749,20 +1923,12 @@ def make_handler(ctx: ServerContext):
                 self._handle_openai_responses(body)
                 return
 
-            messages = body.get("messages")
-            if not isinstance(messages, list) or not messages:
-                self._send_json(400, {"error": {"message": "`messages` must be a non-empty list", "type": "invalid_request_error"}})
-                return
-
+            messages = body["messages"]  # shape already validated in do_POST
             model_name = body.get("model") or ctx.model_id
             tools = body.get("tools")
             stream = bool(body.get("stream", False))
             include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
-            max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or ctx.default_max_tokens
-            try:
-                max_tokens = max(1, int(max_tokens))
-            except Exception:
-                max_tokens = ctx.default_max_tokens
+            max_tokens = _max_tokens(body, "chat", ctx.default_max_tokens)
 
             raw_stops = body.get("stop")
             stop_strings: List[str] = []
@@ -1868,16 +2034,12 @@ def make_handler(ctx: ServerContext):
 
         def _handle_anthropic_messages(self, body: Dict[str, Any]) -> None:
             """Native Anthropic /v1/messages endpoint for official Claude Code (`claude`)."""
-            raw_msgs = body.get("messages")
-            if not isinstance(raw_msgs, list) or not raw_msgs:
-                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages must be a non-empty list"}})
-                return
-
-            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)  # shape validated in do_POST
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
-            max_tokens = max(1, int(body.get("max_tokens") or ctx.default_max_tokens))
+            max_tokens = _max_tokens(body, "anthropic", ctx.default_max_tokens)
+            max_tokens = min(max_tokens, max(1, ctx.max_seq))  # bound runaway lengths; handlers also clamp by context below
 
             try:
                 prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
@@ -2260,7 +2422,7 @@ def make_handler(ctx: ServerContext):
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
-            max_tokens = max(1, int(body.get("max_output_tokens") or ctx.default_max_tokens))
+            max_tokens = min(_max_tokens(body, "responses", ctx.default_max_tokens), max(1, ctx.max_seq))
             try:
                 prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, body)
             except Exception as e:
