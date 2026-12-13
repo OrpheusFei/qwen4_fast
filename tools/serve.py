@@ -10,6 +10,8 @@ Supports:
   - GET  /health
   - GET  /v1/telemetry (and /metrics.json)
   - GET  /v1/models
+  - GET  /api/v1/models (LM Studio metadata plus models[].qwen4_fast.reasoning)
+  - GET  /api/tags, /props, /v1/props, /version and POST /api/show (discovery only)
   - POST /v1/chat/completions (streaming SSE + non-streaming JSON)
   - POST /v1/messages (Anthropic Messages API, streaming + non-streaming)
   - POST /v1/responses (OpenAI Responses API, streaming + non-streaming)
@@ -53,6 +55,9 @@ TOK_THINK_START = 248068        # <think>
 TOK_THINK_END = 248069          # </think>
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
+REASONING_EFFORTS = ("off", "low", "high", "xhigh")
+LEGACY_MODEL_ID = "Qwen4-35B-A3B"  # pre-existing public alias, served alongside ctx.model_id when distinct
+SHOW_MAX_BODY_BYTES = 64 * 1024  # bound for POST /api/show JSON bodies
 CONTEXT_MARGIN_TOKENS = 16      # Same headroom below --max-seq as the request paths and the engine keep
 # Thinking budget (--thinking-budget): what a reply keeps for its answer / tool call when thinking is cut short.
 THINK_BUDGET_MIN_ANSWER_TOKENS = 2048
@@ -748,6 +753,7 @@ class ServerContext:
         self.default_max_tokens = default_max_tokens
         self.backend_desc = backend_desc
         self.max_seq = max_seq
+        self.vision_enabled = False
         self.track = track
         self.api_key = api_key
         self._temp_explicit = default_temp is not None
@@ -1367,6 +1373,8 @@ def is_loopback_ip(value: str) -> bool:
 
 
 def make_handler(ctx: ServerContext):
+    model_ids = tuple(dict.fromkeys((ctx.model_id, LEGACY_MODEL_ID)))
+
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1487,6 +1495,31 @@ def make_handler(ctx: ServerContext):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _handle_show(self) -> None:
+            if not self._check_auth():
+                return
+            try:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if clen < 0 or clen > SHOW_MAX_BODY_BYTES:
+                    raise ValueError("body too large")
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("body must be a JSON object")
+                name = body.get("model", body.get("name"))
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("expected a model name")
+            except (ValueError, RecursionError) as e:
+                self._send_json(400, {"error": f"Invalid request: {e}"})
+                return
+            name = name.strip()
+            if name not in model_ids and name.removesuffix(":latest") not in model_ids:
+                self._send_json(404, {"error": f"model '{name}' not found"})
+                return
+            self._send_json(200, {
+                "parameters": f"num_ctx {ctx.max_seq}",
+                "capabilities": ["completion", "tools", "thinking"] + (["vision"] if ctx.vision_enabled else []),
+            })
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
@@ -1528,27 +1561,42 @@ def make_handler(ctx: ServerContext):
                     return
                 self._send_json(200, ctx.get_telemetry())
                 return
-            if path in ("/v1/models", "/models"):
+            if path in ("/v1/models", "/models", "/api/v1/models", "/api/tags", "/props", "/v1/props", "/version"):
                 if not self._check_auth():
                     return
-                now = int(time.time())
-                self._send_json(200, {
-                    "object": "list",
-                    "data": [
-                        {
-                            "id": ctx.model_id,
-                            "object": "model",
-                            "created": now,
-                            "owned_by": "qwen4_fast",
-                        },
-                        {
-                            "id": "Qwen4-35B-A3B",
-                            "object": "model",
-                            "created": now,
-                            "owned_by": "qwen4_fast",
-                        },
-                    ],
-                })
+                if path in ("/v1/models", "/models"):
+                    now = int(time.time())
+                    self._send_json(200, {"object": "list", "data": [{
+                        "id": mid, "object": "model", "created": now, "owned_by": "qwen4_fast",
+                        "context_length": ctx.max_seq, "max_model_len": ctx.max_seq,
+                    } for mid in model_ids]})
+                elif path == "/api/v1/models":
+                    # Hermes reads the loaded instance's runtime window, not the training limit.
+                    caps = {"vision": ctx.vision_enabled, "trained_for_tool_use": True}
+                    if ctx.default_reasoning_effort != "xhigh":  # outside LM Studio's effort enum
+                        caps["reasoning"] = {
+                            "allowed_options": ["off", "low", "high"],
+                            "default": ctx.default_reasoning_effort,
+                        }
+                    self._send_json(200, {"models": [{
+                        "key": mid, "display_name": mid, "type": "llm",
+                        "loaded_instances": [{"id": ctx.model_id, "config": {"context_length": ctx.max_seq}}],
+                        "capabilities": caps,
+                        "qwen4_fast": {"reasoning": {
+                            "allowed_options": REASONING_EFFORTS,
+                            "default": ctx.default_reasoning_effort,
+                        }},
+                    } for mid in model_ids]})
+                elif path == "/api/tags":
+                    self._send_json(200, {"models": [{"name": mid, "model": mid} for mid in model_ids]})
+                elif path in ("/props", "/v1/props"):
+                    self._send_json(200, {
+                        "default_generation_settings": {"n_ctx": ctx.max_seq},
+                        "model_alias": ctx.model_id,
+                        "modalities": {"vision": ctx.vision_enabled},
+                    })
+                else:
+                    self._send_json(200, {"version": "qwen4_fast (unversioned)"})
                 return
             self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
 
@@ -1556,6 +1604,9 @@ def make_handler(ctx: ServerContext):
             path = self.path.split("?", 1)[0]
             if path in ("/v1/search", "/search"):
                 self._handle_search()
+                return
+            if path == "/api/show":
+                self._handle_show()
                 return
             if path not in (
                 "/v1/chat/completions", "/chat/completions",
@@ -2763,7 +2814,7 @@ def main() -> None:
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
-    ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
+    ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
     ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
     ap.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Served OpenAI model ID")
     ap.add_argument("--api-key", default=os.environ.get("QWEN4_API_KEY", ""), help="API key required for non-loopback binds (or set QWEN4_API_KEY)")
