@@ -34,8 +34,91 @@
 #include <charconv>
 #include <optional>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #define fseeko _fseeki64
 #define ftello _ftelli64
+struct WinMmapUVA {
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hMap  = nullptr;
+    void*  view  = nullptr;
+    size_t map_len = 0;
+    size_t view_delta = 0;
+    bool   registered = false;
+
+    WinMmapUVA() = default;
+    WinMmapUVA(const WinMmapUVA&) = delete;
+    WinMmapUVA& operator=(const WinMmapUVA&) = delete;
+    ~WinMmapUVA() { close(); }
+
+    const uint8_t* host_ptr() const {
+        return view ? (reinterpret_cast<const uint8_t*>(view) + view_delta) : nullptr;
+    }
+
+    void close() {
+        if (view) {
+            if (registered) {
+                cudaError_t rc = cudaHostUnregister(view);
+                if (rc != cudaSuccess && rc != cudaErrorCudartUnloading) {
+                    cudaGetLastError();
+                }
+                registered = false;
+            }
+            UnmapViewOfFile(view);
+            view = nullptr;
+        }
+        map_len = 0;
+        view_delta = 0;
+        if (hMap) {
+            CloseHandle(hMap);
+            hMap = nullptr;
+        }
+        if (hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hFile);
+            hFile = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    // Map [file_off, file_off + nbytes) read-only and pin for zero-copy GPU UVA access.
+    // Avoids consuming ~11.5 GiB of Windows pagefile commit charge under WDDM.
+    bool open_and_pin(const std::string& path, uint64_t file_off, uint64_t nbytes, const void** out_dev_ptr) {
+        close();
+        hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+        hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hMap) { close(); return false; }
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        uint64_t gran = (si.dwAllocationGranularity > 0) ? (uint64_t)si.dwAllocationGranularity : 65536ULL;
+        uint64_t aligned_off = (file_off / gran) * gran;
+        uint64_t delta = file_off - aligned_off;
+        map_len = (size_t)(delta + nbytes);
+        view_delta = (size_t)delta;
+        view = MapViewOfFile(hMap, FILE_MAP_READ, (DWORD)(aligned_off >> 32), (DWORD)(aligned_off & 0xFFFFFFFFULL), map_len);
+        if (!view) { close(); return false; }
+        cudaError_t rc = cudaHostRegister(view, map_len, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        if (rc != cudaSuccess) {
+            cudaGetLastError();
+            close();
+            return false;
+        }
+        registered = true;
+        void* dev_base = nullptr;
+        rc = cudaHostGetDevicePointer(&dev_base, view, 0);
+        if (rc != cudaSuccess) {
+            cudaGetLastError();
+            close();
+            return false;
+        }
+        *out_dev_ptr = reinterpret_cast<const uint8_t*>(dev_base) + delta;
+        return true;
+    }
+};
 #elif defined(__linux__)
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -366,6 +449,12 @@ struct Qwen4IQEngine {
     // Optional lookahead writes pageable memory while CUDA reads mapped staging.
     bool ple_prefetch = false;
     std::vector<uint8_t> ple_prefetch_stage;
+#ifdef _WIN32
+    WinMmapUVA win_ple_mmap;
+    WinMmapUVA win_embed_mmap;
+    WinMmapUVA win_df_pred_mmap;
+    WinMmapUVA win_df_succ_mmap;
+#endif
 
     // Global tensors
     GMat w_lm_head, w_out_hc_down, w_out_hc_up;
@@ -645,7 +734,7 @@ struct Qwen4IQEngine {
             return;
         }
 
-        if (!W.is_s8tc && B <= 8 && W.gtype != GGML_TYPE_BF16 && W.gtype != GGML_TYPE_F32) {
+        if (!W.is_s8tc && X_q8 != nullptr && B <= 8 && W.gtype != GGML_TYPE_BF16 && W.gtype != GGML_TYPE_F32) {
             if (allow_s8tc_drafter && B >= 2 && W.gtype == GGML_TYPE_Q4_0 && W.N >= 512 && W.K >= 512) {
                 int g = (W.N + 15) / 16;
                 if (out_f32) k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, true> <<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
@@ -916,18 +1005,41 @@ struct Qwen4IQEngine {
         }
         if (embed_in_uva) {
             const auto& e = mf.entry("embed_tokens");
-            CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped));
-            mf.read_tensor_host("embed_tokens", h_embed_uva);
-            void* dev_p = nullptr;
-            CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_embed_uva, 0));
-            d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_p);
-            printf("  embed_tokens (%.2f GiB) -> zero-copy UVA pinned RAM (saves VRAM!)\n", e.nbytes / 1073741824.0);
+#ifdef _WIN32
+            const void* dev_mapped = nullptr;
+            if (win_embed_mmap.open_and_pin(model_path, e.offset, e.nbytes, &dev_mapped)) {
+                d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_mapped);
+                printf("  embed_tokens (%.2f GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)\n", e.nbytes / 1073741824.0);
+            } else
+#endif
+            {
+                CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped));
+                mf.read_tensor_host("embed_tokens", h_embed_uva);
+                void* dev_p = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_embed_uva, 0));
+                d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_p);
+                printf("  embed_tokens (%.2f GiB) -> zero-copy UVA pinned RAM (saves VRAM!)\n", e.nbytes / 1073741824.0);
+            }
         } else {
             d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_ptrs["embed_tokens"]);
         }
 
+        auto is_supported_quant_dispatch = [](uint32_t t) -> bool {
+            switch (t) {
+                case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS:
+                case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_XXS:
+                case GGML_TYPE_IQ1_M: return true;
+                default: return false;
+            }
+        };
         auto get_mat = [&](const std::string& name) -> GMat {
             const auto& e = mf.entry(name);
+            if (e.ggml_type != GGML_TYPE_BF16 && e.ggml_type != GGML_TYPE_F32 && !is_supported_quant_dispatch(e.ggml_type)) {
+                fprintf(stderr, "ERROR: unsupported dense tensor '%s' ggml_type=%u\n", name.c_str(), e.ggml_type);
+                std::exit(1);
+            }
             GMat m;
             m.ptr = dev_ptrs.at(name);
             m.gtype = e.ggml_type;
@@ -939,6 +1051,11 @@ struct Qwen4IQEngine {
             return m;
         };
         auto get_f32 = [&](const std::string& name) -> const float* {
+            const auto& e = mf.entry(name);
+            if (e.ggml_type != GGML_TYPE_F32) {
+                fprintf(stderr, "ERROR: tensor '%s' must be GGML_TYPE_F32 (0), got ggml_type=%u\n", name.c_str(), e.ggml_type);
+                std::exit(1);
+            }
             return reinterpret_cast<const float*>(dev_ptrs.at(name));
         };
 
@@ -1058,14 +1175,27 @@ struct Qwen4IQEngine {
             // pred_cb + succ_cb in zero-copy UVA pinned RAM (0 MiB VRAM!)
             const auto& ep = df.entry("sel.pred_cb");
             const auto& es = df.entry("sel.succ_cb");
-            size_t cb_tot = align256(ep.nbytes) + align256(es.nbytes);
-            CUDA_CHECK(cudaHostAlloc(&h_df_cb_uva, cb_tot, cudaHostAllocMapped));
-            df.read_tensor_host("sel.pred_cb", h_df_cb_uva);
-            df.read_tensor_host("sel.succ_cb", h_df_cb_uva + align256(ep.nbytes));
-            void* dev_cb = nullptr;
-            CUDA_CHECK(cudaHostGetDevicePointer(&dev_cb, h_df_cb_uva, 0));
-            d_df_pred_cb = reinterpret_cast<const __nv_bfloat16*>(dev_cb);
-            d_df_succ_cb = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<uint8_t*>(dev_cb) + align256(ep.nbytes));
+#ifdef _WIN32
+            const void *dev_p_cb = nullptr, *dev_s_cb = nullptr;
+            if (win_df_pred_mmap.open_and_pin(dflash_path, ep.offset, ep.nbytes, &dev_p_cb) &&
+                win_df_succ_mmap.open_and_pin(dflash_path, es.offset, es.nbytes, &dev_s_cb)) {
+                d_df_pred_cb = reinterpret_cast<const __nv_bfloat16*>(dev_p_cb);
+                d_df_succ_cb = reinterpret_cast<const __nv_bfloat16*>(dev_s_cb);
+            } else {
+                win_df_pred_mmap.close();
+                win_df_succ_mmap.close();
+#else
+            {
+#endif
+                size_t cb_tot = align256(ep.nbytes) + align256(es.nbytes);
+                CUDA_CHECK(cudaHostAlloc(&h_df_cb_uva, cb_tot, cudaHostAllocMapped));
+                df.read_tensor_host("sel.pred_cb", h_df_cb_uva);
+                df.read_tensor_host("sel.succ_cb", h_df_cb_uva + align256(ep.nbytes));
+                void* dev_cb = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev_cb, h_df_cb_uva, 0));
+                d_df_pred_cb = reinterpret_cast<const __nv_bfloat16*>(dev_cb);
+                d_df_succ_cb = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<uint8_t*>(dev_cb) + align256(ep.nbytes));
+            }
 
             auto df_mat = [&](const std::string& name) -> GMat {
                 const auto& e = df.entry(name);
@@ -1202,25 +1332,35 @@ struct Qwen4IQEngine {
                         std::exit(1);
                     }
                 }
-                if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
-                    fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
-                    std::exit(1);
+#ifdef _WIN32
+                const void* dev_mapped = nullptr;
+                if (win_ple_mmap.open_and_pin(ple_gguf_path, pinfo.data_off, ple_bytes, &dev_mapped)) {
+                    d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_mapped);
+                    printf("Loaded PLE %s table (%.2f GiB) via zero-copy UVA mmap in %.2fs\n",
+                           ple_fmt_name(ple_fmt), ple_bytes / 1073741824.0, now_sec() - tp);
+                } else
+#endif
+                {
+                    if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
+                        fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
+                        std::exit(1);
+                    }
+                    FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
+                    fseeko(pf, (int64_t)pinfo.data_off, SEEK_SET);
+                    size_t done = 0;
+                    while (done < ple_bytes) {
+                        size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);
+                        size_t got = fread(h_ple_uva + done, 1, chunk, pf);
+                        if (got == 0) { fprintf(stderr, "Short PLE read\n"); std::exit(1); }
+                        done += got;
+                    }
+                    fclose(pf);
+                    void* dev_p = nullptr;
+                    CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
+                    d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);
+                    printf("Loaded PLE %s table (%.2f GiB) into zero-copy UVA RAM in %.2fs\n",
+                           ple_fmt_name(ple_fmt), ple_bytes / 1073741824.0, now_sec() - tp);
                 }
-                FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
-                fseeko(pf, (int64_t)pinfo.data_off, SEEK_SET);
-                size_t done = 0;
-                while (done < ple_bytes) {
-                    size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);
-                    size_t got = fread(h_ple_uva + done, 1, chunk, pf);
-                    if (got == 0) { fprintf(stderr, "Short PLE read\n"); std::exit(1); }
-                    done += got;
-                }
-                fclose(pf);
-                void* dev_p = nullptr;
-                CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
-                d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);
-                printf("Loaded PLE %s table (%.2f GiB) into zero-copy UVA RAM in %.2fs\n",
-                       ple_fmt_name(ple_fmt), ple_bytes / 1073741824.0, now_sec() - tp);
             } else {
                 fprintf(stderr, "ERROR: --ple-io must be ram|direct (got '%s')\n", ple_io.c_str());
                 std::exit(1);
@@ -1328,8 +1468,8 @@ struct Qwen4IQEngine {
         }
 
         double te = now_sec();
-        if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
-
+        // Allocate host-mapped UVA/hybrid expert buffer BEFORE the large VRAM expert slab so
+        // Windows WDDM does not starve GART/page-table mappings after VRAM reaches ~98%.
         if (want_hybrid) {
             // NUMA-interleaved pinned host allocation for ALL experts (4x higher RAM BW on multi-NUMA EPYC, 0 D2H on eviction!)
             if (alloc_numa_interleaved_mapped(&h_exp_all, all_exp_aligned_bytes)) {
@@ -1349,6 +1489,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_uva, 0));
             d_exp_uva_dev = reinterpret_cast<uint8_t*>(dp);
         }
+        if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
 
         // Seed initial EMA scores from profile for Adaptive VRAM Expert Cache
         uint32_t max_pc = 1;
@@ -1530,6 +1671,16 @@ struct Qwen4IQEngine {
         prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
+#ifdef _WIN32
+        {
+            size_t post_free = 0, post_total = 0;
+            if (cudaMemGetInfo(&post_free, &post_total) == cudaSuccess && post_free < (192ULL << 20)) {
+                printf("  [WDDM-WARN] Only %.2f GiB VRAM free after graph capture (reserve=%d MiB); Windows WDDM may silently page VRAM!\n"
+                       "              Consider increasing --vram-reserve-mb (e.g. %d).\n",
+                       post_free / 1073741824.0, vram_reserve_mb, vram_reserve_mb + 256);
+            }
+        }
+#endif
     }
 
     void allocate_states_and_scratch(bool enable_wy, bool use_phase_alias = false) {
@@ -2079,9 +2230,13 @@ struct Qwen4IQEngine {
             }
             decode_all(staged.data());
         } else {
+            const uint8_t* ple_host = h_ple_uva;
+#ifdef _WIN32
+            if (!ple_host) ple_host = win_ple_mmap.host_ptr();
+#endif
             std::vector<uint8_t> staged((size_t)rows.size() * ple_row_bytes);
             for (size_t i = 0; i < rows.size(); ++i)
-                memcpy(staged.data() + i * ple_row_bytes, h_ple_uva + (size_t)rows[i] * ple_row_bytes, ple_row_bytes);
+                memcpy(staged.data() + i * ple_row_bytes, ple_host + (size_t)rows[i] * ple_row_bytes, ple_row_bytes);
             decode_all(staged.data());
         }
 
@@ -3825,7 +3980,11 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
+#ifdef _WIN32
+    int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 768, force_vram = 0, df_vocab = 98304;
+#else
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
+#endif
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
     int pf_chunk_cli = 0;
     float cvec_scale = 1.0f, df_conf = -1.0f;
