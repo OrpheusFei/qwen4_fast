@@ -65,17 +65,31 @@ class BindValidationTests(unittest.TestCase):
 
 
 class RequestAuthTests(unittest.TestCase):
-    def status(self, address, key, headers=b""):
+    def response(self, address, key, request):
         ctx = SimpleNamespace(api_key=key, model_id="test-model")
         wire = io.BytesIO()
         handler_cls = serve.make_handler(ctx)
         handler = handler_cls.__new__(handler_cls)
         handler.client_address = (address, 12345)
-        handler.rfile = io.BytesIO(b"GET /v1/models HTTP/1.1\r\nHost: test\r\nConnection: close\r\n" + headers + b"\r\n")
+        handler.rfile = io.BytesIO(request)
         handler.wfile = wire
         with patch.object(handler, "log_message"):
-            handler.handle_one_request()
-        return int(wire.getvalue().split()[1])
+            handler.handle()
+        return wire.getvalue()
+
+    def status(self, address, key, headers=b""):
+        request = b"GET /v1/models HTTP/1.1\r\nHost: test\r\nConnection: close\r\n" + headers + b"\r\n"
+        return int(self.response(address, key, request).split()[1])
+
+    def test_rejected_post_does_not_parse_body_as_next_request(self):
+        body = b'{"name":"qwen4-35b-a3b"}'
+        for path, status in (("/api/show", 404), ("/v1/responses", 401)):
+            with self.subTest(path=path):
+                request = f"POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {len(body)}\r\n\r\n"
+                wire = self.response("192.0.2.34", "fake-key", request.encode() + body)
+                self.assertEqual(int(wire.split()[1]), status)
+                self.assertNotIn(b"Bad request syntax", wire)
+                self.assertIn(b"Connection: close\r\n", wire)
 
     def test_remote_rejects_empty_server_key_even_with_credentials(self):
         for key in ("", "  "):

@@ -1464,6 +1464,9 @@ def make_handler(ctx: ServerContext):
             try:
                 self.send_response(code)
                 self._send_cors()
+                # A rejected POST may leave an unread body on the connection.
+                if self.command == "POST" and code >= 400:
+                    self.send_header("Connection", "close")
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
