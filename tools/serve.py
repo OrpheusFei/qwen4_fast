@@ -2288,7 +2288,10 @@ def make_handler(ctx: ServerContext):
 
             if not stream:
                 in_think = starts_in_think; in_tool = False
-                content_ids: List[int] = []; tool_blocks: List[List[int]] = []; cur_tool: List[int] = []
+                # Ordered segments so non-stream output preserves the same
+                # text/tool interleaving the SSE path emits.
+                segments: List[Tuple[str, List[int]]] = []
+                cur_tool: List[int] = []
                 stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
                 ended = False
                 ctx.begin_request()
@@ -2304,37 +2307,52 @@ def make_handler(ctx: ServerContext):
                                 if tid in ctx.stop_ids: continue
                                 if in_tool:
                                     if tid == ctx.id_tc_end:
-                                        tool_blocks.append(list(cur_tool)); cur_tool.clear(); in_tool = False
+                                        segments.append(("tool", list(cur_tool))); cur_tool.clear(); in_tool = False
                                     else:
                                         cur_tool.append(tid)
                                     continue
                                 if tid == ctx.id_think_start: in_think = True; continue
                                 if tid == ctx.id_think_end and in_think: in_think = False; continue
                                 if tid == ctx.id_tc_start: in_tool = True; cur_tool.clear(); continue
-                                if not in_think: content_ids.append(tid)
+                                if not in_think:
+                                    if segments and segments[-1][0] == "text":
+                                        segments[-1][1].append(tid)
+                                    else:
+                                        segments.append(("text", [tid]))
                     except ValueError as e:
                         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                         return
                     except Exception as e:
                         self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
                         return
-                    if cur_tool: tool_blocks.append(cur_tool)
-                    out_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False).lstrip("\n")
-                    output_items: List[Dict[str, Any]] = []
-                    if out_text or not tool_blocks:
-                        output_items.append({
+                    if cur_tool:
+                        segments.append(("tool", list(cur_tool)))
+                    # Mirror SSE: one message item placed where first text
+                    # appeared; function calls keep their relative order.
+                    tool_items: List[Dict[str, Any]] = []
+                    text_parts: List[str] = []
+                    msg_index: Optional[int] = None
+                    for kind, seg_ids in segments:
+                        if kind == "text":
+                            if msg_index is None:
+                                msg_index = len(tool_items)
+                            text_parts.append(ctx.tokenizer.decode(seg_ids, skip_special_tokens=False))
+                        else:
+                            parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(seg_ids, skip_special_tokens=False), oa_tools)
+                            if parsed:
+                                tool_items.append({
+                                    "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
+                                    "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
+                                })
+                    out_text = "".join(text_parts).lstrip("\n")
+                    has_tools = bool(tool_items)
+                    output_items = list(tool_items)
+                    if msg_index is not None or not tool_items:
+                        msg_item = {
                             "id": msg_item_id, "type": "message", "role": "assistant", "status": "completed",
                             "content": [{"type": "output_text", "text": out_text, "annotations": []}],
-                        })
-                    has_tools = False
-                    for tb in tool_blocks:
-                        parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tb, skip_special_tokens=False), oa_tools)
-                        if parsed:
-                            has_tools = True
-                            output_items.append({
-                                "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
-                                "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
-                            })
+                        }
+                        output_items.insert(msg_index if msg_index is not None else 0, msg_item)
                     out_toks = stats.get("completion_tokens", 0)
                     finish_reason = "tool_calls" if has_tools else "completed"
                     ctx.end_request(in_toks, stats, finish_reason)
