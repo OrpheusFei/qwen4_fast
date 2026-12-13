@@ -173,6 +173,61 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(st, 200, resp)
         self.assertLessEqual(FakeWorker.calls[-1]["max_new"], self.ctx.max_seq)
 
+    def test_out_of_width_sampling_400(self):
+        bads = [{"temperature": 10**400}, {"temperature": -(10**400)},
+                {"temperature": 1e39}, {"temperature": 3.5e38},
+                {"temperature": (2 - 2**-23) * 2**127 + 2**104},  # next float above f32 max (2**104 = 1 ulp there)
+                {"top_k": 2**31}, {"top_k": 10**30}, {"top_k": float(2**31)},
+                {"seed": 2**64}, {"seed": -(2**63) - 1}, {"seed": 10**30}, {"seed": float(2**64)}]
+        for path in APIs:
+            for extra in bads:
+                b = base_body(path); b.update(extra)
+                with self.subTest(path=path, extra=extra):
+                    self.assert400(path, b)
+
+    def test_width_bounds_accepted(self):
+        ok = [(2**31 - 1, "top_k"), (0, "top_k"),
+              (-1, "seed"), (-(2**63), "seed"), (2**63, "seed"), (2**64 - 1, "seed"), (0, "seed")]
+        for val, field in ok:
+            b = base_body("/v1/chat/completions"); b[field] = val
+            st, resp, _ = post(self.ctx, "/v1/chat/completions", b)
+            self.assertEqual(st, 200, f"{field}={val} -> {st} {resp}")
+            self.assertEqual(FakeWorker.calls[-1][field], val)
+        for val in (3.4028234663852886e38, 1e38, 0, 1):
+            b = base_body("/v1/chat/completions"); b["temperature"] = val
+            st, resp, _ = post(self.ctx, "/v1/chat/completions", b)
+            self.assertEqual(st, 200, f"temperature={val} -> {st} {resp}")
+
+    def test_direct_extract_sampling_rejects_out_of_width(self):
+        for extra in ({"temperature": 10**400}, {"temperature": 1e39}, {"top_k": 2**31},
+                      {"seed": 2**64}, {"seed": -(2**63) - 1}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(ValueError):
+                    self.ctx.extract_sampling(extra)
+
+    def test_invalid_tool_entries_400(self):
+        bads = [[42], ["x"], [None], [[]], [{"function": 42}],
+                [{"type": "function", "function": {"name": 5}}],
+                [{"type": "function", "function": {"name": None}}]]
+        for path in APIs:
+            for tools in bads:
+                b = base_body(path); b["tools"] = tools
+                with self.subTest(path=path, tools=tools):
+                    self.assert400(path, b)
+        for tools in ([{"name": 5}], [{"name": {"a": 1}}]):
+            for path in ("/v1/messages", "/v1/messages/count_tokens"):
+                b = base_body(path); b["tools"] = tools
+                with self.subTest(path=path, tools=tools):
+                    self.assert400(path, b)
+
+    def test_valid_tool_shapes_preserved(self):
+        for path in APIs:
+            for tools in ([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}],
+                          [{"name": "f", "input_schema": {"type": "object", "properties": {}}}]):
+                b = base_body(path); b["tools"] = tools
+                st, resp, _ = post(self.ctx, path, b)
+                self.assertEqual(st, 200, f"{path} tools={tools} -> {st} {resp}")
+
     def test_valid_compat_preserved(self):
         for path in APIs:
             b = base_body(path)

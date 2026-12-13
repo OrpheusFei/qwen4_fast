@@ -464,7 +464,7 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
     prop_schemas: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for t in (tools or []):
         fn = t.get("function") if isinstance(t, dict) and "function" in t else t
-        if isinstance(fn, dict) and fn.get("name"):
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn.get("name"):
             params = fn.get("parameters") or {}
             props = params.get("properties") if isinstance(params, dict) else {}
             prop_schemas[fn["name"]] = props if isinstance(props, dict) else {}
@@ -898,19 +898,61 @@ class EngineWorker:
 
 
 def _req_number(v: Any, f: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ValueError(f"{f} must be a finite number")
-    return float(v)
+    try:
+        fv = float(v)
+    except (OverflowError, ValueError):  # e.g. huge int (10**400) overflows float()
+        raise ValueError(f"{f} must be a finite number") from None
+    if not math.isfinite(fv):
+        raise ValueError(f"{f} must be a finite number")
+    return fv
 
 
-def _req_int(v: Any, f: str) -> int:
+def _req_int(v: Any, f: str, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
     if isinstance(v, bool):
         raise ValueError(f"{f} must be an integer")
     if isinstance(v, int):
-        return v
-    if isinstance(v, float) and math.isfinite(v) and v.is_integer():
-        return int(v)
-    raise ValueError(f"{f} must be an integer")
+        iv = v
+    elif isinstance(v, float) and math.isfinite(v) and v.is_integer():
+        iv = int(v)
+    else:
+        raise ValueError(f"{f} must be an integer")
+    if (lo is not None and iv < lo) or (hi is not None and iv > hi):
+        raise ValueError(f"{f} must be between {lo} and {hi}")
+    return iv
+
+
+# GEN_S line is parsed in C++ as float/int32_t/uint64_t (engine.cu, engine_iq.cu);
+# values outside those widths fail extraction (-> ERR bad_request) or overflow.
+_F32_MAX = (2 - 2**-23) * 2**127
+_INT32_MAX = 2**31 - 1
+# uint64_t extraction wraps int64 negatives (-1 -> 2**64-1), so accept the union
+# of signed-64 negatives and unsigned-64 positives; reject beyond either.
+_SEED_RANGE = (-(2**63), 2**64 - 1)
+
+
+def _sampling_values(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate present sampling fields once; shared by _validate_body and extract_sampling."""
+    out: Dict[str, Any] = {}
+    t = body.get("temperature")
+    if t is not None:
+        fv = _req_number(t, "temperature")
+        if fv < 0 or fv > _F32_MAX:
+            raise ValueError("temperature must be between 0 and 3.4028234663852886e+38")
+        out["temperature"] = fv
+    p = body.get("top_p")
+    if p is not None:
+        fv = _req_number(p, "top_p")
+        if not 0.0 <= fv <= 1.0:
+            raise ValueError("top_p must be between 0 and 1")
+        out["top_p"] = fv
+    if body.get("top_k") is not None:
+        out["top_k"] = _req_int(body["top_k"], "top_k", 0, _INT32_MAX)
+    sd = body.get("seed")
+    if sd is not None and sd != "":
+        out["seed"] = _req_int(sd, "seed", *_SEED_RANGE)
+    return out
 
 
 def _block_err(block: Any) -> Optional[str]:
@@ -972,16 +1014,7 @@ def _validate_body(body: Any, kind: str) -> Optional[str]:
     if not isinstance(body, dict):
         return "request body must be a JSON object"
     try:
-        t = body.get("temperature")
-        if t is not None and _req_number(t, "temperature") < 0:
-            return "temperature must be >= 0"
-        p = body.get("top_p")
-        if p is not None and not 0.0 <= _req_number(p, "top_p") <= 1.0:
-            return "top_p must be between 0 and 1"
-        if body.get("top_k") is not None and _req_int(body["top_k"], "top_k") < 0:
-            return "top_k must be >= 0"
-        if body.get("seed") not in (None, ""):
-            _req_int(body["seed"], "seed")
+        _sampling_values(body)
         if kind in _LENS:
             _max_tokens(body, kind, 1)  # validate only; handlers re-read via _max_tokens
         elif kind == "count" and body.get("max_tokens") is not None:
@@ -998,8 +1031,19 @@ def _validate_body(body: Any, kind: str) -> Optional[str]:
         return str(e)
     if body.get("model") is not None and not isinstance(body["model"], str):
         return "model must be a string"
-    if body.get("tools") is not None and not isinstance(body["tools"], list):
-        return "tools must be a list"
+    if body.get("tools") is not None:
+        if not isinstance(body["tools"], list):
+            return "tools must be a list"
+        for tool in body["tools"]:
+            if not isinstance(tool, dict):
+                return "tools entries must be objects"
+            fn = tool.get("function")
+            if fn is not None and not isinstance(fn, dict):
+                return "tools entries must be objects"
+            if fn is not None and "name" in fn and not isinstance(fn.get("name"), str):
+                return "tool function name must be a string"
+            if kind in ("anthropic", "count") and "function" not in tool and "name" in tool and not isinstance(tool.get("name"), str):
+                return "tool function name must be a string"
     if kind == "chat":
         so = body.get("stream_options")
         if so is not None and not isinstance(so, dict):
@@ -1195,11 +1239,9 @@ class ServerContext:
         body: Dict[str, Any],
         starts_in_think: Optional[bool] = None,
     ) -> Tuple[float, float, int, Optional[int]]:
-        temp = body.get("temperature")
-        if temp is not None:
-            temp_f = _req_number(temp, "temperature")  # _validate_body already rejected <0; keep guard for direct callers
-            if temp_f < 0:
-                raise ValueError("temperature must be >= 0")
+        vals = _sampling_values(body)  # raises ValueError for direct callers bypassing _validate_body
+        if "temperature" in vals:
+            temp_f = vals["temperature"]
         elif self._temp_explicit:
             temp_f = self.default_temp
         elif getattr(self.worker, "sampling_enabled", False):
@@ -1207,23 +1249,9 @@ class ServerContext:
             temp_f = 0.7 if starts_in_think is False else 1.0
         else:
             temp_f = 0.0
-        tp = body.get("top_p")
-        if tp is not None:
-            top_p_f = _req_number(tp, "top_p")
-            if not 0.0 <= top_p_f <= 1.0:
-                raise ValueError("top_p must be between 0 and 1")
-        else:
-            top_p_f = self.default_top_p
-        tk = body.get("top_k")
-        if tk is not None:
-            top_k_i = _req_int(tk, "top_k")
-            if top_k_i < 0:
-                raise ValueError("top_k must be >= 0")
-        else:
-            top_k_i = self.default_top_k
-        sd = body.get("seed")
-        seed_i = _req_int(sd, "seed") if (sd is not None and sd != "") else None
-        return temp_f, top_p_f, top_k_i, seed_i
+        top_p_f = vals.get("top_p", self.default_top_p)
+        top_k_i = vals.get("top_k", self.default_top_k)
+        return temp_f, top_p_f, top_k_i, vals.get("seed")
 
     def extract_thinking_budget(
         self,
