@@ -1948,15 +1948,17 @@ def make_handler(ctx: ServerContext):
             output_items: List[Dict[str, Any]] = []
             acc_text = ""
             msg_started = False
+            msg_index = -1
             stats = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
             finish_reason = ""
 
             def ensure_msg_started():
-                nonlocal msg_started, alive
+                nonlocal msg_started, msg_index, alive
                 if not msg_started and alive:
                     msg_started = True
+                    msg_index = len(output_items)
                     alive = self._send_sse_event("response.output_item.added", {
-                        "type": "response.output_item.added", "output_index": 0,
+                        "type": "response.output_item.added", "output_index": msg_index,
                         "item": {"id": msg_item_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []},
                     })
 
@@ -1966,6 +1968,7 @@ def make_handler(ctx: ServerContext):
                     "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
                     "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
                 }
+                # msg occupies msg_index once started; fc indexes skip over it.
                 out_idx = len(output_items) + (1 if msg_started else 0)
                 output_items.append(fc_item)
                 if alive:
@@ -1998,7 +2001,7 @@ def make_handler(ctx: ServerContext):
                             rem = content_dec.flush()
                             if rem and alive:
                                 ensure_msg_started(); acc_text += rem
-                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": rem})
+                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
                             content_dec.reset(); in_tool = True; tool_ids.clear(); continue
                         if not in_think:
                             piece = content_dec.push(tid)
@@ -2007,7 +2010,7 @@ def make_handler(ctx: ServerContext):
                                 if piece: just_left_think = False
                             if piece and alive:
                                 ensure_msg_started(); acc_text += piece
-                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": piece})
+                                alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": piece})
 
                 if in_tool and tool_ids:
                     parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
@@ -2017,15 +2020,15 @@ def make_handler(ctx: ServerContext):
                 rem = content_dec.flush()
                 if rem and alive:
                     ensure_msg_started(); acc_text += rem
-                    alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": rem})
-                final_items: List[Dict[str, Any]] = []
+                    alive = self._send_sse_event("response.output_text.delta", {"type": "response.output_text.delta", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "delta": rem})
                 if msg_started:
                     msg_done = {"id": msg_item_id, "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": acc_text, "annotations": []}]}
-                    final_items.append(msg_done)
                     if alive:
-                        alive = self._send_sse_event("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_item_id, "output_index": 0, "content_index": 0, "text": acc_text})
-                        alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": msg_done})
-                final_items.extend(output_items)
+                        alive = self._send_sse_event("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_item_id, "output_index": msg_index, "content_index": 0, "text": acc_text})
+                        alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": msg_index, "item": msg_done})
+                final_items = list(output_items)
+                if msg_started:
+                    final_items.insert(msg_index, msg_done)
                 out_toks = stats.get("completion_tokens", 0)
                 finish_reason = "tool_calls" if output_items else "completed"
                 if alive:
@@ -2097,7 +2100,7 @@ def make_handler(ctx: ServerContext):
             content_dec = IncrementalDecoder(ctx.tokenizer)
             tool_ids: List[int] = []
             tool_calls_out: List[Dict[str, Any]] = []
-            emitted_content_so_far = ""
+            held_stop_tail = ""
             hit_stop_string = False
             hit_eos_token = False
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
@@ -2114,6 +2117,30 @@ def make_handler(ctx: ServerContext):
                     "model": model_name,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
+
+            def emit_content(piece: str, final: bool = False) -> None:
+                nonlocal held_stop_tail, hit_stop_string
+                if hit_stop_string:
+                    return
+                if stop_strings:
+                    piece = held_stop_tail + piece
+                    held_stop_tail = ""
+                    cut = min((pos for ss in stop_strings if (pos := piece.find(ss)) >= 0), default=None)
+                    if cut is not None:
+                        piece = piece[:cut]
+                        hit_stop_string = True
+                    elif not final:
+                        # Only a suffix matching a proper stop prefix can span batches.
+                        hold = 0
+                        for ss in stop_strings:
+                            for k in range(min(len(ss) - 1, len(piece)), hold, -1):
+                                if piece.endswith(ss[:k]):
+                                    hold = k
+                                    break
+                        if hold:
+                            held_stop_tail, piece = piece[-hold:], piece[:-hold]
+                if piece:
+                    emit_delta({"content": piece})
 
             ctx.begin_request()
             try:
@@ -2132,7 +2159,7 @@ def make_handler(ctx: ServerContext):
                     batch_content: List[int] = []
 
                     def flush_batches() -> None:
-                        nonlocal just_left_think, emitted_content_so_far, hit_stop_string
+                        nonlocal just_left_think
                         if batch_think:
                             piece = think_dec.push_many(batch_think)
                             batch_think.clear()
@@ -2146,25 +2173,14 @@ def make_handler(ctx: ServerContext):
                                 if piece:
                                     just_left_think = False
                             if piece:
-                                if stop_strings:
-                                    cand = emitted_content_so_far + piece
-                                    cut_at = None
-                                    for ss in stop_strings:
-                                        pos = cand.find(ss)
-                                        if pos != -1 and (cut_at is None or pos < cut_at):
-                                            cut_at = pos
-                                    if cut_at is not None:
-                                        safe_tail = cand[len(emitted_content_so_far):cut_at]
-                                        if safe_tail:
-                                            emit_delta({"content": safe_tail})
-                                        hit_stop_string = True
-                                        return
-                                    emitted_content_so_far = cand
-                                emit_delta({"content": piece})
+                                emit_content(piece)
 
                     for tid in payload:
+                        if hit_stop_string:
+                            continue
                         if tid in ctx.stop_ids:
                             flush_batches()
+                            emit_content(content_dec.flush(), final=True)
                             hit_eos_token = True
                             continue
                         if in_tool:
@@ -2190,6 +2206,7 @@ def make_handler(ctx: ServerContext):
 
                         if tid == ctx.id_think_start:
                             flush_batches()
+                            emit_content(content_dec.flush(), final=True)
                             in_think = True
                             continue
                         if tid == ctx.id_think_end and in_think:
@@ -2203,10 +2220,7 @@ def make_handler(ctx: ServerContext):
                             continue
                         if tid == ctx.id_tc_start:
                             flush_batches()
-                            rem = content_dec.flush()
-                            if rem:
-                                emit_delta({"content": rem})
-                            content_dec.reset()
+                            emit_content(content_dec.flush(), final=True)
                             in_tool = True
                             tool_ids.clear()
                             continue
@@ -2236,10 +2250,8 @@ def make_handler(ctx: ServerContext):
                                 "function": parsed["function"],
                             }]
                         })
-                elif not hit_stop_string:
-                    rem = content_dec.flush()
-                    if rem:
-                        emit_delta({"content": rem})
+                else:
+                    emit_content(content_dec.flush(), final=True)
 
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
