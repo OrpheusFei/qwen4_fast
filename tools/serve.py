@@ -2241,6 +2241,7 @@ def make_handler(ctx: ServerContext):
             tool_ids: List[int] = []
             has_tools = False
             hit_eos = False
+            consumed_toks = 0
             stats = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
             stop_reason = ""
 
@@ -2295,10 +2296,11 @@ def make_handler(ctx: ServerContext):
                         # Client is gone: stop decoding instead of burning the rest of max_tokens.
                         break
                     if stop_filter.matched is not None:
-                        continue
+                        break
                     for tid in payload:
                         if not alive or stop_filter.matched is not None:
                             break
+                        consumed_toks += 1
                         if tid in ctx.stop_ids:
                             hit_eos = True; continue
                         if in_tool:
@@ -2350,6 +2352,8 @@ def make_handler(ctx: ServerContext):
                             if piece and alive:
                                 ensure_block("text")
                                 alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": piece}})
+                    if stop_filter.matched is not None:
+                        break
                 if stop_filter.matched is None:
                     if in_think:
                         rem = think_dec.flush()
@@ -2366,8 +2370,9 @@ def make_handler(ctx: ServerContext):
                             ensure_block("text")
                             alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
                 close_block()
-                out_toks = stats.get("completion_tokens", 0)
+                out_toks = consumed_toks if stop_filter.matched is not None else stats.get("completion_tokens", 0)
                 if stop_filter.matched is not None:
+                    stats = {**stats, "completion_tokens": out_toks}
                     stop_reason = "stop_sequence"
                 elif has_tools:
                     stop_reason = "tool_use"

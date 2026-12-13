@@ -567,6 +567,33 @@ class TestWindowReserve(BudgetCase):
         self.assertEqual(r["choices"][0]["finish_reason"], "length")
 
 
+class TestAnthropicStreamStopSequence(unittest.TestCase):
+    """Stop match must stop consumption at once: no trailing billing, generator closed early."""
+
+    def test_breaks_outer_loop_and_bills_only_consumed(self) -> None:
+        text = "hi STOP trailing " + ("x" * 500)
+        # thinking 5 tokens + THINK_END, then text tokens, then STOP.
+        script = [ord("t")] * 5 + [THINK_END] + ids_of(text) + [STOP]
+
+        class Worker(FakeWorker):
+            def script(self, prompt_ids, max_new):  # type: ignore[override]
+                return list(script)
+
+        worker = Worker(burst=7)
+        srv = Server(serve, worker)
+        try:
+            r = read_anthropic_stream(srv.post("/v1/messages", anthropic_body(stream=True, stop_sequences=["STOP"])))
+        finally:
+            srv.close()
+        # Consumed = thinking(5)+THINK_END(1)+text up to and incl. token completing "STOP".
+        # text = "hi STOP..." -> ids: h i space S T O P  => 5+1+7 = 13
+        self.assertEqual(r["text"], "hi ")
+        self.assertEqual(r["stop"], "stop_sequence")
+        self.assertEqual(r["output_tokens"], 13)
+        self.assertGreaterEqual(worker.closed_early, 1)
+        self.assertFalse(worker.lock.locked())
+
+
 class TestCancel(unittest.TestCase):
     def test_dropping_the_reply_closes_the_generation_and_starts_no_other(self) -> None:
         worker = FakeWorker()
