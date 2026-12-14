@@ -3307,7 +3307,8 @@ struct Qwen4IQEngine {
     // ========================================================================
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
-    int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
+    int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
+                    const q4_sample::TokenTracker* tracker = nullptr) {
         int N = (int)ids.size();
         pf_last_reused = 0;
         pf_last_prefilled = 0;
@@ -3422,11 +3423,11 @@ struct Qwen4IQEngine {
         }
         pf_last_prefilled = (uint64_t)(N - start_pos);
         int64_t next_tok = 0;
-        if (enable_sampling && sample_cfg.temp > 0.0f && rng != nullptr) {
+        if (enable_sampling && sample_cfg.needs_topk() && rng != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), *rng);
+            next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, tracker), *rng);
         } else {
             CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -3444,11 +3445,14 @@ struct Qwen4IQEngine {
         const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
         bool stream_tokens = false
     ) {
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        const bool use_sampling = (enable_sampling && sample_cfg.needs_topk());
         std::mt19937_64 rng(sample_cfg.seed);
+        q4_sample::TokenTracker tracker;
+        if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         double t0 = now_sec();
-        int64_t tok = prefill(prompt_ids, &rng);
+        int64_t tok = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr);
         pf_sec = now_sec() - t0;
+        if (use_sampling) tracker.on_emit(tok);
 
         std::vector<int64_t> out;
         out.reserve(max_new);
@@ -3475,7 +3479,8 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
+                tracker.on_emit(tok);
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(&tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -3546,11 +3551,14 @@ struct Qwen4IQEngine {
         double& pf_sec, double& dec_sec, double& avg_accept,
         bool stream_tokens = false
     ) {
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        const bool use_sampling = (enable_sampling && sample_cfg.needs_topk());
         std::mt19937_64 rng(sample_cfg.seed);
+        q4_sample::TokenTracker tracker;
+        if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         double t0 = now_sec();
-        int64_t anchor = prefill(prompt_ids, &rng);
+        int64_t anchor = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr);
         pf_sec = now_sec() - t0;
+        if (use_sampling) tracker.on_emit(anchor);
 
         std::vector<int64_t> hist = prompt_ids;
         std::vector<int64_t> out;
@@ -3604,7 +3612,7 @@ struct Qwen4IQEngine {
         const float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
         const bool tree_adapt = (tree_active && eff_sp > 0.0f);
         if (tree_active && d_tree_temp != nullptr) {
-            float eff_tt = use_sampling ? tree_temp_sample : tree_temp;
+            float eff_tt = (sample_cfg.temp > 0.0f) ? tree_temp_sample : tree_temp;
             CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &eff_tt, sizeof(float), cudaMemcpyHostToDevice, stream));
         }
 
@@ -3803,9 +3811,11 @@ struct Qwen4IQEngine {
                         auto dist = q4_sample::build_sample_dist(
                             h_topk_v_pin + cur * q4_sample::SAMPLE_TOPK,
                             h_topk_i_pin + cur * q4_sample::SAMPLE_TOPK,
-                            sample_cfg
+                            sample_cfg,
+                            &tracker
                         );
                         pred = q4_sample::sample_from_dist(dist, rng);
+                        tracker.on_emit(pred);
                     } else {
                         pred = verify_ids[cur];
                     }
@@ -3828,9 +3838,11 @@ struct Qwen4IQEngine {
                         auto dist = q4_sample::build_sample_dist(
                             h_topk_v_pin + k * q4_sample::SAMPLE_TOPK,
                             h_topk_i_pin + k * q4_sample::SAMPLE_TOPK,
-                            sample_cfg
+                            sample_cfg,
+                            &tracker
                         );
                         int64_t pred = q4_sample::sample_from_dist(dist, rng);
+                        tracker.on_emit(pred);
                         emitted[k] = pred;
                         if (k + 1 < T && pred == draft_blk[k + 1]) n_acc++;
                         else break;
@@ -4168,10 +4180,14 @@ int main(int argc, char** argv) {
             pf_chunk_cli = (int)n;
         }
         else if (a == "--allow-sampling")  allow_sampling = true;
-        else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
-        else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
-        else if (a == "--top-k")           sample_cfg.top_k = std::stoi(next());
-        else if (a == "--seed")            sample_cfg.seed  = (uint64_t)std::stoull(next());
+        else if (a == "--temp")               { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
+        else if (a == "--top-p")              sample_cfg.top_p = std::stof(next());
+        else if (a == "--top-k")              sample_cfg.top_k = std::stoi(next());
+        else if (a == "--seed")               sample_cfg.seed  = (uint64_t)std::stoull(next());
+        else if (a == "--presence-penalty")   { sample_cfg.presence_penalty = std::stof(next()); if (sample_cfg.presence_penalty != 0.0f) allow_sampling = true; }
+        else if (a == "--frequency-penalty")  { sample_cfg.frequency_penalty = std::stof(next()); if (sample_cfg.frequency_penalty != 0.0f) allow_sampling = true; }
+        else if (a == "--repetition-penalty") { sample_cfg.repetition_penalty = std::stof(next()); if (sample_cfg.repetition_penalty != 1.0f) allow_sampling = true; }
+        else if (a == "--min-p")              sample_cfg.min_p = std::stof(next());
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
         else if (a == "--ids-list")        ids_list_str = next();
@@ -4248,12 +4264,12 @@ int main(int argc, char** argv) {
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
         if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
 #if defined(SIGUSR1)
-        // Advertise cancellation + delta_prompt IPC so tools/serve.py knows both are supported.
+        // Advertise cancellation + delta_prompt + sample_penalties IPC so tools/serve.py knows all are supported.
         std::signal(SIGUSR1, q4_on_cancel_signal);
-        printf("CAPS cancel_sigusr1 delta_prompt\n");
+        printf("CAPS cancel_sigusr1 delta_prompt sample_penalties\n");
         fflush(stdout);
 #else
-        printf("CAPS delta_prompt\n");
+        printf("CAPS delta_prompt sample_penalties\n");
         fflush(stdout);
 #endif
         printf("READY\n");
@@ -4305,10 +4321,12 @@ int main(int argc, char** argv) {
             size_t delta_plen = 0;
             uint32_t delta_crc = 0;
 
-            if (cmd == "GEN_S" || cmd == "GEN_DS") {
-                is_delta = (cmd == "GEN_DS");
+            if (cmd == "GEN_S" || cmd == "GEN_DS" || cmd == "GEN_SP" || cmd == "GEN_DSP") {
+                is_delta = (cmd == "GEN_DS" || cmd == "GEN_DSP");
+                const bool has_pen = (cmd == "GEN_SP" || cmd == "GEN_DSP");
                 auto mode_t = next_tok();
                 float r_temp = 0.0f, r_top_p = 1.0f;
+                float r_pres = 0.0f, r_freq = 0.0f, r_rep = 1.0f, r_minp = 0.0f;
                 int r_top_k = 0;
                 uint64_t r_seed = 42ULL;
                 if (mode_t.second == 0 || !parse_i32_tok(req_max_new) || !parse_f32_tok(r_temp) ||
@@ -4316,6 +4334,14 @@ int main(int argc, char** argv) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
+                }
+                if (has_pen) {
+                    if (!parse_f32_tok(r_pres) || !parse_f32_tok(r_freq) ||
+                        !parse_f32_tok(r_rep) || !parse_f32_tok(r_minp)) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
                 }
                 req_mode.assign(mode_t.first, mode_t.second);
                 auto stops_t = next_tok();
@@ -4331,10 +4357,14 @@ int main(int argc, char** argv) {
                     delta_plen = (size_t)plen_u;
                     delta_crc  = (uint32_t)crc_u;
                 }
-                eng.sample_cfg.temp  = r_temp;
-                eng.sample_cfg.top_p = r_top_p;
-                eng.sample_cfg.top_k = r_top_k;
-                eng.sample_cfg.seed  = r_seed;
+                eng.sample_cfg.temp               = r_temp;
+                eng.sample_cfg.top_p              = r_top_p;
+                eng.sample_cfg.top_k              = r_top_k;
+                eng.sample_cfg.seed               = r_seed;
+                eng.sample_cfg.presence_penalty   = r_pres;
+                eng.sample_cfg.frequency_penalty  = r_freq;
+                eng.sample_cfg.repetition_penalty = r_rep;
+                eng.sample_cfg.min_p              = r_minp;
             } else if (cmd == "GEN" || cmd == "GEN_D") {
                 is_delta = (cmd == "GEN_D");
                 auto mode_t = next_tok();

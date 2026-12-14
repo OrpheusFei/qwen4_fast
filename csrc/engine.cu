@@ -4162,8 +4162,10 @@ struct Qwen4Engine {
         std::vector<int64_t> hist;
         hist.reserve(prompt_ids.size() + max_new_tokens);
 
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        const bool use_sampling = (enable_sampling && sample_cfg.needs_topk());
         std::mt19937_64 rng(sample_cfg.seed);
+        q4_sample::TokenTracker tracker;
+        if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         const bool use_short_graph = (qsa_sparse && kv_mode != 0 && (int)prompt_ids.size() + max_new_tokens <= QSA_TOKEN_BUDGET + 3);
         auto pt0 = std::chrono::high_resolution_clock::now();
         int start_pos = 0;
@@ -4203,7 +4205,8 @@ struct Qwen4Engine {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
-                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
+                        tracker.on_emit(next_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4227,7 +4230,8 @@ struct Qwen4Engine {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         int off = (chunk - 1) * q4_sample::SAMPLE_TOPK;
-                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg), rng);
+                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg, &tracker), rng);
+                        tracker.on_emit(next_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4262,7 +4266,8 @@ struct Qwen4Engine {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
+                tracker.on_emit(next_tok);
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4297,8 +4302,10 @@ struct Qwen4Engine {
         std::vector<int64_t> hist;
         hist.reserve(prompt_ids.size() + max_new_tokens + 16);
 
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        const bool use_sampling = (enable_sampling && sample_cfg.needs_topk());
         std::mt19937_64 rng(sample_cfg.seed);
+        q4_sample::TokenTracker tracker;
+        if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         const bool use_short_graph = (qsa_sparse && kv_mode != 0 && (int)prompt_ids.size() + max_new_tokens <= QSA_TOKEN_BUDGET + 3);
         auto pt0 = std::chrono::high_resolution_clock::now();
         int start_pos = 0;
@@ -4353,7 +4360,8 @@ struct Qwen4Engine {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
-                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
+                        tracker.on_emit(anchor_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4379,7 +4387,8 @@ struct Qwen4Engine {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         int off = (chunk - 1) * q4_sample::SAMPLE_TOPK;
-                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg), rng);
+                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg, &tracker), rng);
+                        tracker.on_emit(anchor_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4425,7 +4434,7 @@ struct Qwen4Engine {
         uint64_t pending_path_packed = 0x0706050403020100ULL;
         const float eff_tree_temp = (tree_temp <= 0.0f)
             ? 0.0f
-            : (use_sampling
+            : ((sample_cfg.temp > 0.0f)
                 ? ((tree_temp_sample >= 0.0f) ? tree_temp_sample : std::max(tree_temp, sample_cfg.temp * 1.25f))
                 : tree_temp);
         // Wave 25: O(1) 4-gram hash ring for full-context (up to 1M) suffix matching & Lattice-DDTree grafting!
@@ -4569,9 +4578,11 @@ struct Qwen4Engine {
                     auto dist = q4_sample::build_sample_dist(
                         h_topk_v_pin + cur * q4_sample::SAMPLE_TOPK,
                         h_topk_i_pin + cur * q4_sample::SAMPLE_TOPK,
-                        sample_cfg
+                        sample_cfg,
+                        &tracker
                     );
                     target_tok = q4_sample::sample_from_dist(dist, rng);
+                    tracker.on_emit(target_tok);
                 } else {
                     target_tok = target_preds[cur];
                 }
@@ -5776,6 +5787,10 @@ int main(int argc, char** argv) {
         else if (a == "--top-p" && i + 1 < argc) sample_cfg.top_p = (float)atof(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) sample_cfg.top_k = atoi(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) sample_cfg.seed = (uint64_t)std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--presence-penalty" && i + 1 < argc)   { sample_cfg.presence_penalty = (float)atof(argv[++i]); if (sample_cfg.presence_penalty != 0.0f) allow_sampling = true; }
+        else if (a == "--frequency-penalty" && i + 1 < argc)  { sample_cfg.frequency_penalty = (float)atof(argv[++i]); if (sample_cfg.frequency_penalty != 0.0f) allow_sampling = true; }
+        else if (a == "--repetition-penalty" && i + 1 < argc) { sample_cfg.repetition_penalty = (float)atof(argv[++i]); if (sample_cfg.repetition_penalty != 1.0f) allow_sampling = true; }
+        else if (a == "--min-p" && i + 1 < argc) sample_cfg.min_p = (float)atof(argv[++i]);
         else if (a == "--prefix-cache-slots" && i + 1 < argc) prefix_cache_slots = atoi(argv[++i]);
         else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
     }
@@ -5875,12 +5890,12 @@ int main(int argc, char** argv) {
         const auto default_stops = eng.stop_ids;
         const auto default_sample = eng.sample_cfg;
 #if defined(SIGUSR1)
-        // Advertise cancellation + delta_prompt IPC so tools/serve.py knows both are supported.
+        // Advertise cancellation + delta_prompt + sample_penalties IPC so tools/serve.py knows all are supported.
         std::signal(SIGUSR1, q4_on_cancel_signal);
-        printf("CAPS cancel_sigusr1 delta_prompt\n");
+        printf("CAPS cancel_sigusr1 delta_prompt sample_penalties\n");
         fflush(stdout);
 #else
-        printf("CAPS delta_prompt\n");
+        printf("CAPS delta_prompt sample_penalties\n");
         fflush(stdout);
 #endif
         printf("READY\n");
@@ -5931,10 +5946,12 @@ int main(int argc, char** argv) {
             size_t delta_plen = 0;
             uint32_t delta_crc = 0;
 
-            if (cmd == "GEN_S" || cmd == "GEN_DS") {
-                is_delta = (cmd == "GEN_DS");
+            if (cmd == "GEN_S" || cmd == "GEN_DS" || cmd == "GEN_SP" || cmd == "GEN_DSP") {
+                is_delta = (cmd == "GEN_DS" || cmd == "GEN_DSP");
+                const bool has_pen = (cmd == "GEN_SP" || cmd == "GEN_DSP");
                 auto mode_t = next_tok();
                 float r_temp = 0.0f, r_top_p = 1.0f;
+                float r_pres = 0.0f, r_freq = 0.0f, r_rep = 1.0f, r_minp = 0.0f;
                 int r_top_k = 0;
                 uint64_t r_seed = 42ULL;
                 if (mode_t.second == 0 || !parse_i32_tok(req_max_new) || !parse_f32_tok(r_temp) ||
@@ -5942,6 +5959,14 @@ int main(int argc, char** argv) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
+                }
+                if (has_pen) {
+                    if (!parse_f32_tok(r_pres) || !parse_f32_tok(r_freq) ||
+                        !parse_f32_tok(r_rep) || !parse_f32_tok(r_minp)) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
                 }
                 req_mode.assign(mode_t.first, mode_t.second);
                 auto stops_t = next_tok();
@@ -5957,10 +5982,14 @@ int main(int argc, char** argv) {
                     delta_plen = (size_t)plen_u;
                     delta_crc  = (uint32_t)crc_u;
                 }
-                eng.sample_cfg.temp  = r_temp;
-                eng.sample_cfg.top_p = r_top_p;
-                eng.sample_cfg.top_k = r_top_k;
-                eng.sample_cfg.seed  = r_seed;
+                eng.sample_cfg.temp               = r_temp;
+                eng.sample_cfg.top_p              = r_top_p;
+                eng.sample_cfg.top_k              = r_top_k;
+                eng.sample_cfg.seed               = r_seed;
+                eng.sample_cfg.presence_penalty   = r_pres;
+                eng.sample_cfg.frequency_penalty  = r_freq;
+                eng.sample_cfg.repetition_penalty = r_rep;
+                eng.sample_cfg.min_p              = r_minp;
             } else if (cmd == "GEN" || cmd == "GEN_D") {
                 is_delta = (cmd == "GEN_D");
                 auto mode_t = next_tok();
