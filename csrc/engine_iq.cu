@@ -3303,7 +3303,12 @@ struct Qwen4IQEngine {
         // PR #8/#6 (opt-in): resume from the deepest checkpoint still resident in KV.
         // A hit also needs to restore the DFlash anchor and reset the tree state.
         int start_pos = 0;
-        int slot_idx = prefix_cache.find_best_slot(ids);
+        // Vision safety: a checkpoint is only reusable when the prompt has no pending
+        // vision groups. Pad token IDs are identical for different pixels, so a blue
+        // image could otherwise resume from a red image's checkpoint. Capture the flag
+        // BEFORE the pending groups are consumed and use it for both lookup and save.
+        const bool cache_ok = prefix_cache.enabled && pending_groups.empty();
+        int slot_idx = cache_ok ? prefix_cache.find_best_slot(ids) : -1;
         if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -3505,7 +3510,7 @@ struct Qwen4IQEngine {
                 dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
             }
             cur_pos = p + B;
-            if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
+            if (cache_ok && cur_pos == ckpt_target && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
