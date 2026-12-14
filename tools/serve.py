@@ -53,6 +53,7 @@ TOK_THINK_START = 248068        # <think>
 TOK_THINK_END = 248069          # </think>
 
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
+GEN_MAX_BODY_BYTES = 64 * 1024 * 1024  # bound for generation-path JSON bodies (images/video base64 included)
 CONTEXT_MARGIN_TOKENS = 16      # Same headroom below --max-seq as the request paths and the engine keep
 # Thinking budget (--thinking-budget): what a reply keeps for its answer / tool call when thinking is cut short.
 THINK_BUDGET_MIN_ANSWER_TOKENS = 2048
@@ -1464,6 +1465,11 @@ def make_handler(ctx: ServerContext):
             try:
                 self.send_response(code)
                 self._send_cors()
+                # A rejected request may leave an unread body on the
+                # connection (see do_POST / _bodyless_ok; the socket itself
+                # is closed via close_connection there).
+                if code >= 400:
+                    self.send_header("Connection", "close")
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -1472,7 +1478,54 @@ def make_handler(ctx: ServerContext):
                 # BrokenPipe / ConnectionReset / socket.timeout — the client is gone.
                 pass
 
+        def _content_length(self) -> Optional[int]:
+            """Single unambiguous Content-Length, else None. headers.get()
+            returns only the first value, so conflicting duplicates (or a
+            comma-joined list) would smuggle a second framing past us."""
+            raws = self.headers.get_all("Content-Length") or []
+            if not raws:
+                return 0
+            vals: List[str] = []
+            for raw in raws:
+                vals.extend(v.strip() for v in raw.split(","))
+            # ASCII decimal digits only: int() alone accepts signs and
+            # underscores, and empty comma members must not be ignored.
+            if any(not v or not all("0" <= c <= "9" for c in v) for v in vals):
+                return None
+            if len(set(vals)) > 1:
+                return None
+            try:
+                return int(vals[0])
+            except ValueError:
+                return None
+
+        def _framing_reject(self, message: str) -> bool:
+            """Reject (and close) a request whose body framing we do not
+            decode: any Transfer-Encoding, or an invalid/duplicate/
+            disagreeing Content-Length. Returns True when rejected."""
+            if self.headers.get_all("Transfer-Encoding") or self._content_length() is None:
+                self.close_connection = True
+                self._send_json(400, {"error": {"message": message, "type": "invalid_request_error"}})
+                return True
+            return False
+
+        def _bodyless_ok(self) -> bool:
+            """GET/OPTIONS carry no body here. Reject (and close) anything
+            that declares a body or uses an unsupported Transfer-Encoding, so
+            bytes left on the socket can never be reparsed as the next
+            request. A declared zero body keeps the connection."""
+            if self._framing_reject("Request bodies are not supported on this method"):
+                return False
+            if (self._content_length() or 0) != 0:
+                self.close_connection = True
+                self._send_json(400, {"error": {"message": "Request bodies are not supported on this method",
+                                                 "type": "invalid_request_error"}})
+                return False
+            return True
+
         def do_OPTIONS(self) -> None:
+            if not self._bodyless_ok():
+                return
             origin = (self.headers.get("Origin") or "").strip()
             if origin and not self._is_allowed_origin(origin):
                 self.send_response(403)
@@ -1485,6 +1538,8 @@ def make_handler(ctx: ServerContext):
             self.end_headers()
 
         def do_GET(self) -> None:
+            if not self._bodyless_ok():
+                return
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 ui_path = Path(__file__).resolve().parent / "chat_ui.html"
@@ -1562,11 +1617,22 @@ def make_handler(ctx: ServerContext):
             ):
                 self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
                 return
+            # Reject unsupported/ambiguous framing before auth and before any
+            # read: Transfer-Encoding is never decoded here, and disagreeing
+            # duplicate Content-Lengths cannot be trusted. The unread body
+            # must not be reparsed as the next request, so the socket closes
+            # (close_connection actually closes; Connection: close alone not).
+            if self._framing_reject("Invalid or unsupported request framing"):
+                return
             if not self._check_auth():
                 return
 
+            clen = self._content_length() or 0
+            if clen > GEN_MAX_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(413, {"error": {"message": "Request body too large", "type": "invalid_request_error"}})
+                return
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
                 raw_body = self.rfile.read(clen)
                 body = json.loads(raw_body.decode("utf-8"))
             except Exception as e:
@@ -1648,12 +1714,16 @@ def make_handler(ctx: ServerContext):
 
         def _handle_search(self) -> None:
             """POST /v1/search {"query": str, "max_results": int} -> {"query", "results": [{title,url,snippet}]}."""
+            if self._framing_reject("Invalid or unsupported request framing"):
+                return
             if not self._check_auth():
                 return
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
-                if clen < 0 or clen > 64 * 1024:
-                    raise ValueError("body too large")
+                clen = self._content_length() or 0
+                if clen > 64 * 1024:
+                    self.close_connection = True
+                    self._send_json(413, {"error": {"message": "Request body too large", "type": "invalid_request_error"}})
+                    return
                 body = json.loads(self.rfile.read(clen).decode("utf-8") or "{}")
                 if not isinstance(body, dict):
                     raise ValueError("body must be a JSON object")
