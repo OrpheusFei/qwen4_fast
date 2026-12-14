@@ -914,7 +914,7 @@ struct Qwen4IQEngine {
         bool embed_in_uva = force_embed_uva
                          || (eff_total_b < (20ULL << 30))
                          || (mf_total_bytes + (5120ULL << 20) > eff_total_b);
-        use_s8tc_packed   = (eff_total_b >= (7ULL << 30));
+        use_s8tc_packed   = (eff_total_b >= (5ULL << 30));
         if (eff_total_b >= (20ULL << 30))      max_verify_T = (req_max_seq <= 262144) ? 128 : 64;
         else if (eff_total_b >= (14ULL << 30)) max_verify_T = 16;
         else                                   max_verify_T = 8;
@@ -923,9 +923,10 @@ struct Qwen4IQEngine {
         if (eff_total_b >= (20ULL << 30))      pf_chunk = (req_max_seq <= 262144) ? 2048 : ((req_max_seq <= 524544) ? 1024 : 512);
         else if (eff_total_b >= (15ULL << 30)) pf_chunk = 2048;
         else if (eff_total_b >= (10ULL << 30)) pf_chunk = 4096;
-        else                                   pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
+        else if (eff_total_b >= (7ULL << 30))  pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
+        else                                   pf_chunk = 1024; // 6 GB GPU tier: frees extra scratch for VRAM expert cache!
         if (pf_chunk_override > 0) pf_chunk = pf_chunk_override;
-        bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (7ULL << 30));
+        bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (5ULL << 30));
 
         // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
         size_t dense_slab_bytes = 0, s8tc_slab_bytes = 0, max_pack_raw = 0;
@@ -1284,7 +1285,7 @@ struct Qwen4IQEngine {
                 }
             }
             if (ple_io == "direct") {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
                 std::string derr;
                 if (!ple_direct.open(ple_gguf_path, pinfo, derr)) {
                     fprintf(stderr, "ERROR: %s\n", derr.c_str());
@@ -1301,6 +1302,12 @@ struct Qwen4IQEngine {
                     std::exit(1);
                 }
                 ple_prefetch = prefetch_ple;
+#if defined(_WIN32)
+                printf("PLE %s table (%.2f GiB on disk) via Windows unpinned mmap: "
+                       "staging %.1f MiB/batch, 0.00 GiB pinned RAM (%.2fs)\n",
+                       ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0,
+                       ple_stage_rows * ple_row_bytes / 1048576.0, now_sec() - tp);
+#else
                 printf("PLE %s table (%.2f GiB on disk) via direct I/O (fd %d, alg %u B): "
                        "staging %.1f MiB/batch, page cache bypassed, table NOT resident in RAM (%.2fs)\n",
                        ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0, ple_direct.fd,
@@ -1308,8 +1315,9 @@ struct Qwen4IQEngine {
                 printf("PLE direct: row cache %zu rows (%.2f MiB data), prefetch %s\n",
                        ple_cache_rows, ple_cache_rows * ple_row_bytes / 1048576.0,
                        ple_prefetch ? "on" : "off");
+#endif
 #else
-                fprintf(stderr, "ERROR: --ple-io direct is only supported on Linux builds (O_DIRECT)\n");
+                fprintf(stderr, "ERROR: --ple-io direct is only supported on Linux and Windows builds\n");
                 std::exit(1);
 #endif
             } else if (ple_io == "ram") {
@@ -1380,11 +1388,13 @@ struct Qwen4IQEngine {
                 else kv_mode = 2;
             } else if (eff_total_b >= (10ULL << 30)) {
                 kv_mode = (max_seq <= 131072) ? 1 : 2;
-            } else {
+            } else if (eff_total_b >= (7ULL << 30)) {
                 kv_mode = (max_seq <= 32768) ? 1 : 2; // 8 GB GPU tier: INT8 up to 32K, INT4 above 32K
+            } else {
+                kv_mode = 2; // 6 GB GPU tier: INT4 KV preserves VRAM for hot experts!
             }
         }
-        allocate_states_and_scratch(!disable_wy && eff_total_b >= (7ULL << 30), eff_total_b < (20ULL << 30));
+        allocate_states_and_scratch(!disable_wy && eff_total_b >= (5ULL << 30), eff_total_b < (20ULL << 30));
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));

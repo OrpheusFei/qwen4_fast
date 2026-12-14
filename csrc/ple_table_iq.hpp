@@ -603,11 +603,91 @@ struct PleDirect {
 };
 
 
-#else  // !__linux__
+#elif defined(_WIN32)
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+// Windows unpinned NVMe-mmap reader for `--ple-io direct`:
+// Maps the PLE GGUF read-only via CreateFileMappingA / MapViewOfFile WITHOUT cudaHostRegister,
+// keeping pinned host RAM usage at 0 GiB (avoids WDDM GART / pinned-RAM OOM on 32 GiB Windows hosts
+// while leveraging the OS standby file cache for hot rows).
+struct PleDirect {
+    int            fd         = -1;
+    uint32_t       alg        = 4096;
+    uint64_t       rows_total = 0;
+    uint32_t       row_bytes  = 0;
+    HANDLE         h_file     = INVALID_HANDLE_VALUE;
+    HANDLE         h_map      = nullptr;
+    const uint8_t* map_base   = nullptr;
+    const uint8_t* tbl_base   = nullptr;
+    PleReadStats*  stats      = nullptr;
+
+    ~PleDirect() { close(); }
+
+    bool open(const std::string& p, const PleGgufInfo& info, std::string& err) {
+        close();
+        h_file = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h_file == INVALID_HANDLE_VALUE) {
+            err = "CreateFileA failed for PLE file: " + p;
+            return false;
+        }
+        h_map = CreateFileMappingA(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!h_map) {
+            close();
+            err = "CreateFileMappingA failed for PLE file: " + p;
+            return false;
+        }
+        map_base = reinterpret_cast<const uint8_t*>(MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0));
+        if (!map_base) {
+            close();
+            err = "MapViewOfFile failed for PLE file: " + p;
+            return false;
+        }
+        rows_total = info.rows;
+        row_bytes  = info.row_bytes;
+        tbl_base   = map_base + info.data_off;
+        return true;
+    }
+
+    bool set_row_cache(size_t, std::string&) { return true; }
+    size_t row_cache_rows() const { return 0; }
+
+    void close() {
+        if (map_base) { UnmapViewOfFile(map_base); map_base = nullptr; tbl_base = nullptr; }
+        if (h_map)    { CloseHandle(h_map); h_map = nullptr; }
+        if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
+    }
+
+    bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool count_stats = true) {
+        if (!tbl_base) { err = "PLE mmap not open"; return false; }
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t r = rows[i];
+            if (r < 0 || (uint64_t)r >= rows_total) {
+                err = "PLE row out of bounds";
+                return false;
+            }
+            memcpy(dst + i * row_bytes, tbl_base + (size_t)r * row_bytes, row_bytes);
+        }
+        if (count_stats && stats) {
+            stats->rows += n;
+            stats->bytes += n * row_bytes;
+        }
+        return true;
+    }
+};
+
+#else  // !__linux__ && !_WIN32
 
 struct PleDirect {
     bool open(const std::string&, const PleGgufInfo&, std::string& err) {
-        err = "PLE direct I/O requires Linux (O_DIRECT)";
+        err = "PLE direct I/O requires Linux (O_DIRECT) or Windows (unpinned MapViewOfFile)";
         return false;
     }
     bool set_row_cache(size_t, std::string&) { return false; }
@@ -617,6 +697,6 @@ struct PleDirect {
     bool read_rows(const int64_t*, size_t, uint8_t*, std::string& err, bool = true) { err = "direct I/O unavailable"; return false; }
 };
 
-#endif  // __linux__
+#endif  // __linux__ / _WIN32
 
 }  // namespace q4iq
