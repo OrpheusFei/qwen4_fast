@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import os
 import re
 import select
@@ -464,7 +465,7 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
     prop_schemas: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for t in (tools or []):
         fn = t.get("function") if isinstance(t, dict) and "function" in t else t
-        if isinstance(fn, dict) and fn.get("name"):
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn.get("name"):
             params = fn.get("parameters") or {}
             props = params.get("properties") if isinstance(params, dict) else {}
             prop_schemas[fn["name"]] = props if isinstance(props, dict) else {}
@@ -541,6 +542,172 @@ class IncrementalDecoder:
         text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
         self.ids.clear()
         return text
+
+
+class StopSequenceFilter:
+    """Hold back a trailing suffix that is a proper prefix of a stop sequence.
+
+    Feed decoded text pieces as they arrive; a stop sequence split across
+    pieces (or across speculative bursts) is still caught, text before it is
+    emitted, and neither the stop text nor anything after it is leaked.
+    `matched` records the stop sequence that fired (or None).
+    """
+
+    def __init__(self, stop_sequences: Iterable[str]):
+        self.stops = [s for s in stop_sequences if isinstance(s, str) and s]
+        self.held = ""
+        self.matched: Optional[str] = None
+
+    def feed(self, piece: str, final: bool = False) -> str:
+        if self.matched is not None:
+            return ""
+        if not self.stops:
+            return piece
+        text = self.held + piece
+        self.held = ""
+        best_pos, best = None, None
+        for ss in self.stops:
+            pos = text.find(ss)
+            if pos >= 0 and (best_pos is None or pos < best_pos):
+                best_pos, best = pos, ss
+        if best is not None:
+            self.matched = best
+            return text[:best_pos]
+        if final:
+            return text
+        hold = 0
+        for ss in self.stops:
+            for k in range(min(len(ss) - 1, len(text)), hold, -1):
+                if text.endswith(ss[:k]):
+                    hold = k
+                    break
+        if hold:
+            self.held, text = text[-hold:], text[:-hold]
+        return text
+
+    def flush(self) -> str:
+        return self.feed("", final=True)
+
+
+def _anthropic_system_text(sys_val: Any) -> str:
+    if isinstance(sys_val, str):
+        return sys_val
+    if isinstance(sys_val, list):
+        return "\n".join(str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def _anthropic_content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return str(content)
+
+
+def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+    """Shared Anthropic Messages -> (OpenAI messages, tools, fake OpenAI body).
+
+    Used by both /v1/messages and /v1/messages/count_tokens so their token
+    accounting (and reasoning settings) can never drift apart.
+    """
+    oa_msgs: List[Dict[str, Any]] = []
+    sys_val = body.get("system")
+    sys_txt = _anthropic_system_text(sys_val)
+    if sys_txt:
+        oa_msgs.append({"role": "system", "content": sys_txt})
+
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, str):
+            oa_msgs.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            oa_msgs.append({"role": role, "content": str(content)})
+            continue
+        text_parts: List[str] = []
+        tool_calls: List[Dict[str, Any]] = []
+        tool_results: List[Dict[str, Any]] = []
+        for blk in content:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "text":
+                text_parts.append(str(blk.get("text", "")))
+            elif btype == "tool_use":
+                tool_calls.append({
+                    "id": blk.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {
+                        "name": blk.get("name", ""),
+                        "arguments": json.dumps(blk.get("input", {}), ensure_ascii=False),
+                    },
+                })
+            elif btype == "tool_result":
+                tool_results.append({
+                    "role": "tool",
+                    "tool_call_id": blk.get("tool_use_id", ""),
+                    "content": _anthropic_content_text(blk.get("content", "")),
+                })
+            elif btype in ("thinking", "redacted_thinking"):
+                # Keep reasoning visible to the template instead of dropping it.
+                txt = blk.get("thinking") or blk.get("text") or ""
+                if txt:
+                    text_parts.append(str(txt))
+        if role == "assistant":
+            msg_obj: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
+            if tool_calls:
+                msg_obj["tool_calls"] = tool_calls
+            oa_msgs.append(msg_obj)
+        else:
+            for tr in tool_results:
+                oa_msgs.append(tr)
+            if text_parts:
+                oa_msgs.append({"role": role, "content": "\n".join(text_parts)})
+            elif not tool_results:
+                oa_msgs.append({"role": role, "content": ""})
+
+    oa_tools: Optional[List[Dict[str, Any]]] = None
+    if isinstance(body.get("tools"), list) and body["tools"]:
+        oa_tools = []
+        for t in body["tools"]:
+            if isinstance(t, dict) and t.get("name"):
+                oa_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                    },
+                })
+
+    fake_oa_body: Dict[str, Any] = {}
+    th = body.get("thinking")
+    if isinstance(th, dict) and th.get("type") == "disabled":
+        fake_oa_body["reasoning_effort"] = "off"
+    elif isinstance(th, dict) and th.get("type") == "enabled":
+        fake_oa_body["reasoning_effort"] = "high"
+    elif body.get("reasoning_effort"):
+        fake_oa_body["reasoning_effort"] = body["reasoning_effort"]
+    # Preserve other reasoning knobs so count_tokens encodes identically.
+    for key in ("thinking_budget", "thinking_token_budget", "reasoning_budget_tokens",
+                "chat_template_kwargs", "reasoning"):
+        if body.get(key) is not None:
+            fake_oa_body[key] = body[key]
+    if isinstance(th, dict) and th.get("budget_tokens") is not None:
+        fake_oa_body["thinking"] = th
+    return oa_msgs, oa_tools, fake_oa_body
+
+
+def _close_generator(gen: Any) -> None:
+    close = getattr(gen, "close", None)
+    if callable(close):
+        close()
 
 
 class EngineWorker:
@@ -623,14 +790,21 @@ class EngineWorker:
             return False
 
     def stop(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
             try:
-                assert self.proc.stdin is not None
-                self.proc.stdin.write("QUIT\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
+                assert proc.stdin is not None
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                proc.wait(timeout=5)
             except Exception:
-                self.proc.kill()
+                try:
+                    proc.kill()
+                finally:
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
         self.proc = None
 
     def stream_tokens(
@@ -722,6 +896,192 @@ class EngineWorker:
                         sys.stderr.write(
                             f"[serve] warning: engine took {drain_dt:.1f}s to stop after cancel\n"
                         )
+
+
+def _req_number(v: Any, f: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"{f} must be a finite number")
+    try:
+        fv = float(v)
+    except (OverflowError, ValueError):  # e.g. huge int (10**400) overflows float()
+        raise ValueError(f"{f} must be a finite number") from None
+    if not math.isfinite(fv):
+        raise ValueError(f"{f} must be a finite number")
+    return fv
+
+
+def _req_int(v: Any, f: str, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
+    if isinstance(v, bool):
+        raise ValueError(f"{f} must be an integer")
+    if isinstance(v, int):
+        iv = v
+    elif isinstance(v, float) and math.isfinite(v) and v.is_integer():
+        iv = int(v)
+    else:
+        raise ValueError(f"{f} must be an integer")
+    if (lo is not None and iv < lo) or (hi is not None and iv > hi):
+        raise ValueError(f"{f} must be between {lo} and {hi}")
+    return iv
+
+
+# GEN_S line is parsed in C++ as float/int32_t/uint64_t (engine.cu, engine_iq.cu);
+# values outside those widths fail extraction (-> ERR bad_request) or overflow.
+_F32_MAX = (2 - 2**-23) * 2**127
+_INT32_MAX = 2**31 - 1
+# uint64_t extraction wraps int64 negatives (-1 -> 2**64-1), so accept the union
+# of signed-64 negatives and unsigned-64 positives; reject beyond either.
+_SEED_RANGE = (-(2**63), 2**64 - 1)
+
+
+def _sampling_values(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate present sampling fields once; shared by _validate_body and extract_sampling."""
+    out: Dict[str, Any] = {}
+    t = body.get("temperature")
+    if t is not None:
+        fv = _req_number(t, "temperature")
+        if fv < 0 or fv > _F32_MAX:
+            raise ValueError("temperature must be between 0 and 3.4028234663852886e+38")
+        out["temperature"] = fv
+    p = body.get("top_p")
+    if p is not None:
+        fv = _req_number(p, "top_p")
+        if not 0.0 <= fv <= 1.0:
+            raise ValueError("top_p must be between 0 and 1")
+        out["top_p"] = fv
+    if body.get("top_k") is not None:
+        out["top_k"] = _req_int(body["top_k"], "top_k", 0, _INT32_MAX)
+    sd = body.get("seed")
+    if sd is not None and sd != "":
+        out["seed"] = _req_int(sd, "seed", *_SEED_RANGE)
+    return out
+
+
+def _block_err(block: Any) -> Optional[str]:
+    if isinstance(block, str):
+        return None
+    if not isinstance(block, dict):
+        return "content blocks must be strings or objects"
+    text = block.get("text")
+    if ("text" in block and text is not None and not isinstance(text, str)) \
+            or (block.get("type") in ("text", "input_text", "output_text") and text is None):
+        return "text must be a string"
+    if isinstance(block.get("content"), list):
+        for sub in block["content"]:
+            err = _block_err(sub)
+            if err:
+                return err
+    return None
+
+
+def _msgs_err(messages: Any, *, allow_empty: bool = False) -> Optional[str]:
+    if not isinstance(messages, list):
+        return "messages must be a list"
+    if not allow_empty and not messages:
+        return "messages must be a non-empty list"
+    for m in messages:
+        if not isinstance(m, dict):
+            return "message must be an object"
+        if m.get("role") is not None and not isinstance(m.get("role"), str):
+            return "role must be a string"
+        c = m.get("content")
+        if c is None or isinstance(c, str):
+            continue
+        if not isinstance(c, list):
+            return "content must be a string, list, or null"
+        for b in c:
+            err = _block_err(b)
+            if err:
+                return err
+    return None
+
+
+_LENS = {"chat": ("max_completion_tokens", "max_tokens"), "anthropic": ("max_tokens",),
+         "responses": ("max_output_tokens",)}
+
+
+def _max_tokens(body: Dict[str, Any], kind: str, default: int) -> int:
+    """First present (non-null) length field wins; 0/negative/non-int is a 400, not 'use default'."""
+    for f in _LENS[kind]:
+        if f in body and body[f] is not None:
+            v = _req_int(body[f], f)
+            if v < 1:
+                raise ValueError(f"{f} must be a positive integer")
+            return v
+    return default
+
+
+def _validate_body(body: Any, kind: str) -> Optional[str]:
+    """Single shared gate for all 3 generation APIs + count_tokens. kind in _LENS or 'count'."""
+    if not isinstance(body, dict):
+        return "request body must be a JSON object"
+    try:
+        _sampling_values(body)
+        if kind in _LENS:
+            _max_tokens(body, kind, 1)  # validate only; handlers re-read via _max_tokens
+        elif kind == "count" and body.get("max_tokens") is not None:
+            _max_tokens(body, "anthropic", 1)  # count_tokens ignores length, but 0/garbage must not pass
+        for f in ("thinking_budget", "thinking_token_budget", "reasoning_budget_tokens"):
+            v = body.get(f)
+            if isinstance(v, float) and not math.isfinite(v):
+                return f"{f} must be finite"
+        for nest, key in (("reasoning", "max_tokens"), ("thinking", "budget_tokens")):
+            v = body.get(nest, {}).get(key) if isinstance(body.get(nest), dict) else None
+            if isinstance(v, float) and not math.isfinite(v):
+                return f"{nest}.{key} must be finite"
+    except ValueError as e:
+        return str(e)
+    if body.get("model") is not None and not isinstance(body["model"], str):
+        return "model must be a string"
+    if body.get("tools") is not None:
+        if not isinstance(body["tools"], list):
+            return "tools must be a list"
+        for tool in body["tools"]:
+            if not isinstance(tool, dict):
+                return "tools entries must be objects"
+            fn = tool.get("function")
+            if fn is not None and not isinstance(fn, dict):
+                return "tools entries must be objects"
+            if fn is not None and "name" in fn and not isinstance(fn.get("name"), str):
+                return "tool function name must be a string"
+            if kind in ("anthropic", "count") and "function" not in tool and "name" in tool and not isinstance(tool.get("name"), str):
+                return "tool function name must be a string"
+    if kind == "chat":
+        so = body.get("stream_options")
+        if so is not None and not isinstance(so, dict):
+            return "stream_options must be an object"
+        return _msgs_err(body.get("messages"))
+    if kind in ("anthropic", "count"):
+        err = _msgs_err(body.get("messages") if body.get("messages") is not None else [],
+                        allow_empty=(kind == "count"))
+        if err:
+            return err
+        sys_v = body.get("system")
+        if sys_v is not None and not isinstance(sys_v, (str, list)):
+            return "system must be a string or list"
+        if isinstance(sys_v, list):
+            for b in sys_v:
+                err = _block_err(b)
+                if err:
+                    return err
+        return None
+    # responses
+    if body.get("instructions") is not None and not isinstance(body["instructions"], str):
+        return "instructions must be a string"
+    inp = body.get("input", "")
+    if inp is not None and not isinstance(inp, (str, list)):
+        return "`input` must be a string or list"
+    if isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, dict) and item.get("type") in (None, "message"):
+                c = item.get("content")
+                if isinstance(c, list):
+                    for b in c:
+                        err = _block_err(b)
+                        if err:
+                            return err
+                elif c is not None and not isinstance(c, str):
+                    return "content must be a string or list"
+    return None
 
 
 class ServerContext:
@@ -880,9 +1240,9 @@ class ServerContext:
         body: Dict[str, Any],
         starts_in_think: Optional[bool] = None,
     ) -> Tuple[float, float, int, Optional[int]]:
-        temp = body.get("temperature")
-        if temp is not None:
-            temp_f = max(0.0, float(temp))
+        vals = _sampling_values(body)  # raises ValueError for direct callers bypassing _validate_body
+        if "temperature" in vals:
+            temp_f = vals["temperature"]
         elif self._temp_explicit:
             temp_f = self.default_temp
         elif getattr(self.worker, "sampling_enabled", False):
@@ -890,13 +1250,9 @@ class ServerContext:
             temp_f = 0.7 if starts_in_think is False else 1.0
         else:
             temp_f = 0.0
-        tp = body.get("top_p")
-        top_p_f = self.default_top_p if tp is None else max(0.0, min(1.0, float(tp)))
-        tk = body.get("top_k")
-        top_k_i = self.default_top_k if tk is None else max(0, int(tk))
-        sd = body.get("seed")
-        seed_i = int(sd) if (sd is not None and sd != "") else None
-        return temp_f, top_p_f, top_k_i, seed_i
+        top_p_f = vals.get("top_p", self.default_top_p)
+        top_k_i = vals.get("top_k", self.default_top_k)
+        return temp_f, top_p_f, top_k_i, vals.get("seed")
 
     def extract_thinking_budget(
         self,
@@ -1647,6 +2003,18 @@ def make_handler(ctx: ServerContext):
                 self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
                 return
 
+            kind = ("count" if path in ("/v1/messages/count_tokens", "/messages/count_tokens")
+                    else "anthropic" if path in ("/v1/messages", "/messages")
+                    else "responses" if path in ("/v1/responses", "/responses") else "chat")
+            err = _validate_body(body, kind)
+            if err:
+                # Anthropic shape for its endpoints, OpenAI shape otherwise.
+                payload = ({"type": "error", "error": {"type": "invalid_request_error", "message": err}}
+                           if kind in ("anthropic", "count")
+                           else {"error": {"message": err, "type": "invalid_request_error"}})
+                self._send_json(400, payload)
+                return
+
             if path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
                 self._handle_anthropic_count_tokens(body)
                 return
@@ -1657,20 +2025,12 @@ def make_handler(ctx: ServerContext):
                 self._handle_openai_responses(body)
                 return
 
-            messages = body.get("messages")
-            if not isinstance(messages, list) or not messages:
-                self._send_json(400, {"error": {"message": "`messages` must be a non-empty list", "type": "invalid_request_error"}})
-                return
-
+            messages = body["messages"]  # shape already validated in do_POST
             model_name = body.get("model") or ctx.model_id
             tools = body.get("tools")
             stream = bool(body.get("stream", False))
             include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
-            max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or ctx.default_max_tokens
-            try:
-                max_tokens = max(1, int(max_tokens))
-            except Exception:
-                max_tokens = ctx.default_max_tokens
+            max_tokens = _max_tokens(body, "chat", ctx.default_max_tokens)
 
             raw_stops = body.get("stop")
             stop_strings: List[str] = []
@@ -1767,27 +2127,12 @@ def make_handler(ctx: ServerContext):
 
         def _handle_anthropic_count_tokens(self, body: Dict[str, Any]) -> None:
             """Native Anthropic POST /v1/messages/count_tokens for Claude Code."""
-            raw_msgs = body.get("messages") or []
-            oa_msgs: List[Dict[str, Any]] = []
-            sys_val = body.get("system")
-            if isinstance(sys_val, str) and sys_val:
-                oa_msgs.append({"role": "system", "content": sys_val})
-            elif isinstance(sys_val, list):
-                st = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
-                if st:
-                    oa_msgs.append({"role": "system", "content": st})
-            for m in raw_msgs:
-                if not isinstance(m, dict):
-                    continue
-                c = m.get("content", "")
-                if isinstance(c, list):
-                    c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
-                oa_msgs.append({"role": m.get("role", "user"), "content": str(c)})
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)
             if not oa_msgs:
                 self._send_json(200, {"input_tokens": 0})
                 return
             try:
-                ids, _ = ctx.encode_chat(oa_msgs, None, {})
+                ids, _ = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
                 self._send_json(200, {"input_tokens": len(ids)})
             except Exception:
                 approx = sum(len(str(m.get("content", ""))) for m in oa_msgs) // 4
@@ -1795,93 +2140,17 @@ def make_handler(ctx: ServerContext):
 
         def _handle_anthropic_messages(self, body: Dict[str, Any]) -> None:
             """Native Anthropic /v1/messages endpoint for official Claude Code (`claude`)."""
-            raw_msgs = body.get("messages")
-            if not isinstance(raw_msgs, list) or not raw_msgs:
-                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages must be a non-empty list"}})
+            stop_seqs = body.get("stop_sequences", [])
+            if not isinstance(stop_seqs, list) or any(not isinstance(s, str) or not s for s in stop_seqs):
+                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stop_sequences must be a list of non-empty strings"}})
                 return
 
-            oa_msgs: List[Dict[str, Any]] = []
-            sys_val = body.get("system")
-            if isinstance(sys_val, str) and sys_val:
-                oa_msgs.append({"role": "system", "content": sys_val})
-            elif isinstance(sys_val, list):
-                sys_txt = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
-                if sys_txt:
-                    oa_msgs.append({"role": "system", "content": sys_txt})
-
-            for m in raw_msgs:
-                role = m.get("role", "user")
-                content = m.get("content", "")
-                if isinstance(content, str):
-                    oa_msgs.append({"role": role, "content": content})
-                    continue
-                if not isinstance(content, list):
-                    oa_msgs.append({"role": role, "content": str(content)})
-                    continue
-                text_parts: List[str] = []
-                tool_calls: List[Dict[str, Any]] = []
-                tool_results: List[Dict[str, Any]] = []
-                for blk in content:
-                    if not isinstance(blk, dict):
-                        continue
-                    btype = blk.get("type")
-                    if btype == "text":
-                        text_parts.append(blk.get("text", ""))
-                    elif btype == "tool_use":
-                        tool_calls.append({
-                            "id": blk.get("id") or f"call_{uuid.uuid4().hex[:12]}",
-                            "type": "function",
-                            "function": {
-                                "name": blk.get("name", ""),
-                                "arguments": json.dumps(blk.get("input", {}), ensure_ascii=False),
-                            },
-                        })
-                    elif btype == "tool_result":
-                        rc = blk.get("content", "")
-                        if isinstance(rc, list):
-                            rc = "\n".join(x.get("text", "") for x in rc if isinstance(x, dict) and x.get("type") == "text")
-                        tool_results.append({
-                            "role": "tool",
-                            "tool_call_id": blk.get("tool_use_id", ""),
-                            "content": str(rc),
-                        })
-                if role == "assistant":
-                    msg_obj: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
-                    if tool_calls:
-                        msg_obj["tool_calls"] = tool_calls
-                    oa_msgs.append(msg_obj)
-                else:
-                    for tr in tool_results:
-                        oa_msgs.append(tr)
-                    if text_parts:
-                        oa_msgs.append({"role": "user", "content": "\n".join(text_parts)})
-
-            oa_tools: Optional[List[Dict[str, Any]]] = None
-            if isinstance(body.get("tools"), list) and body["tools"]:
-                oa_tools = []
-                for t in body["tools"]:
-                    if isinstance(t, dict) and t.get("name"):
-                        oa_tools.append({
-                            "type": "function",
-                            "function": {
-                                "name": t["name"],
-                                "description": t.get("description", ""),
-                                "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
-                            },
-                        })
-
-            fake_oa_body: Dict[str, Any] = {}
-            th = body.get("thinking")
-            if isinstance(th, dict) and th.get("type") == "disabled":
-                fake_oa_body["reasoning_effort"] = "off"
-            elif isinstance(th, dict) and th.get("type") == "enabled":
-                fake_oa_body["reasoning_effort"] = "high"
-            elif body.get("reasoning_effort"):
-                fake_oa_body["reasoning_effort"] = body["reasoning_effort"]
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)  # shape validated in do_POST via _validate_body
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
-            max_tokens = max(1, int(body.get("max_tokens") or ctx.default_max_tokens))
+            max_tokens = _max_tokens(body, "anthropic", ctx.default_max_tokens)
+            max_tokens = min(max_tokens, max(1, ctx.max_seq))  # bound runaway lengths; handlers also clamp by context below
 
             try:
                 prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
@@ -1906,28 +2175,36 @@ def make_handler(ctx: ServerContext):
             think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
 
+            stop_filter_sync = StopSequenceFilter(stop_seqs)
             if not stream:
                 in_think = starts_in_think
                 in_tool = False
-                think_ids: List[int] = []
-                content_ids: List[int] = []
+                think_parts: List[str] = []
+                txt_parts: List[str] = []
                 tool_blocks: List[List[int]] = []
                 cur_tool: List[int] = []
                 hit_eos = False
+                consumed = 0
                 stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
                 stop_reason = ""
                 ended = False
+                just_left_think = False
+                think_dec = IncrementalDecoder(ctx.tokenizer)
+                content_dec = IncrementalDecoder(ctx.tokenizer)
                 ctx.begin_request()
+                gen = None
                 try:
                     try:
-                        for ev_type, payload in ctx.stream_reply(
+                        gen = ctx.stream_reply(
                             prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                        ):
+                        )
+                        for ev_type, payload in gen:
                             if ev_type == "done":
                                 stats = payload
                                 break
                             for tid in payload:
+                                consumed += 1
                                 if tid in ctx.stop_ids:
                                     hit_eos = True
                                     continue
@@ -1938,24 +2215,69 @@ def make_handler(ctx: ServerContext):
                                         cur_tool.append(tid)
                                     continue
                                 if tid == ctx.id_think_start:
+                                    if not in_think:
+                                        rem = stop_filter_sync.feed(content_dec.flush(), final=True)
+                                        if rem:
+                                            txt_parts.append(rem)
+                                        content_dec.reset()
+                                        if stop_filter_sync.matched is not None:
+                                            break
                                     in_think = True; continue
                                 if tid == ctx.id_think_end and in_think:
-                                    in_think = False; continue
+                                    rem = think_dec.flush()
+                                    if rem:
+                                        think_parts.append(rem)
+                                    think_dec.reset(); in_think = False; just_left_think = True; continue
                                 if tid == ctx.id_tc_start:
+                                    rem = stop_filter_sync.feed(content_dec.flush(), final=True)
+                                    if rem:
+                                        txt_parts.append(rem)
+                                    content_dec.reset()
+                                    if stop_filter_sync.matched is not None:
+                                        break
                                     in_tool = True; cur_tool.clear(); continue
-                                (think_ids if in_think else content_ids).append(tid)
+                                if in_think:
+                                    piece = think_dec.push(tid)
+                                    if piece:
+                                        think_parts.append(piece)
+                                else:
+                                    piece = content_dec.push(tid)
+                                    if just_left_think and piece:
+                                        piece = piece.lstrip("\n")
+                                        if piece:
+                                            just_left_think = False
+                                    piece = stop_filter_sync.feed(piece) if piece else ""
+                                    if piece:
+                                        txt_parts.append(piece)
+                                    if stop_filter_sync.matched is not None:
+                                        break
+                            if stop_filter_sync.matched is not None:
+                                break
                     except ValueError as e:
                         self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
                         return
                     except Exception as e:
                         self._send_json(500, {"type": "error", "error": {"type": "api_error", "message": str(e)}})
                         return
-                    if cur_tool:
-                        tool_blocks.append(cur_tool)
+                    finally:
+                        _close_generator(gen)
+                    if stop_filter_sync.matched is None:
+                        if cur_tool:
+                            tool_blocks.append(list(cur_tool))
+                        if in_think:
+                            rem = think_dec.flush()
+                            if rem:
+                                think_parts.append(rem)
+                            think_dec.reset()
+                        elif not in_tool:
+                            rem = stop_filter_sync.feed(content_dec.flush(), final=True)
+                            if rem:
+                                txt_parts.append(rem)
+                    txt = "".join(txt_parts)
+                    thinking_text = "".join(think_parts)
                     blocks: List[Dict[str, Any]] = []
-                    if think_ids:
-                        blocks.append({"type": "thinking", "thinking": ctx.tokenizer.decode(think_ids, skip_special_tokens=False)})
-                    txt = ctx.tokenizer.decode(content_ids, skip_special_tokens=False).lstrip("\n") if think_ids else ctx.tokenizer.decode(content_ids, skip_special_tokens=False)
+                    if thinking_text:
+                        blocks.append({"type": "thinking", "thinking": thinking_text})
                     if txt:
                         blocks.append({"type": "text", "text": txt})
                     has_tools = False
@@ -1970,8 +2292,17 @@ def make_handler(ctx: ServerContext):
                             blocks.append({"type": "tool_use", "id": parsed["id"], "name": parsed["function"]["name"], "input": arg_obj})
                     if not blocks:
                         blocks.append({"type": "text", "text": ""})
-                    out_toks = stats.get("completion_tokens", 0)
-                    stop_reason = "tool_use" if has_tools else ("end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens")
+                    if stop_filter_sync.matched is not None:
+                        out_toks = consumed
+                        stats = {**stats, "completion_tokens": consumed}
+                    else:
+                        out_toks = stats.get("completion_tokens", 0)
+                    if stop_filter_sync.matched is not None:
+                        stop_reason = "stop_sequence"
+                    elif has_tools:
+                        stop_reason = "tool_use"
+                    else:
+                        stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
                     ctx.end_request(in_toks, stats, stop_reason)
                     ended = True
                 finally:
@@ -1979,7 +2310,7 @@ def make_handler(ctx: ServerContext):
                         ctx.end_request()
                 self._send_json(200, {
                     "id": msg_id, "type": "message", "role": "assistant", "model": model_name,
-                    "content": blocks, "stop_reason": stop_reason, "stop_sequence": None,
+                    "content": blocks, "stop_reason": stop_reason, "stop_sequence": stop_filter_sync.matched,
                     "usage": {"input_tokens": in_toks, "output_tokens": out_toks},
                 })
                 sys.stderr.write(
@@ -2016,6 +2347,7 @@ def make_handler(ctx: ServerContext):
             tool_ids: List[int] = []
             has_tools = False
             hit_eos = False
+            consumed_toks = 0
             stats = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
             stop_reason = ""
 
@@ -2055,20 +2387,26 @@ def make_handler(ctx: ServerContext):
                 if alive:
                     alive = self._send_sse_event("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
 
+            stop_filter = StopSequenceFilter(stop_seqs)
             ctx.begin_request()
+            gen = None
             try:
-                for ev_type, payload in ctx.stream_reply(
+                gen = ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                ):
+                )
+                for ev_type, payload in gen:
                     if ev_type == "done":
                         stats = payload; break
                     if not alive or self._peer_closed():
                         # Client is gone: stop decoding instead of burning the rest of max_tokens.
                         break
+                    if stop_filter.matched is not None:
+                        break
                     for tid in payload:
-                        if not alive:
+                        if not alive or stop_filter.matched is not None:
                             break
+                        consumed_toks += 1
                         if tid in ctx.stop_ids:
                             hit_eos = True; continue
                         if in_tool:
@@ -2081,6 +2419,13 @@ def make_handler(ctx: ServerContext):
                                 tool_ids.append(tid)
                             continue
                         if tid == ctx.id_think_start:
+                            rem = stop_filter.feed(content_dec.flush(), final=True)
+                            if rem and alive:
+                                ensure_block("text")
+                                alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
+                            content_dec.reset()
+                            if stop_filter.matched is not None:
+                                break
                             in_think = True; continue
                         if tid == ctx.id_think_end and in_think:
                             rem = think_dec.flush()
@@ -2090,11 +2435,14 @@ def make_handler(ctx: ServerContext):
                             think_dec.reset(); in_think = False; just_left_think = True
                             close_block(); continue
                         if tid == ctx.id_tc_start:
-                            rem = content_dec.flush()
+                            rem = stop_filter.feed(content_dec.flush(), final=True)
                             if rem and alive:
                                 ensure_block("text")
                                 alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
-                            content_dec.reset(); close_block(); in_tool = True; tool_ids.clear(); continue
+                            content_dec.reset(); close_block()
+                            if stop_filter.matched is not None:
+                                break
+                            in_tool = True; tool_ids.clear(); continue
                         if in_think:
                             piece = think_dec.push(tid)
                             if piece and alive:
@@ -2106,28 +2454,38 @@ def make_handler(ctx: ServerContext):
                                 piece = piece.lstrip("\n")
                                 if piece:
                                     just_left_think = False
+                            piece = stop_filter.feed(piece) if piece else ""
                             if piece and alive:
                                 ensure_block("text")
                                 alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": piece}})
-                if in_think:
-                    rem = think_dec.flush()
-                    if rem and alive:
-                        ensure_block("thinking")
-                        alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": rem}})
-                elif in_tool and tool_ids:
-                    parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
-                    if parsed:
-                        emit_tool(parsed)
-                else:
-                    rem = content_dec.flush()
-                    if rem and alive:
-                        ensure_block("text")
-                        alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
+                    if stop_filter.matched is not None:
+                        break
+                if stop_filter.matched is None:
+                    if in_think:
+                        rem = think_dec.flush()
+                        if rem and alive:
+                            ensure_block("thinking")
+                            alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": rem}})
+                    elif in_tool and tool_ids:
+                        parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tool_ids, skip_special_tokens=False), oa_tools)
+                        if parsed:
+                            emit_tool(parsed)
+                    else:
+                        rem = stop_filter.feed(content_dec.flush(), final=True)
+                        if rem and alive:
+                            ensure_block("text")
+                            alive = self._send_sse_event("content_block_delta", {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": rem}})
                 close_block()
-                out_toks = stats.get("completion_tokens", 0)
-                stop_reason = "tool_use" if has_tools else ("end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens")
+                out_toks = consumed_toks if stop_filter.matched is not None else stats.get("completion_tokens", 0)
+                if stop_filter.matched is not None:
+                    stats = {**stats, "completion_tokens": out_toks}
+                    stop_reason = "stop_sequence"
+                elif has_tools:
+                    stop_reason = "tool_use"
+                else:
+                    stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
                 if alive:
-                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": out_toks}})
+                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": stop_filter.matched}, "usage": {"output_tokens": out_toks}})
                     self._send_sse_event("message_stop", {"type": "message_stop"})
                 sys.stderr.write(
                     f"[gen] anthropic-stream prompt={in_toks} comp={out_toks} "
@@ -2139,6 +2497,7 @@ def make_handler(ctx: ServerContext):
                 if alive:
                     self._send_sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(e)}})
             finally:
+                _close_generator(gen)
                 ctx.end_request(in_toks, stats, stop_reason)
 
         def _handle_openai_responses(self, body: Dict[str, Any]) -> None:
@@ -2197,7 +2556,7 @@ def make_handler(ctx: ServerContext):
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
-            max_tokens = max(1, int(body.get("max_output_tokens") or ctx.default_max_tokens))
+            max_tokens = min(_max_tokens(body, "responses", ctx.default_max_tokens), max(1, ctx.max_seq))
             try:
                 prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, body)
             except Exception as e:
@@ -2225,7 +2584,10 @@ def make_handler(ctx: ServerContext):
 
             if not stream:
                 in_think = starts_in_think; in_tool = False
-                content_ids: List[int] = []; tool_blocks: List[List[int]] = []; cur_tool: List[int] = []
+                # Ordered segments so non-stream output preserves the same
+                # text/tool interleaving the SSE path emits.
+                segments: List[Tuple[str, List[int]]] = []
+                cur_tool: List[int] = []
                 stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
                 ended = False
                 ctx.begin_request()
@@ -2241,37 +2603,52 @@ def make_handler(ctx: ServerContext):
                                 if tid in ctx.stop_ids: continue
                                 if in_tool:
                                     if tid == ctx.id_tc_end:
-                                        tool_blocks.append(list(cur_tool)); cur_tool.clear(); in_tool = False
+                                        segments.append(("tool", list(cur_tool))); cur_tool.clear(); in_tool = False
                                     else:
                                         cur_tool.append(tid)
                                     continue
                                 if tid == ctx.id_think_start: in_think = True; continue
                                 if tid == ctx.id_think_end and in_think: in_think = False; continue
                                 if tid == ctx.id_tc_start: in_tool = True; cur_tool.clear(); continue
-                                if not in_think: content_ids.append(tid)
+                                if not in_think:
+                                    if segments and segments[-1][0] == "text":
+                                        segments[-1][1].append(tid)
+                                    else:
+                                        segments.append(("text", [tid]))
                     except ValueError as e:
                         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                         return
                     except Exception as e:
                         self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
                         return
-                    if cur_tool: tool_blocks.append(cur_tool)
-                    out_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False).lstrip("\n")
-                    output_items: List[Dict[str, Any]] = []
-                    if out_text or not tool_blocks:
-                        output_items.append({
+                    if cur_tool:
+                        segments.append(("tool", list(cur_tool)))
+                    # Mirror SSE: one message item placed where first text
+                    # appeared; function calls keep their relative order.
+                    tool_items: List[Dict[str, Any]] = []
+                    text_parts: List[str] = []
+                    msg_index: Optional[int] = None
+                    for kind, seg_ids in segments:
+                        if kind == "text":
+                            if msg_index is None:
+                                msg_index = len(tool_items)
+                            text_parts.append(ctx.tokenizer.decode(seg_ids, skip_special_tokens=False))
+                        else:
+                            parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(seg_ids, skip_special_tokens=False), oa_tools)
+                            if parsed:
+                                tool_items.append({
+                                    "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
+                                    "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
+                                })
+                    out_text = "".join(text_parts).lstrip("\n")
+                    has_tools = bool(tool_items)
+                    output_items = list(tool_items)
+                    if msg_index is not None or not tool_items:
+                        msg_item = {
                             "id": msg_item_id, "type": "message", "role": "assistant", "status": "completed",
                             "content": [{"type": "output_text", "text": out_text, "annotations": []}],
-                        })
-                    has_tools = False
-                    for tb in tool_blocks:
-                        parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(tb, skip_special_tokens=False), oa_tools)
-                        if parsed:
-                            has_tools = True
-                            output_items.append({
-                                "id": f"fc_{uuid.uuid4().hex[:16]}", "type": "function_call", "status": "completed",
-                                "call_id": parsed["id"], "name": parsed["function"]["name"], "arguments": parsed["function"]["arguments"],
-                            })
+                        }
+                        output_items.insert(msg_index if msg_index is not None else 0, msg_item)
                     out_toks = stats.get("completion_tokens", 0)
                     finish_reason = "tool_calls" if has_tools else "completed"
                     ctx.end_request(in_toks, stats, finish_reason)
