@@ -31,6 +31,7 @@
 #include <map>
 #include <cmath>
 #include <thread>
+#include "vision_cpu_gemm.hpp"
 #include <chrono>
 #include <algorithm>
 
@@ -577,6 +578,13 @@ struct VisionTower {
         fclose(f);
         if (!ok) return false;
         fprintf(stderr, "[vision] stage: to16 done\n"); fflush(stderr);
+        if (!gpu_bufs) {
+            build_cpu_weights();
+            w16.clear();
+            w32.clear();
+            fprintf(stderr, "[vision] mmproj loaded on CPU (%d blocks)\n", NBLK);
+            return true;
+        }
         if (gpu_bufs) {
             if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "[vision] cublasCreate failed\n"); return false; }
             fprintf(stderr, "[vstage] 6 cublas ok\n"); fflush(stderr);
@@ -698,13 +706,28 @@ struct VisionTower {
     };
     std::vector<CpuBlk> cpu_blks;
     std::vector<float> cpu_postln_w, cpu_postln_b, cpu_mm0, cpu_mm0b, cpu_mm2, cpu_mm2b;
+    bool cpu_fast = false;  // Weight layout and kernel must agree for the tower lifetime.
 
     static void cpu_gelu_row(float* x, int n) {
         for (int i = 0; i < n; ++i) x[i] = 0.5f * x[i] * (1.f + erff(x[i] * 0.70710678118654752f));
     }
-    // y[M,N] = x[M,K] @ W[K,N] (W row-major), beta=1 accumulates into y.
-    // AVX2 register-blocked gemm: 8-row x 8-float tiles with 8 ymm accumulators;
-    // W is streamed once per 8-row pass. Scalar fallback when AVX2 is unavailable.
+    static void cpu_bias_gelu(float* x, int rows, int cols, const float* bias, int nthreads) {
+        auto work = [&](int r0, int r1) {
+            for (int r = r0; r < r1; ++r) {
+                float* xr = x + (size_t)r * cols;
+                for (int o = 0; o < cols; ++o) xr[o] += bias[o];
+                cpu_gelu_row(xr, cols);
+            }
+        };
+        if (nthreads <= 1 || rows < 2 * nthreads) { work(0, rows); return; }
+        std::vector<std::thread> ts;
+        int chunk = (rows + nthreads - 1) / nthreads;
+        for (int t = 0; t < nthreads; ++t) {
+            int a = t * chunk, b = std::min(rows, a + chunk);
+            if (a < b) ts.emplace_back(work, a, b);
+        }
+        for (auto& th : ts) th.join();
+    }
 #ifdef __AVX2__
     static inline float qv_hsum256(__m256 v) {
         __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
@@ -714,75 +737,40 @@ struct VisionTower {
         return _mm_cvtss_f32(lo);
     }
 #endif
-    static void cpu_matmul(const float* x, int M, int K, const float* W, int N, float* y, int beta, int nthreads) {
+    void cpu_matmul(const float* x, int M, int K, const float* W, int N, float* y, int beta, int nthreads) {
         auto work = [&](int m0, int m1) {
-            int r0 = m0;
-#ifdef __AVX2__
-            const int RA = 12;  // rows per W stream: 12 ymm accs + w8 + temp fit in 16 regs
-            for (; r0 + RA <= m1; r0 += RA) {
-                for (int n0 = 0; n0 < N; n0 += 8) {
-                    if (N - n0 >= 8) {
-                        __m256 acc[12];
-                        for (int r = 0; r < RA; ++r) {
-                            float* yr = y + (size_t)(r0 + r) * N + n0;
-                            acc[r] = beta ? _mm256_loadu_ps(yr) : _mm256_setzero_ps();
-                        }
-                        for (int k = 0; k < K; ++k) {
-                            float xv[12];
-                            for (int r = 0; r < RA; ++r) xv[r] = x[(size_t)(r0 + r) * K + k];
-                            __m256 w8 = _mm256_loadu_ps(W + (size_t)k * N + n0);
-                            for (int r = 0; r < RA; ++r)
-                                acc[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(&xv[r]), w8, acc[r]);
-                        }
-                        for (int r = 0; r < RA; ++r)
-                            _mm256_storeu_ps(y + (size_t)(r0 + r) * N + n0, acc[r]);
-                    } else {
-                        for (int r = 0; r < RA; ++r) {
-                            const float* __restrict xr = x + (size_t)(r0 + r) * K;
-                            float* __restrict yr = y + (size_t)(r0 + r) * N;
-                            for (int n = n0; n < N; ++n) {
-                                float s = beta ? yr[n] : 0.f;
-                                for (int k = 0; k < K; ++k) s += xr[k] * W[(size_t)k * N + n];
-                                yr[n] = s;
-                            }
-                        }
-                    }
-                }
-            }
-            // mid tier: small M (video frames etc.) where 12-row passes never fire
-            const int RB = 8;
-            for (; r0 + RB <= m1; r0 += RB) {
-                for (int n0 = 0; n0 < N; n0 += 8) {
-                    if (N - n0 >= 8) {
-                        __m256 acc[8];
-                        for (int r = 0; r < RB; ++r) {
-                            float* yr = y + (size_t)(r0 + r) * N + n0;
-                            acc[r] = beta ? _mm256_loadu_ps(yr) : _mm256_setzero_ps();
-                        }
-                        for (int k = 0; k < K; ++k) {
-                            float xv[8];
-                            for (int r = 0; r < RB; ++r) xv[r] = x[(size_t)(r0 + r) * K + k];
-                            __m256 w8 = _mm256_loadu_ps(W + (size_t)k * N + n0);
-                            for (int r = 0; r < RB; ++r)
-                                acc[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(&xv[r]), w8, acc[r]);
-                        }
-                        for (int r = 0; r < RB; ++r)
-                            _mm256_storeu_ps(y + (size_t)(r0 + r) * N + n0, acc[r]);
-                    } else {
-                        for (int r = 0; r < RB; ++r) {
-                            const float* __restrict xr = x + (size_t)(r0 + r) * K;
-                            float* __restrict yr = y + (size_t)(r0 + r) * N;
-                            for (int n = n0; n < N; ++n) {
-                                float s = beta ? yr[n] : 0.f;
-                                for (int k = 0; k < K; ++k) s += xr[k] * W[(size_t)k * N + n];
-                                yr[n] = s;
-                            }
-                        }
-                    }
-                }
+#if QVISION_CPU_AVX2_TARGET
+            if (cpu_fast) {
+                qvision_cpu::gemm_packed6x16_avx2(x, K, W, N, y, beta, m0, m1);
+                return;
             }
 #endif
-            // scalar row fallback (remainder rows, and the whole path without AVX2)
+            int r0 = m0;
+            // tile 4 rows: reuse each W stream 4x, x held in regs; same k/fp32 order as scalar
+            const int RT = 4;
+            for (; r0 + RT <= m1; r0 += RT) {
+                const float* __restrict x0 = x + (size_t)r0 * K;
+                const float* __restrict x1 = x + (size_t)(r0 + 1) * K;
+                const float* __restrict x2 = x + (size_t)(r0 + 2) * K;
+                const float* __restrict x3 = x + (size_t)(r0 + 3) * K;
+                float* __restrict y0 = y + (size_t)r0 * N;
+                float* __restrict y1 = y + (size_t)(r0 + 1) * N;
+                float* __restrict y2 = y + (size_t)(r0 + 2) * N;
+                float* __restrict y3 = y + (size_t)(r0 + 3) * N;
+                if (!beta) for (int n = 0; n < N; ++n) { y0[n] = 0.f; y1[n] = 0.f; y2[n] = 0.f; y3[n] = 0.f; }
+                for (int k = 0; k < K; ++k) {
+                    const float xv0 = x0[k], xv1 = x1[k], xv2 = x2[k], xv3 = x3[k];
+                    const float* __restrict wr = W + (size_t)k * N;
+                    for (int n = 0; n < N; ++n) {
+                        const float wv = wr[n];
+                        y0[n] += xv0 * wv;
+                        y1[n] += xv1 * wv;
+                        y2[n] += xv2 * wv;
+                        y3[n] += xv3 * wv;
+                    }
+                }
+            }
+            // Remaining rows of the portable kernel.
             for (; r0 < m1; ++r0) {
                 const float* __restrict xr = x + (size_t)r0 * K;
                 float* __restrict yr = y + (size_t)r0 * N;
@@ -806,6 +794,8 @@ struct VisionTower {
     }
 
     void build_cpu_weights() {
+        static_assert(EDIM % 16 == 0 && FFN % 16 == 0 && PDIM % 16 == 0);
+        cpu_fast = qvision_cpu::has_avx2();
         cpu_pos = w32["v.position_embd.weight"];  // [48*48*EDIM] f32, raster; resized per grid
         auto to_f32 = [](const std::vector<__half>& v) {
             std::vector<float> o(v.size());
@@ -815,13 +805,26 @@ struct VisionTower {
         // patch convs: w16 Tpatch.w0/w1 are already [768][EDIM] in-major
         cpu_patch0 = to_f32(w16["Tpatch.w0"]);
         cpu_patch1 = to_f32(w16["Tpatch.w1"]);
+        if (cpu_fast) {
+            for (auto* w : {&cpu_patch0, &cpu_patch1}) {
+                std::vector<float> packed(w->size());
+                qvision_cpu::pack_weights(w->data(), 768, EDIM, packed.data());
+                w->swap(packed);
+            }
+        }
         cpu_patch_bias = w32["v.patch_embd.bias"];
         cpu_postln_w = w32["v.post_ln.weight"];
         cpu_postln_b = w32["v.post_ln.bias"];
-        auto transp = [](const std::vector<__half>& s, int R, int C) {
+        auto transp = [this](const std::vector<__half>& s, int R, int C) {
             // file row-major [R][C] -> [C][R] in-major
             std::vector<float> d((size_t)R * C);
-            for (int r = 0; r < R; ++r) for (int c = 0; c < C; ++c) d[(size_t)c * R + r] = __half2float(s[(size_t)r * C + c]);
+            // Fuse [R][C] -> [R/16][C][16] into conversion. Keep only one layout.
+            for (int r = 0; r < R; ++r) {
+                const size_t offset = cpu_fast ? size_t(r / 16) * C * 16 + r % 16 : r;
+                const int stride = cpu_fast ? 16 : R;
+                for (int c = 0; c < C; ++c)
+                    d[offset + c * stride] = __half2float(s[(size_t)r * C + c]);
+            }
             return d;
         };
         cpu_blks.resize(NBLK);
@@ -843,7 +846,8 @@ struct VisionTower {
         cpu_mm0b = w32["mm.0.bias"];
         cpu_mm2 = transp(w16["mm.2.weight"], PDIM, EDIM * 4);
         cpu_mm2b = w32["mm.2.bias"];
-        fprintf(stderr, "[vision] cpu weights built (%d threads available)\n", std::thread::hardware_concurrency());
+        fprintf(stderr, "[vision] cpu weights built (%d threads available, %s)\n", std::thread::hardware_concurrency(),
+                cpu_fast ? "packed avx2" : "portable");
     }
 
     // ================= runtime grid + per-grid tables =====================
@@ -1066,16 +1070,27 @@ struct VisionTower {
                 for (auto& th : ts) th.join();
             };
             rope(q.data()); rope(k.data());
+            // QKV is dead after splitting. Reuse it for contiguous per-head scans.
+            float* kh = qkv.data();
+            float* vh = kh + (size_t)npp * EDIM;
+            for (int hd = 0; hd < HEADS; ++hd) {
+                for (int row = 0; row < npp; ++row) {
+                    size_t dst = ((size_t)hd * npp + row) * HDIM;
+                    size_t src = (size_t)row * EDIM + hd * HDIM;
+                    memcpy(kh + dst, k.data() + src, HDIM * sizeof(float));
+                    memcpy(vh + dst, v.data() + src, HDIM * sizeof(float));
+                }
+            }
             // attention per head, parallel over query rows
             {
                 auto work = [&](int m0, int m1) {
                     std::vector<float> sc((size_t)npp);  // per-thread: no race
-                    for (int t = m0; t < m1; ++t) {
-                        for (int hd = 0; hd < HEADS; ++hd) {
+                    for (int hd = 0; hd < HEADS; ++hd) {
+                        for (int t = m0; t < m1; ++t) {
                             const float* __restrict qr = q.data() + (size_t)t * EDIM + hd * HDIM;
                             float mxv = -1e30f, sum = 0;
                             for (int s2 = 0; s2 < npp; ++s2) {
-                                const float* __restrict kr = k.data() + (size_t)s2 * EDIM + hd * HDIM;
+                                const float* __restrict kr = kh + ((size_t)hd * npp + s2) * HDIM;
 #ifdef __AVX2__
                                 __m256 v = _mm256_setzero_ps();
                                 for (int j = 0; j < HDIM; j += 8)
@@ -1101,7 +1116,7 @@ struct VisionTower {
                             for (int j = 0; j < HDIM; ++j) orow[j] = 0.f;
                             for (int s2 = 0; s2 < npp; ++s2) {
                                 float pv = sc[s2] * inv;
-                                const float* __restrict vr = v.data() + (size_t)s2 * EDIM + hd * HDIM;
+                                const float* __restrict vr = vh + ((size_t)hd * npp + s2) * HDIM;
 #ifdef __AVX2__
                                 __m256 b = _mm256_broadcast_ss(&pv);
                                 for (int j = 0; j < HDIM; j += 8)
@@ -1124,7 +1139,7 @@ struct VisionTower {
             ln(cb.ln2w.data(), cb.ln2b.data());
             std::vector<float> up((size_t)npp * FFN);
             cpu_matmul(h.data(), npp, EDIM, cb.up.data(), FFN, up.data(), 0, NT);
-            for (int p = 0; p < npp; ++p) { for (int o = 0; o < FFN; ++o) up[(size_t)p * FFN + o] += cb.upb[o]; cpu_gelu_row(&up[(size_t)p * FFN], FFN); }
+            cpu_bias_gelu(up.data(), npp, FFN, cb.upb.data(), NT);
             std::vector<float> dn((size_t)npp * EDIM);
             cpu_matmul(up.data(), npp, FFN, cb.down.data(), EDIM, dn.data(), 0, NT);
             for (int p = 0; p < npp; ++p) for (int o = 0; o < EDIM; ++o) x[(size_t)p * EDIM + o] += dn[(size_t)p * EDIM + o] + cb.downb[o];
@@ -1182,7 +1197,7 @@ struct VisionTower {
         memcpy(cells.data(), h.data(), (size_t)ncl * EDIM * 4 * 4);
         std::vector<float> mm1((size_t)ncl * EDIM * 4);
         cpu_matmul(cells.data(), ncl, EDIM * 4, cpu_mm0.data(), EDIM * 4, mm1.data(), 0, NT);
-        for (int c = 0; c < ncl; ++c) { for (int o = 0; o < EDIM * 4; ++o) mm1[(size_t)c * EDIM * 4 + o] += cpu_mm0b[o]; cpu_gelu_row(&mm1[(size_t)c * EDIM * 4], EDIM * 4); }
+        cpu_bias_gelu(mm1.data(), ncl, EDIM * 4, cpu_mm0b.data(), NT);
         std::vector<float> vis((size_t)ncl * PDIM);
         cpu_matmul(mm1.data(), ncl, EDIM * 4, cpu_mm2.data(), PDIM, vis.data(), 0, NT);
         for (int c = 0; c < ncl; ++c) for (int o = 0; o < PDIM; ++o) vis[(size_t)c * PDIM + o] += cpu_mm2b[o];
@@ -1190,7 +1205,7 @@ struct VisionTower {
         if (ncl > cells_cap) {
             if (d_vis) cudaFree(d_vis);
             d_vis = nullptr;
-            cudaMalloc((void**)&d_vis, (size_t)ncl * PDIM * 2);
+            if (cudaMalloc((void**)&d_vis, (size_t)ncl * PDIM * 2) != cudaSuccess) return false;
             cells_cap = ncl;
         }
         std::vector<__half> vh((size_t)ncl * PDIM);
