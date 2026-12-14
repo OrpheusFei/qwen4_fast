@@ -128,8 +128,11 @@ __host__ __device__ inline int qwen4_imrope_component(int pair) {
 
 // the position a token uses for this rotary pair: the 4-component table when
 // present (d_pos4 != nullptr), else the 1D sequence position
-__device__ __forceinline__ int qwen4_rope_pos(int pair, int pos1d, const int* __restrict__ d_pos4, int b) {
-    if (d_pos4 == nullptr) return pos1d;
+__device__ __forceinline__ int qwen4_rope_pos(int pair, int pos1d, const int* __restrict__ d_pos4, int b, const int* __restrict__ d_pos_off = nullptr) {
+    // 1D path: the RoPE position is the physical slot minus the vision offset
+    // (vision pads occupy physical slots but advance the logical position by less).
+    // 4D path: the IMROPE geometry already carries the logical positions.
+    if (d_pos4 == nullptr) return pos1d - ((d_pos_off != nullptr) ? d_pos_off[0] : 0);
     return d_pos4[b * 4 + qwen4_imrope_component(pair)];
 }
 __constant__ double c_rope_inv_freq_128[64] = {
@@ -2255,7 +2258,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const TreeSpecIQ* __restrict__ tree_spec = nullptr,
     int8_t* __restrict__ idx_spec_k_s8 = nullptr,
     float* __restrict__ idx_spec_k_sc = nullptr,
-    const int* __restrict__ d_pos4 = nullptr   // [B,4] IMROPE positions (t,h,w,z); null = 1D path
+    const int* __restrict__ d_pos4 = nullptr,  // [B,4] IMROPE positions (t,h,w,z); null = 1D path
+    const int* __restrict__ d_pos_off = nullptr  // [1] logical-vs-physical position offset (vision)
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2287,7 +2291,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float sn, cs;
-            int p = qwen4_rope_pos(pair, pos, d_pos4, b);
+            int p = qwen4_rope_pos(pair, pos, d_pos4, b, d_pos_off);
             rope_sincos_f64((double)p * c_rope_inv_freq_64[pair], sn, cs);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2312,7 +2316,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
             float sn, cs;
-            int p = qwen4_rope_pos(pair, pos, d_pos4, b);
+            int p = qwen4_rope_pos(pair, pos, d_pos4, b, d_pos_off);
             rope_sincos_f64((double)p * c_rope_inv_freq_64[pair], sn, cs);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
@@ -2484,33 +2488,24 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
         if (src_b == m) continue;
         size_t s_row = (size_t)(base_pos + src_b) * 2 + kh;
         size_t d_row = (size_t)(base_pos + m)     * 2 + kh;
-        int d_pos = base_pos + m;
         if constexpr (KV_MODE == 0) {
             reinterpret_cast<__nv_bfloat16*>(kc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(kc)[s_row * 256 + d];
             reinterpret_cast<__nv_bfloat16*>(vc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(vc)[s_row * 256 + d];
         } else if constexpr (KV_MODE == 1) {
-            int8_t kval = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
-            int8_t vval = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
-            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = kval;
-            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = vval;
+            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
+            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
             if (d < 8) {
-                half ksc = ks[s_row * 8 + d];
-                half vsc = vs[s_row * 8 + d];
-                ks[d_row * 8 + d] = ksc;
-                vs[d_row * 8 + d] = vsc;
+                ks[d_row * 8 + d] = ks[s_row * 8 + d];
+                vs[d_row * 8 + d] = vs[s_row * 8 + d];
             }
         } else {
             if (d < 128) {
-                uint8_t kval = reinterpret_cast<const uint8_t*>(kc)[s_row * 128 + d];
-                uint8_t vval = reinterpret_cast<const uint8_t*>(vc)[s_row * 128 + d];
-                reinterpret_cast<uint8_t*>(kc)[d_row * 128 + d] = kval;
-                reinterpret_cast<uint8_t*>(vc)[d_row * 128 + d] = vval;
+                reinterpret_cast<uint8_t*>(kc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(kc)[s_row * 128 + d];
+                reinterpret_cast<uint8_t*>(vc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(vc)[s_row * 128 + d];
             }
             if (d < 8) {
-                half ksc = ks[s_row * 8 + d];
-                half vsc = vs[s_row * 8 + d];
-                ks[d_row * 8 + d] = ksc;
-                vs[d_row * 8 + d] = vsc;
+                ks[d_row * 8 + d] = ks[s_row * 8 + d];
+                vs[d_row * 8 + d] = vs[s_row * 8 + d];
             }
         }
     }

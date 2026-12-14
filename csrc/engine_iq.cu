@@ -418,6 +418,8 @@ struct Qwen4IQEngine {
     // d_pos4 holds [chunk_tokens, 4] (t, h, w, z) for the tokens of the chunk.
     int* d_pos4 = nullptr;
     int  pos4_cap = 0;
+    int  vis_pos_off = 0;   // physical slot - logical position (vision pads)
+    int* d_pos_off = nullptr;  // device mirror of vis_pos_off (read by the rope kernel)
     // image geometry of the current request (llama.cpp / rustingstrata semantics):
     // the image pad expands to nx*ny tokens; token i gets (t=p0, h=p0+i/nx, w=p0+i%nx, z=0)
     int  img_pad_id = -1;      // token id of <|image_pad|> (-1 = no image)
@@ -1811,6 +1813,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_tok_ids, C * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_out_ids, (size_t)max_verify_T * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_pos_off, sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_df_ctx_len, sizeof(int)));
 
         CUDA_CHECK(cudaMalloc(&d_hyper,  (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
@@ -2193,6 +2196,7 @@ struct Qwen4IQEngine {
         int z = 0;
         int64_t one = 1;
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
+    { int zoff = 0; CUDA_CHECK(cudaMemcpyAsync(d_pos_off, &zoff, sizeof(int), cudaMemcpyHostToDevice, stream)); }
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
         if (has_dflash) {
             CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &one, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
@@ -2315,7 +2319,7 @@ struct Qwen4IQEngine {
     }
 
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
-                             std::future<void>* ple_fill = nullptr, const int* pos4_arg = nullptr) {
+                             std::future<void>* ple_fill = nullptr, const int* pos4_arg = nullptr, const int* pos_off_dev = nullptr) {
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
@@ -2519,7 +2523,7 @@ struct Qwen4IQEngine {
                     is_verify ? d_idx_raw_save[qi] : nullptr,
                     pos_ptr, pos_imm, kv_mode, ts,
                     ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr,
-                    pos4_arg);
+                    pos4_arg, pos_off_dev);
                 if (!is_verify) {
                     k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
                         d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
@@ -3173,55 +3177,55 @@ struct Qwen4IQEngine {
             PoolGuard _pg(cpu_pool, hybrid_offload);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             ple_stage_batch(dummy, 1, nullptr);
-            forward_target_body(1, false, false, d_pos, 0, true);
+            forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, d_pos_off);
             ple_stage_done();
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         reset_state();
 
-        graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
-        graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
+        graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+        graph_t1_sparse = cap([&]() { forward_target_body(1, false, true, d_pos, 0, true, false, nullptr, d_pos_off); });
         if (has_dflash && df_conf_thresh > 0.0f) {
-            graph_t2_dense  = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true); });
-            graph_t2_sparse = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true); });
-            graph_t3_dense  = cap([&]() { forward_target_body(3, true, false, d_pos, 0, true); });
-            graph_t3_sparse = cap([&]() { forward_target_body(3, true, true,  d_pos, 0, true); });
-            graph_t4_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true); });
-            graph_t4_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true); });
-            graph_t5_dense  = cap([&]() { forward_target_body(5, true, false, d_pos, 0, true); });
-            graph_t5_sparse = cap([&]() { forward_target_body(5, true, true,  d_pos, 0, true); });
-            graph_t6_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true); });
-            graph_t6_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true); });
+            graph_t2_dense  = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t2_sparse = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t3_dense  = cap([&]() { forward_target_body(3, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t3_sparse = cap([&]() { forward_target_body(3, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t4_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t4_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t5_dense  = cap([&]() { forward_target_body(5, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t5_sparse = cap([&]() { forward_target_body(5, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t6_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t6_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
         }
-        graph_t8_dense  = cap([&]() { forward_target_body(8, true,  false, d_pos, 0, true); });
-        graph_t8_sparse = cap([&]() { forward_target_body(8, true,  true,  d_pos, 0, true); });
+        graph_t8_dense  = cap([&]() { forward_target_body(8, true,  false, d_pos, 0, true, false, nullptr, d_pos_off); });
+        graph_t8_sparse = cap([&]() { forward_target_body(8, true,  true,  d_pos, 0, true, false, nullptr, d_pos_off); });
         if (max_verify_T >= 16) {
-            graph_t16_dense  = cap([&]() { forward_target_body(16, true, false, d_pos, 0, true); });
-            graph_t16_sparse = cap([&]() { forward_target_body(16, true, true,  d_pos, 0, true); });
+            graph_t16_dense  = cap([&]() { forward_target_body(16, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t16_sparse = cap([&]() { forward_target_body(16, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
         }
         if (max_verify_T >= 32) {
-            graph_t32_dense  = cap([&]() { forward_target_body(32, true, false, d_pos, 0, true); });
-            graph_t32_sparse = cap([&]() { forward_target_body(32, true, true,  d_pos, 0, true); });
+            graph_t32_dense  = cap([&]() { forward_target_body(32, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t32_sparse = cap([&]() { forward_target_body(32, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
         }
         if (max_verify_T >= 64) {
-            graph_t64_dense  = cap([&]() { forward_target_body(64, true, false, d_pos, 0, true); });
-            graph_t64_sparse = cap([&]() { forward_target_body(64, true, true,  d_pos, 0, true); });
+            graph_t64_dense  = cap([&]() { forward_target_body(64, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t64_sparse = cap([&]() { forward_target_body(64, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
         }
         if (max_verify_T >= 128) {
-            graph_t128_dense  = cap([&]() { forward_target_body(128, true, false, d_pos, 0, true); });
-            graph_t128_sparse = cap([&]() { forward_target_body(128, true, true,  d_pos, 0, true); });
+            graph_t128_dense  = cap([&]() { forward_target_body(128, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t128_sparse = cap([&]() { forward_target_body(128, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
         }
         if (has_dflash) {
             const float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
             const bool tree_mega = (use_tree && df_conf_thresh <= 0.0f && eff_sp <= 0.0f);
             graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
             if (use_tree && df_conf_thresh <= 0.0f && (eff_sp > 0.0f || ple_direct_mode)) {
-                graph_t4_tree_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true); });
-                graph_t4_tree_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, true); });
-                graph_t6_tree_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true); });
-                graph_t6_tree_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, true); });
-                graph_t8_tree_dense  = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true); });
-                graph_t8_tree_sparse = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true, true); });
+                graph_t4_tree_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true, nullptr, d_pos_off); });
+                graph_t4_tree_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, true, nullptr, d_pos_off); });
+                graph_t6_tree_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true, nullptr, d_pos_off); });
+                graph_t6_tree_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, true, nullptr, d_pos_off); });
+                graph_t8_tree_dense  = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true, nullptr, d_pos_off); });
+                graph_t8_tree_sparse = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true, true, nullptr, d_pos_off); });
             }
             graph_df_verify_dense = cap([&]() {
                 dflash2_draft_body(d_df_ctx_len, 0);
@@ -3233,7 +3237,7 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
                     CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream_aux));
                 }
-                forward_target_body(8, true, false, d_pos, 0, true, tree_mega);
+                forward_target_body(8, true, false, d_pos, 0, true, tree_mega, nullptr, d_pos_off);
             });
             graph_df_verify_sparse = cap([&]() {
                 dflash2_draft_body(d_df_ctx_len, 0);
@@ -3244,7 +3248,7 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
                     CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream_aux));
                 }
-                forward_target_body(8, true, true, d_pos, 0, true, tree_mega);
+                forward_target_body(8, true, true, d_pos, 0, true, tree_mega, nullptr, d_pos_off);
             });
         }
         for (int n_acc = 1; n_acc <= 8; ++n_acc) {
@@ -3287,7 +3291,7 @@ struct Qwen4IQEngine {
                 out[i * 4 + 0] = p; out[i * 4 + 1] = p; out[i * 4 + 2] = p; out[i * 4 + 3] = p;
                 ++post_text;
             } else {
-                int p = base_pos + i;              // plain text before the first image
+                int p = base_pos + i - vis_pos_off;   // plain text: physical slot minus the vision offset
                 out[i * 4 + 0] = p; out[i * 4 + 1] = p; out[i * 4 + 2] = p; out[i * 4 + 3] = p;
             }
         }
@@ -3436,6 +3440,21 @@ struct Qwen4IQEngine {
         }
         // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
+        // Vision position model: the pad tokens occupy PHYSICAL KV slots (one slot per
+        // vision patch) but advance the LOGICAL (RoPE) position by only max(nx,ny) per
+        // group. cur_pos therefore stays at the physical end of the prompt, and the
+        // difference is carried as vis_pos_off and applied to the 1D RoPE positions only.
+        vis_pos_off = 0;
+        if (img_pad_id >= 0 && !cur_groups.empty()) {
+            int last_e = -1;
+            for (int i = N - 1; i >= 0; --i) if ((int)ids[(size_t)i] == img_pad_id) { last_e = i; break; }
+            if (last_e >= 0) {
+                const VGroup& gl = cur_groups.back();
+                const int logical_end = gl.p0 + std::max(gl.nx, gl.ny) + (N - 1 - last_e);
+                vis_pos_off = N - logical_end;
+                if (vis_pos_off < 0) vis_pos_off = 0;
+            }
+        }
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
@@ -3497,7 +3516,8 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaMemcpyAsync(d_pos4, h4.data(), (size_t)B * 4 * sizeof(int), cudaMemcpyHostToDevice, stream));
                 pos4_arg = d_pos4;
             }
-            forward_target_body(B, false, sparse, nullptr, p, is_last, false, &single_ple, pos4_arg);
+            forward_target_body(B, false, sparse, nullptr, p, is_last, false, &single_ple, pos4_arg,
+                                vis_pos_off > 0 ? d_pos_off : nullptr);
             ple_stage_done();
             // Mirror k_ple_prev_commit_iq (non-verify: commits the chunk's last two tokens)
             if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
@@ -3516,16 +3536,9 @@ struct Qwen4IQEngine {
                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
             }
         }
-        // logical position after the prompt: the last group's run resumes text at
-        // p0 + max(nx,ny); tokens after the last pad continue from there
-        if (img_pad_id >= 0 && !cur_groups.empty()) {
-            int last_e = -1;
-            for (int i = N - 1; i >= 0; --i) if ((int)ids[(size_t)i] == img_pad_id) { last_e = i; break; }
-            if (last_e >= 0) {
-                const VGroup& gl = cur_groups.back();
-                cur_pos = gl.p0 + std::max(gl.nx, gl.ny) + (N - 1 - last_e);
-            }
-        }
+        // cur_pos stays at the PHYSICAL end of the prompt: the KV slots of the vision
+        // pads must not be overwritten by the decode phase. The logical-vs-physical
+        // difference is vis_pos_off (applied to the RoPE positions only).
         vis_pad_id = -1;
         vis_emb = nullptr;
         img_pad_id = -1; img_nx = 0; img_ny = 0; img_p0 = -1; img_npx = 0; img_npy = 0;        pf_last_prefilled = (uint64_t)(N - start_pos);
@@ -3574,6 +3587,7 @@ struct Qwen4IQEngine {
 #endif
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_off, &vis_pos_off, sizeof(int), cudaMemcpyHostToDevice, stream));
             ple_stage_batch(&tok, 1, nullptr);
             cudaGraphExec_t g = (cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense;
             CUDA_CHECK(cudaGraphLaunch(g, stream));
@@ -4122,7 +4136,7 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (p + C > 2051);
             ple_stage_batch(pr.data() + p, C, nullptr);
-            forward_target_body(C, false, sparse, d_pos, p, false);
+            forward_target_body(C, false, sparse, d_pos, p, false, false, nullptr, d_pos_off);
             ple_stage_done();
             if (C >= 2) { h_ple_prev_cpu[0] = pr[p + C - 2]; h_ple_prev_cpu[1] = pr[p + C - 1]; }
             else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = pr[p]; }
