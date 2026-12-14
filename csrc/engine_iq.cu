@@ -550,6 +550,10 @@ struct Qwen4IQEngine {
     int pf_chunk_override = 0;            // --pf-chunk N (4096|8192); 0 = VRAM-tier auto
     uint64_t pf_last_reused = 0, pf_last_prefilled = 0;  // per-request counts for stderr reporting
     HybridPrefixCache prefix_cache;
+    // Persistent incremental 4-gram index (avoids 25-45 ms 128K unordered_map rebuild on follow-up turns)
+    struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
+    std::unordered_map<uint64_t, PosRing> persist_ngram4_pos;
+    std::vector<int64_t>                  persist_ngram4_toks;
     float* d_gdn_state[30]{};             // [32, 128, 128]
     float* d_gdn_conv_state[30]{};        // [3, 8192]
     float* d_gdn_preconv[30]{};           // [8, 8192]
@@ -3372,9 +3376,9 @@ struct Qwen4IQEngine {
                 }
                 CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
                 memcpy(h_ple_stage, ple_prefetch_stage.data(), (size_t)B * PLE_NUM_HEADS * ple_row_bytes);
-            } else if (ple_direct_mode && ple_prefetch && B >= 512 && p == 0 && B == N) {
-                // Single-chunk prefill: overlap the whole direct staging with embed/L0.
-                single_ple = std::async(std::launch::async, [this, toks = ids.data(), B] {
+            } else if (ple_direct_mode && ple_prefetch && B >= 512 && p == start_pos && p + B == N) {
+                // Single-chunk prefill (cold or prefix-cache hit): overlap the whole direct staging with embed/L0.
+                single_ple = std::async(std::launch::async, [this, toks = ids.data() + p, B] {
                     ple_stage_batch(toks, B, nullptr);
                 });
                 if (ple_debug) ++ple_prefetch_batches;
@@ -3559,8 +3563,8 @@ struct Qwen4IQEngine {
 
         // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
         // Zero regression on Prose/Code/JSON (starts at T=8, no 3-gram false triggers); 1,100-1,600+ tok/s on Code Edits!
-        struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
-        std::unordered_map<uint64_t, PosRing> ngram4_pos;
+        // Persistent incremental index: on follow-up turns sharing a prefix, only index the newly appended tail.
+        auto& ngram4_pos = persist_ngram4_pos;
         auto hash4 = [](int64_t a, int64_t b, int64_t c, int64_t d) -> uint64_t {
             uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
             h ^= (uint64_t)b * 0xBF58476D1CE4E5B9ULL;
@@ -3575,7 +3579,20 @@ struct Qwen4IQEngine {
             ring.n++;
         };
         if (use_prompt_lookup) {
-            for (int i = 3; i < (int)hist.size() - 1; ++i) insert4(i);
+            const int target_idx_len = (int)hist.size() - 1;  // prompt_ids.size()
+            const bool prefix_match = !persist_ngram4_toks.empty()
+                && persist_ngram4_toks.size() <= (size_t)target_idx_len
+                && std::memcmp(persist_ngram4_toks.data(), hist.data(),
+                               persist_ngram4_toks.size() * sizeof(int64_t)) == 0;
+            int idx_start = 3;
+            if (prefix_match) {
+                idx_start = std::max(3, (int)persist_ngram4_toks.size());
+            } else {
+                ngram4_pos.clear();
+                ngram4_pos.reserve(std::min<size_t>((size_t)target_idx_len + 4096, 262144));
+            }
+            for (int i = idx_start; i < target_idx_len; ++i) insert4(i);
+            persist_ngram4_toks.assign(hist.begin(), hist.begin() + target_idx_len);
         }
 
         double td0 = now_sec();
@@ -3866,7 +3883,13 @@ struct Qwen4IQEngine {
                 int64_t tok = emitted[k];
                 out.push_back(tok);
                 hist.push_back(tok);
-                if (use_prompt_lookup && hist.size() >= 5) insert4((int)hist.size() - 2);
+                if (use_prompt_lookup) {
+                    const int new_idx = (int)hist.size() - 2;
+                    if (new_idx >= 3) insert4(new_idx);
+                    if (persist_ngram4_toks.size() == (size_t)new_idx) {
+                        persist_ngram4_toks.push_back(hist[new_idx]);
+                    }
+                }
                 if (is_stop(tok)) { stopped = true; break; }
             }
             if (stream_tokens && out.size() > prev_sz) {
@@ -4037,13 +4060,7 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
 // CLI Driver
 // ============================================================================
 static std::vector<int64_t> parse_i64_csv(const std::string& s) {
-    std::vector<int64_t> v;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) v.push_back(std::stoll(item));
-    }
-    return v;
+    return q4iq::parse_i64_csv_fast(s);
 }
 
 int main(int argc, char** argv) {
@@ -4231,57 +4248,150 @@ int main(int argc, char** argv) {
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
         if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
 #if defined(SIGUSR1)
-        // Advertise cancellation so tools/serve.py knows SIGUSR1 is safe to send.
+        // Advertise cancellation + delta_prompt IPC so tools/serve.py knows both are supported.
         std::signal(SIGUSR1, q4_on_cancel_signal);
-        printf("CAPS cancel_sigusr1\n");
+        printf("CAPS cancel_sigusr1 delta_prompt\n");
+        fflush(stdout);
+#else
+        printf("CAPS delta_prompt\n");
         fflush(stdout);
 #endif
         printf("READY\n");
         fflush(stdout);
+        std::ios::sync_with_stdio(false);
+        std::cin.tie(nullptr);
+        std::vector<int64_t> last_prompt_ids;
         std::string line;
         while (std::getline(std::cin, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (line == "QUIT") break;
-            std::istringstream iss(line);
-            std::string cmd, req_mode, req_stops_str, req_ids_str;
+            // Parse header tokens without copying the potentially 850 KB CSV payload into istringstream.
+            const char* p = line.data();
+            const char* end = p + line.size();
+            auto next_tok = [&]() -> std::pair<const char*, size_t> {
+                while (p < end && (*p == ' ' || *p == '\t')) ++p;
+                const char* s0 = p;
+                while (p < end && *p != ' ' && *p != '\t') ++p;
+                return {s0, (size_t)(p - s0)};
+            };
+            auto parse_i32_tok = [&](int& out_v) -> bool {
+                auto t = next_tok();
+                if (t.second == 0) return false;
+                auto r = std::from_chars(t.first, t.first + t.second, out_v);
+                return r.ec == std::errc{} && r.ptr == t.first + t.second;
+            };
+            auto parse_u64_tok = [&](uint64_t& out_v, int base = 10) -> bool {
+                auto t = next_tok();
+                if (t.second == 0) return false;
+                auto r = std::from_chars(t.first, t.first + t.second, out_v, base);
+                return r.ec == std::errc{} && r.ptr == t.first + t.second;
+            };
+            auto parse_f32_tok = [&](float& out_v) -> bool {
+                auto t = next_tok();
+                if (t.second == 0) return false;
+                std::string tmp(t.first, t.second);
+                char* ep = nullptr;
+                out_v = std::strtof(tmp.c_str(), &ep);
+                return ep == tmp.c_str() + tmp.size();
+            };
+
+            auto cmd_t = next_tok();
+            std::string cmd(cmd_t.first, cmd_t.second);
+            std::string req_mode, req_stops_str;
             int req_max_new = 512;
             eng.sample_cfg = default_sample;
-            if (!(iss >> cmd)) {
-                printf("ERR bad_request\n");
-                fflush(stdout);
-                continue;
-            }
-            if (cmd == "GEN_S") {
+            bool is_delta = false;
+            size_t delta_plen = 0;
+            uint32_t delta_crc = 0;
+
+            if (cmd == "GEN_S" || cmd == "GEN_DS") {
+                is_delta = (cmd == "GEN_DS");
+                auto mode_t = next_tok();
                 float r_temp = 0.0f, r_top_p = 1.0f;
                 int r_top_k = 0;
                 uint64_t r_seed = 42ULL;
-                if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops_str >> req_ids_str)) {
+                if (mode_t.second == 0 || !parse_i32_tok(req_max_new) || !parse_f32_tok(r_temp) ||
+                    !parse_f32_tok(r_top_p) || !parse_i32_tok(r_top_k) || !parse_u64_tok(r_seed)) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
+                }
+                req_mode.assign(mode_t.first, mode_t.second);
+                auto stops_t = next_tok();
+                if (stops_t.second == 0) { printf("ERR bad_request\n"); fflush(stdout); continue; }
+                req_stops_str.assign(stops_t.first, stops_t.second);
+                if (is_delta) {
+                    uint64_t plen_u = 0, crc_u = 0;
+                    if (!parse_u64_tok(plen_u, 10) || !parse_u64_tok(crc_u, 16)) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                    delta_plen = (size_t)plen_u;
+                    delta_crc  = (uint32_t)crc_u;
                 }
                 eng.sample_cfg.temp  = r_temp;
                 eng.sample_cfg.top_p = r_top_p;
                 eng.sample_cfg.top_k = r_top_k;
                 eng.sample_cfg.seed  = r_seed;
-            } else if (cmd == "GEN") {
-                if (!(iss >> req_mode >> req_max_new >> req_stops_str >> req_ids_str)) {
+            } else if (cmd == "GEN" || cmd == "GEN_D") {
+                is_delta = (cmd == "GEN_D");
+                auto mode_t = next_tok();
+                if (mode_t.second == 0 || !parse_i32_tok(req_max_new)) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
+                }
+                req_mode.assign(mode_t.first, mode_t.second);
+                auto stops_t = next_tok();
+                if (stops_t.second == 0) { printf("ERR bad_request\n"); fflush(stdout); continue; }
+                req_stops_str.assign(stops_t.first, stops_t.second);
+                if (is_delta) {
+                    uint64_t plen_u = 0, crc_u = 0;
+                    if (!parse_u64_tok(plen_u, 10) || !parse_u64_tok(crc_u, 16)) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                    delta_plen = (size_t)plen_u;
+                    delta_crc  = (uint32_t)crc_u;
                 }
             } else {
                 printf("ERR bad_request\n");
                 fflush(stdout);
                 continue;
             }
-            auto req_prompt = parse_i64_csv(req_ids_str);
+            auto ids_t = next_tok();
+            if (ids_t.second == 0) {
+                printf("ERR bad_request\n");
+                fflush(stdout);
+                continue;
+            }
+            std::vector<int64_t> req_prompt;
+            if (is_delta) {
+                if (delta_plen > last_prompt_ids.size() ||
+                    q4iq::crc32_i64_prefix(last_prompt_ids.data(), delta_plen) != delta_crc) {
+                    printf("ERR prefix_mismatch\n");
+                    fflush(stdout);
+                    continue;
+                }
+                std::vector<int64_t> suf;
+                if (!(ids_t.second == 1 && ids_t.first[0] == '-')) {
+                    suf = q4iq::parse_i64_csv_fast(ids_t.first, ids_t.second);
+                }
+                req_prompt.reserve(delta_plen + suf.size());
+                req_prompt.assign(last_prompt_ids.begin(), last_prompt_ids.begin() + delta_plen);
+                req_prompt.insert(req_prompt.end(), suf.begin(), suf.end());
+            } else {
+                req_prompt = q4iq::parse_i64_csv_fast(ids_t.first, ids_t.second);
+            }
             if (req_prompt.empty()) {
                 printf("ERR empty_prompt\n");
                 fflush(stdout);
                 continue;
             }
+            last_prompt_ids = req_prompt;
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
                 printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);

@@ -23,6 +23,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import array
 import ipaddress
 import json
 import math
@@ -42,6 +43,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -83,8 +85,8 @@ CLIENT_WRITE_TIMEOUT_S = _env_float("QWEN4_CLIENT_WRITE_TIMEOUT", 10.0)
 CLIENT_CANCEL_DRAIN_WARN_S = _env_float("QWEN4_CLIENT_CANCEL_DRAIN_WARN", 5.0)
 
 
-def binary_supports_sampling(bin_path: Any) -> bool:
-    """Instant (<5 ms), zero-subprocess check for GEN_S lossless sampling support in native engine binary."""
+def _binary_contains_marker(bin_path: Any, marker: bytes) -> bool:
+    """Instant (<5 ms), zero-subprocess binary capability probe."""
     try:
         p = Path(bin_path)
         if not p.is_file():
@@ -93,18 +95,55 @@ def binary_supports_sampling(bin_path: Any) -> bool:
                 return False
             p = Path(resolved)
         overlap = b""
+        tail = max(16, len(marker))
         with open(p, "rb") as f:
             while True:
                 chunk = f.read(4 * 1024 * 1024)
                 if not chunk:
                     break
                 buf = overlap + chunk
-                if b"GEN_S" in buf:
+                if marker in buf:
                     return True
-                overlap = buf[-16:]
+                overlap = buf[-tail:]
         return False
     except OSError:
         return False
+
+
+def binary_supports_sampling(bin_path: Any) -> bool:
+    """Instant (<5 ms), zero-subprocess check for GEN_S lossless sampling support in native engine binary."""
+    return _binary_contains_marker(bin_path, b"GEN_S")
+
+
+def binary_supports_prefix_cache(bin_path: Any) -> bool:
+    """Instant (<5 ms), zero-subprocess check for --prefix-cache-slots support in native engine binary."""
+    return _binary_contains_marker(bin_path, b"--prefix-cache-slots")
+
+
+def _prompt_to_i64_array(ids: List[int]) -> array.array:
+    arr = array.array("q", ids)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr
+
+
+def _lcp_and_crc32(prev: array.array, cur: array.array) -> Tuple[int, int]:
+    """Fast C-speed memoryview binary-search LCP + IEEE CRC32 over little-endian int64 token IDs."""
+    n = min(len(prev), len(cur))
+    if n == 0:
+        return 0, 0
+    mp = memoryview(prev)
+    mc = memoryview(cur)
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if mp[:mid] == mc[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo == 0:
+        return 0, 0
+    return lo, zlib.crc32(mc[:lo]) & 0xFFFFFFFF
 
 
 def probe_gpu_memory() -> Dict[str, Any]:
@@ -762,9 +801,11 @@ class EngineWorker:
         self.sampling_enabled = sampling_enabled
         self.proc: Optional[subprocess.Popen[str]] = None
         self.lock = threading.Lock()
-        # Set from the engine's `CAPS cancel_sigusr1` handshake (see start()). Older binaries
+        # Set from the engine's `CAPS ...` handshake (see start()). Older binaries
         # do not print it, and sending SIGUSR1 to those would kill the engine process.
         self.cancel_supported = False
+        self.delta_prompt_supported = False
+        self._last_prompt_arr: Optional[array.array] = None
         self.start()
 
     def start(self) -> None:
@@ -795,6 +836,8 @@ class EngineWorker:
         )
         assert self.proc.stdout is not None
         self.cancel_supported = False
+        self.delta_prompt_supported = False
+        self._last_prompt_arr = None
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -805,11 +848,16 @@ class EngineWorker:
                 print("[serve] Engine READY (weights resident in VRAM).", flush=True)
                 return
             if s.startswith("CAPS"):
-                # e.g. `CAPS cancel_sigusr1`: the engine can abort a generation on SIGUSR1.
+                # e.g. `CAPS cancel_sigusr1 delta_prompt`
                 caps = set(s.split()[1:])
                 self.cancel_supported = "cancel_sigusr1" in caps and hasattr(signal, "SIGUSR1")
-                print(f"[serve] Engine caps: {' '.join(sorted(caps))}"
-                      f" (cancel={'on' if self.cancel_supported else 'off'})", flush=True)
+                self.delta_prompt_supported = "delta_prompt" in caps
+                print(
+                    f"[serve] Engine caps: {' '.join(sorted(caps))}"
+                    f" (cancel={'on' if self.cancel_supported else 'off'},"
+                    f" delta_prompt={'on' if self.delta_prompt_supported else 'off'})",
+                    flush=True,
+                )
                 continue
             if s:
                 print(f"[engine] {s}", flush=True)
@@ -849,6 +897,26 @@ class EngineWorker:
                     except Exception:
                         pass
         self.proc = None
+        self._last_prompt_arr = None
+
+    def _format_full_req(
+        self,
+        use_mode: str,
+        max_new: int,
+        stops_csv: str,
+        prompt_ids: List[int],
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        eff_seed: int,
+    ) -> str:
+        prompt_csv = ",".join(str(x) for x in prompt_ids)
+        if self.sampling_enabled:
+            return (
+                f"GEN_S {use_mode} {max_new} {float(temperature):.6g} {float(top_p):.6g} "
+                f"{int(top_k)} {eff_seed} {stops_csv} {prompt_csv}\n"
+            )
+        return f"GEN {use_mode} {max_new} {stops_csv} {prompt_csv}\n"
 
     def stream_tokens(
         self,
@@ -867,28 +935,52 @@ class EngineWorker:
         """
         use_mode = mode or self.default_mode
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
-        prompt_csv = ",".join(str(x) for x in prompt_ids)
-        if self.sampling_enabled:
-            eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
-            req_line = (
-                f"GEN_S {use_mode} {max_new} {float(temperature):.6g} {float(top_p):.6g} "
-                f"{int(top_k)} {eff_seed} {stops_csv} {prompt_csv}\n"
-            )
-        else:
-            req_line = f"GEN {use_mode} {max_new} {stops_csv} {prompt_csv}\n"
+        eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
 
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 self.start()
             assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-            try:
-                self.proc.stdin.write(req_line)
-                self.proc.stdin.flush()
-            except BrokenPipeError:
-                self.start()
-                assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-                self.proc.stdin.write(req_line)
-                self.proc.stdin.flush()
+
+            cur_arr: Optional[array.array] = None
+            used_delta = False
+            req_line = ""
+            if self.delta_prompt_supported and prompt_ids:
+                cur_arr = _prompt_to_i64_array(prompt_ids)
+                if self._last_prompt_arr is not None and len(self._last_prompt_arr) >= 64:
+                    lcp, crc = _lcp_and_crc32(self._last_prompt_arr, cur_arr)
+                    if lcp >= 64:
+                        suffix_csv = ",".join(str(x) for x in prompt_ids[lcp:]) if lcp < len(prompt_ids) else "-"
+                        if self.sampling_enabled:
+                            req_line = (
+                                f"GEN_DS {use_mode} {max_new} {float(temperature):.6g} {float(top_p):.6g} "
+                                f"{int(top_k)} {eff_seed} {stops_csv} {lcp} {crc:08x} {suffix_csv}\n"
+                            )
+                        else:
+                            req_line = f"GEN_D {use_mode} {max_new} {stops_csv} {lcp} {crc:08x} {suffix_csv}\n"
+                        used_delta = True
+            if not used_delta:
+                req_line = self._format_full_req(
+                    use_mode, max_new, stops_csv, prompt_ids, temperature, top_p, top_k, eff_seed
+                )
+
+            def _send(line_to_send: str) -> None:
+                assert self.proc is not None and self.proc.stdin is not None
+                try:
+                    self.proc.stdin.write(line_to_send)
+                    self.proc.stdin.flush()
+                except BrokenPipeError:
+                    self.start()
+                    assert self.proc is not None and self.proc.stdin is not None
+                    full_line = self._format_full_req(
+                        use_mode, max_new, stops_csv, prompt_ids, temperature, top_p, top_k, eff_seed
+                    )
+                    self.proc.stdin.write(full_line)
+                    self.proc.stdin.flush()
+
+            _send(req_line)
+            if cur_arr is not None and self.delta_prompt_supported:
+                self._last_prompt_arr = cur_arr
 
             finished = False
             try:
@@ -897,6 +989,7 @@ class EngineWorker:
                     if not line:
                         rc = self.proc.wait()
                         self.proc = None
+                        self._last_prompt_arr = None
                         finished = True
                         raise RuntimeError(f"Engine process crashed mid-generation (rc={rc})")
                     s = line.strip()
@@ -917,8 +1010,19 @@ class EngineWorker:
                         yield ("done", stats)
                         return
                     elif s.startswith("ERR "):
+                        err_msg = s[4:]
+                        if used_delta and err_msg == "prefix_mismatch":
+                            # Engine rejected the delta prefix (e.g. restarted or diverged);
+                            # seamlessly retry once with the full prompt.
+                            used_delta = False
+                            full_line = self._format_full_req(
+                                use_mode, max_new, stops_csv, prompt_ids, temperature, top_p, top_k, eff_seed
+                            )
+                            _send(full_line)
+                            continue
                         finished = True
-                        raise ValueError(s[4:])
+                        self._last_prompt_arr = None
+                        raise ValueError(err_msg)
             finally:
                 # If the client cancelled/disconnected mid-stream (Esc in OpenCode, Stop in the UI,
                 # closed tab, dropped Wi-Fi), tell the engine to stop NOW instead of burning the rest
@@ -1504,11 +1608,13 @@ class ServerContext:
         encoded = self.tokenizer.apply_chat_template(norm_msgs, **kwargs)
         # Newer transformers may return BatchEncoding or dict with 'input_ids'
         if hasattr(encoded, "get") and "input_ids" in encoded:
-            ids = list(encoded["input_ids"])
+            ids = encoded["input_ids"]
         elif isinstance(encoded, dict) and "input_ids" in encoded:
-            ids = list(encoded["input_ids"])
+            ids = encoded["input_ids"]
         else:
-            ids = list(encoded)
+            ids = encoded
+        if isinstance(ids, list) and (not ids or type(ids[0]) is int):
+            return ids, starts_in_think
         return [int(x) for x in ids], starts_in_think
 
 
@@ -1534,16 +1640,79 @@ class LightweightQwen4Tokenizer:
             raise ValueError(msg)
         env.globals["raise_exception"] = _raise
         self._tpl = env.from_string(tpl_text)
+        # Incremental suffix BPE cache: <|im_end|> (STOP_TOKEN_IM_END) is a special added
+        # token so HF `tokenizers` splits strictly around it before BPE; reusing cached
+        # prefix IDs up to the deepest matching <|im_end|> boundary is 100% bit-exact.
+        self._im_end_id = self.convert_tokens_to_ids("<|im_end|>")
+        self._cache_lock = threading.Lock()
+        self._cache_rendered = ""
+        self._cache_ids: List[int] = []
+        self._cache_bounds: List[Tuple[int, int]] = []  # (char_end, tok_end) after <|im_end|>
 
     def convert_tokens_to_ids(self, tok_str: str) -> int:
         tid = self._tok.token_to_id(tok_str)
         return int(tid) if tid is not None else -1
 
     def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
-        return [int(x) for x in self._tok.encode(text, add_special_tokens=add_special_tokens).ids]
+        ids = self._tok.encode(text, add_special_tokens=add_special_tokens).ids
+        return ids if (isinstance(ids, list) and (not ids or type(ids[0]) is int)) else [int(x) for x in ids]
 
     def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
         return self._tok.decode(ids, skip_special_tokens=skip_special_tokens)
+
+    def _encode_with_im_end_cache(self, rendered: str) -> List[int]:
+        im_end = self._im_end_id
+        with self._cache_lock:
+            prev_str = self._cache_rendered
+            prev_ids = self._cache_ids
+            prev_bounds = self._cache_bounds
+
+        if rendered == prev_str and prev_ids:
+            return list(prev_ids)
+
+        match_char = 0
+        match_tok = 0
+        kept_bounds: List[Tuple[int, int]] = []
+        if im_end >= 0 and prev_bounds:
+            rlen = len(rendered)
+            for idx in range(len(prev_bounds) - 1, -1, -1):
+                c_end, t_end = prev_bounds[idx]
+                if c_end <= rlen and rendered[c_end - 1] == prev_str[c_end - 1] and rendered[:c_end] == prev_str[:c_end]:
+                    match_char = c_end
+                    match_tok = t_end
+                    kept_bounds = prev_bounds[: idx + 1]
+                    break
+
+        if match_char > 0:
+            suffix = rendered[match_char:]
+            enc = self._tok.encode(suffix, add_special_tokens=False)
+            suf_ids = list(enc.ids)
+            full_ids = prev_ids[:match_tok] + suf_ids
+            new_bounds = list(kept_bounds)
+            offsets = getattr(enc, "offsets", None)
+            if im_end >= 0 and offsets and len(offsets) == len(suf_ids):
+                for i, tid in enumerate(suf_ids):
+                    if tid == im_end:
+                        off_end = offsets[i][1]
+                        if off_end > 0:
+                            new_bounds.append((match_char + off_end, match_tok + i + 1))
+        else:
+            enc = self._tok.encode(rendered, add_special_tokens=False)
+            full_ids = list(enc.ids)
+            new_bounds = []
+            offsets = getattr(enc, "offsets", None)
+            if im_end >= 0 and offsets and len(offsets) == len(full_ids):
+                for i, tid in enumerate(full_ids):
+                    if tid == im_end:
+                        off_end = offsets[i][1]
+                        if off_end > 0:
+                            new_bounds.append((off_end, i + 1))
+
+        with self._cache_lock:
+            self._cache_rendered = rendered
+            self._cache_ids = full_ids
+            self._cache_bounds = new_bounds
+        return list(full_ids)
 
     def apply_chat_template(
         self,
@@ -1568,7 +1737,7 @@ class LightweightQwen4Tokenizer:
         rendered = self._tpl.render(**tpl_kwargs)
         if not tokenize:
             return rendered
-        return self._tok.encode(rendered, add_special_tokens=False).ids
+        return self._encode_with_im_end_cache(rendered)
 
 
 def load_qwen4_tokenizer(tok_dir: Path) -> Any:
@@ -1772,6 +1941,7 @@ def make_handler(ctx: ServerContext):
 
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True  # avoid up to 40 ms TCP Delayed-ACK stall on streaming SSE chunks
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
@@ -3318,6 +3488,7 @@ def main() -> None:
     ap.add_argument("--default-top-k", type=int, default=20, help="Default top_k when omitted by client (Qwen4 official: 20)")
     ap.add_argument("--thinking-budget", type=int, default=0, help="Thinking tokens allowed per reply before the server closes the thinking block and lets the model answer (default: 0 = off; a request can set its own with `thinking_budget`)")
     ap.add_argument("--thinking-budget-note", default=DEFAULT_THINK_BUDGET_NOTE, help="Sentence written at the end of thinking that the budget cuts short ('' = none)")
+    ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
 
@@ -3443,6 +3614,22 @@ def main() -> None:
     else:
         sampling_enabled = False
 
+    bin_has_pc = binary_supports_prefix_cache(cmd[0]) if cmd else False
+    pc_already_set = ("--prefix-cache-slots" in cmd) or ("--no-prefix-cache" in cmd)
+    eff_pc_slots = 0
+    if not pc_already_set and bin_has_pc:
+        if args.prefix_cache_slots > 0:
+            eff_pc_slots = args.prefix_cache_slots
+            cmd.extend(["--prefix-cache-slots", str(eff_pc_slots)])
+        elif args.prefix_cache_slots < 0:
+            eff_pc_slots = 4
+            cmd.extend(["--prefix-cache-slots", str(eff_pc_slots)])
+    elif "--prefix-cache-slots" in cmd:
+        try:
+            eff_pc_slots = int(cmd[cmd.index("--prefix-cache-slots") + 1])
+        except Exception:
+            eff_pc_slots = 0
+
     try:
         worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
     except Exception:
@@ -3494,6 +3681,7 @@ def main() -> None:
         f"  Backend  : {backend_desc}\n"
         f"  Context  : {eff_max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n"
         f"  Sampling : {samp_desc}\n"
+        + (f"  Cache    : HybridPrefixCache ({eff_pc_slots} slots)\n" if eff_pc_slots > 0 else "")
         + (f"  Thinking : budget {ctx.thinking_budget:,} tok per reply, then a forced close\n" if ctx.thinking_budget > 0 else ""),
         flush=True,
     )
