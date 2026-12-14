@@ -284,6 +284,147 @@ def _replace_video_parts(obj):
         return copy.deepcopy(o)
 
     return rec(obj)
+
+
+_MEDIA_TYPES = ("image_url", "video", "video_url", "input_image", "image")
+
+
+def _media_part_to_openai(part: Any) -> Optional[Dict[str, Any]]:
+    """Native (Anthropic / Responses) media block -> canonical OpenAI content part.
+
+    Only inline payloads (base64 sources / data: URLs) are kept: the engine needs the raw
+    pixels, and a part that cannot be decoded must never reach the template (it would
+    render an <|image_pad|> with no matching IMG line). Returns None for anything else.
+    """
+    if not isinstance(part, dict):
+        return None
+    t = part.get("type")
+    if t in ("image_url", "input_image"):
+        u = part.get("image_url")
+        url = u.get("url") if isinstance(u, dict) else u
+        if isinstance(url, str) and url.startswith("data:") and "," in url:
+            return {"type": "image_url", "image_url": {"url": url}}
+        return None
+    if t == "image":
+        src = part.get("source")
+        if isinstance(src, dict):
+            if src.get("type") == "base64" and src.get("data"):
+                return {"type": "image_url", "image_url": {
+                    "url": f"data:{src.get('media_type') or 'image/png'};base64,{src['data']}"}}
+            if src.get("type") == "url":
+                url = src.get("url")
+                if isinstance(url, str) and url.startswith("data:") and "," in url:
+                    return {"type": "image_url", "image_url": {"url": url}}
+        return None
+    if t in ("video", "video_url"):
+        u = part.get("video") or part.get("video_url")
+        url = u.get("url") if isinstance(u, dict) else u
+        if isinstance(url, str) and url.startswith("data:") and "," in url:
+            return part
+        return None
+    return None
+
+
+def _strip_history_media(messages: List[Dict[str, Any]]) -> None:
+    """Only the LAST user message keeps its media; earlier turns get a text placeholder.
+
+    Re-sending a video in every request re-uploads/re-decodes/re-encodes it and buries
+    the new image under thousands of stale vision pads.
+    """
+    if not isinstance(messages, list) or not messages:
+        return
+    last_user = -1
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user = i
+    for i, m in enumerate(messages):
+        if i == last_user or not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _MEDIA_TYPES for p in c):
+            m["content"] = [
+                p if not (isinstance(p, dict) and p.get("type") in _MEDIA_TYPES)
+                else {"type": "text", "text": "[media omitted from history]"}
+                for p in c
+            ]
+
+
+def _expand_media_pads(prompt_ids, media, pad_id, tokenizer):
+    """Expand each single-pad run in content order and build the engine IMG / IMG2 lines.
+
+    Returns (prompt_ids, lines, error_message); error_message is None on success.
+    """
+    lines: List[str] = []
+    import base64 as _b64
+    queue = []
+    for kind, payload in media:
+        if kind == "img":
+            d = _decode_image_to_768_rgb(payload)  # smart-resized (w, h, b64)
+            if d is None:
+                return prompt_ids, lines, "image input requires Pillow on the server (pip install pillow)"
+            queue.append(("img", d))
+        else:
+            dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
+            if dec is None:
+                return prompt_ids, lines, "video decode failed (ffmpeg required)"
+            vw, vh, frames, fps_eff = dec
+            groups = []
+            step = 2.0 / fps_eff  # seconds per sampled frame
+            fi = 0
+            gj = 0
+            while fi < len(frames):
+                f0 = frames[fi]
+                f1 = frames[fi + 1] if fi + 1 < len(frames) else f0
+                groups.append((vw, vh, f0, f1, gj * step + step / 2))
+                gj += 1
+                fi += 2
+            queue.append(("vid", groups))
+    # expand each single-pad run in place, in content order
+    out = []
+    qi = 0
+    i = 0
+    n_ids = len(prompt_ids)
+    while i < n_ids:
+        if prompt_ids[i] == pad_id:
+            j = i
+            while j < n_ids and prompt_ids[j] == pad_id:
+                j += 1
+            if qi >= len(queue):
+                return prompt_ids, lines, "media/pad run count mismatch after template encoding"
+            kind, payload = queue[qi]
+            qi += 1
+            if kind == "img":
+                w, h, b = payload
+                cells = (w // 32) * (h // 32)
+                p0 = len(out)
+                out.extend([pad_id] * cells)
+                lines.append(f"IMG {w} {h} {pad_id} {w // 32} {h // 32} {p0} {b}\n")
+            else:
+                for (vw, vh, f0, f1, mid) in payload:
+                    ts_tok = tokenizer.encode(f"<{mid:.1f} seconds>", add_special_tokens=False)
+                    cells = (vw // 32) * (vh // 32)
+                    p0 = len(out) + len(ts_tok)
+                    out.extend(ts_tok)
+                    out.extend([pad_id] * cells)
+                    lines.append(f"IMG2 {vw} {vh} {pad_id} {vw // 32} {vh // 32} {p0} "
+                                 f"{_b64.b64encode(f0).decode()} {_b64.b64encode(f1).decode()}\n")
+            i = j
+            continue
+        out.append(prompt_ids[i])
+        i += 1
+    if qi != len(queue):
+        return prompt_ids, lines, "media/pad run count mismatch after template encoding"
+    prompt_ids = out
+    import sys as _sys
+    try:
+        print(f"[media] queue={[(k, (len(p) if k == 'vid' else 1)) for k, p in queue]} "
+              f"runs_expanded={qi} lines={len(lines)} ids={len(prompt_ids)}",
+              file=_sys.stderr, flush=True)
+    except Exception:
+        pass  # logging must never break the request path
+    return prompt_ids, lines, None
+
+
 def detect_thinking_loop(
     tokens: List[int],
     min_period: int = 6,
@@ -941,11 +1082,15 @@ def _anthropic_content_text(content: Any) -> str:
     return str(content)
 
 
-def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+def anthropic_to_openai(body: Dict[str, Any], *, keep_media: bool = False) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]], Dict[str, Any]]:
     """Shared Anthropic Messages -> (OpenAI messages, tools, fake OpenAI body).
 
     Used by both /v1/messages and /v1/messages/count_tokens so their token
     accounting (and reasoning settings) can never drift apart.
+
+    keep_media=True keeps decodable image/video blocks as OpenAI content parts in
+    their original block order (the template then renders one <|image_pad|> per
+    part); the default leaves the text-only conversion byte-identical.
     """
     oa_msgs: List[Dict[str, Any]] = []
     sys_val = body.get("system")
@@ -965,6 +1110,7 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
             oa_msgs.append({"role": role, "content": str(content)})
             continue
         text_parts: List[str] = []
+        ordered_parts: List[Dict[str, Any]] = []
         tool_calls: List[Dict[str, Any]] = []
         tool_results: List[Dict[str, Any]] = []
         for blk in content:
@@ -973,6 +1119,8 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
             btype = blk.get("type")
             if btype == "text":
                 text_parts.append(str(blk.get("text", "")))
+                if keep_media:
+                    ordered_parts.append({"type": "text", "text": str(blk.get("text", ""))})
             elif btype == "tool_use":
                 tool_calls.append({
                     "id": blk.get("id") or f"call_{uuid.uuid4().hex[:12]}",
@@ -993,6 +1141,12 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
                 txt = blk.get("thinking") or blk.get("text") or ""
                 if txt:
                     text_parts.append(str(txt))
+                    if keep_media:
+                        ordered_parts.append({"type": "text", "text": str(txt)})
+            elif keep_media:
+                mp = _media_part_to_openai(blk)
+                if mp is not None:
+                    ordered_parts.append(mp)
         if role == "assistant":
             msg_obj: Dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
             if tool_calls:
@@ -1001,7 +1155,9 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
         else:
             for tr in tool_results:
                 oa_msgs.append(tr)
-            if text_parts:
+            if keep_media and any(p.get("type") != "text" for p in ordered_parts):
+                oa_msgs.append({"role": role, "content": ordered_parts})
+            elif text_parts:
                 oa_msgs.append({"role": role, "content": "\n".join(text_parts)})
             elif not tool_results:
                 oa_msgs.append({"role": role, "content": ""})
@@ -2945,18 +3101,33 @@ def make_handler(ctx: ServerContext):
                 self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "stop_sequences must be a list of non-empty strings"}})
                 return
 
-            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)  # shape validated in do_POST via _validate_body
+            oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body, keep_media=True)  # shape validated in do_POST via _validate_body
 
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
             max_tokens = _max_tokens(body, "anthropic", ctx.default_max_tokens)
             max_tokens = min(max_tokens, max(1, ctx.max_seq))  # bound runaway lengths; handlers also clamp by context below
 
+            # strip media from history: only the LAST user message keeps its media.
+            _strip_history_media(oa_msgs)
+            # media in content order (images and videos interleaved). The template
+            # renders one <|image_pad|> per image part; video parts are replaced by
+            # dummy image parts so their pads anchor at the original content position.
+            media = _walk_media_parts(oa_msgs)
+            enc_msgs = _replace_video_parts(oa_msgs) if any(k == "vid" for k, _ in media) else oa_msgs
             try:
-                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
+                prompt_ids, starts_in_think = ctx.encode_chat(enc_msgs, oa_tools, fake_oa_body)
             except Exception as e:
                 self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
                 return
+
+            pad_id = ctx.image_pad_id()
+            lines: List[str] = []
+            if media:
+                prompt_ids, lines, media_err = _expand_media_pads(prompt_ids, media, pad_id, ctx.tokenizer)
+                if media_err:
+                    self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": media_err}})
+                    return
 
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
             in_toks = len(prompt_ids)
@@ -2999,6 +3170,7 @@ def make_handler(ctx: ServerContext):
                         gen = ctx.stream_reply(
                             prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                            img_lines=lines,
                             **extra_kw,
                         )
                         for ev_type, payload in gen:
@@ -3196,6 +3368,7 @@ def make_handler(ctx: ServerContext):
                 gen = ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                    img_lines=lines,
                     **extra_kw,
                 )
                 for ev_type, payload in gen:
@@ -3335,6 +3508,20 @@ def make_handler(ctx: ServerContext):
                         role = item.get("role", "user")
                         c = item.get("content", "")
                         if isinstance(c, list):
+                            parts: List[Dict[str, Any]] = []
+                            has_media = False
+                            for x in c:
+                                if not isinstance(x, dict):
+                                    continue
+                                mp = _media_part_to_openai(x)
+                                if mp is not None:
+                                    parts.append(mp)
+                                    has_media = True
+                                elif "text" in x:
+                                    parts.append({"type": "text", "text": x.get("text", "")})
+                            if has_media:
+                                oa_msgs.append({"role": role, "content": parts})
+                                continue
                             c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and "text" in x)
                         oa_msgs.append({"role": role, "content": str(c)})
             if not oa_msgs:
@@ -3360,11 +3547,26 @@ def make_handler(ctx: ServerContext):
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
             max_tokens = min(_max_tokens(body, "responses", ctx.default_max_tokens), max(1, ctx.max_seq))
+            # strip media from history: only the LAST user message keeps its media.
+            _strip_history_media(oa_msgs)
+            # media in content order (images and videos interleaved). The template
+            # renders one <|image_pad|> per image part; video parts are replaced by
+            # dummy image parts so their pads anchor at the original content position.
+            media = _walk_media_parts(oa_msgs)
+            enc_msgs = _replace_video_parts(oa_msgs) if any(k == "vid" for k, _ in media) else oa_msgs
             try:
-                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, body)
+                prompt_ids, starts_in_think = ctx.encode_chat(enc_msgs, oa_tools, body)
             except Exception as e:
                 self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
                 return
+
+            pad_id = ctx.image_pad_id()
+            lines: List[str] = []
+            if media:
+                prompt_ids, lines, media_err = _expand_media_pads(prompt_ids, media, pad_id, ctx.tokenizer)
+                if media_err:
+                    self._send_json(400, {"error": {"message": media_err, "type": "invalid_request_error"}})
+                    return
 
             resp_id = f"resp_{uuid.uuid4().hex[:24]}"
             msg_item_id = f"msg_{uuid.uuid4().hex[:20]}"
@@ -3400,6 +3602,7 @@ def make_handler(ctx: ServerContext):
                         for ev_type, payload in ctx.stream_reply(
                             prompt_ids, max_tokens, think_budget,
                             mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                            img_lines=lines,
                             **extra_kw,
                         ):
                             if ev_type == "done":
@@ -3525,6 +3728,7 @@ def make_handler(ctx: ServerContext):
                 for ev_type, payload in ctx.stream_reply(
                     prompt_ids, max_tokens, think_budget,
                     mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                    img_lines=lines,
                     **extra_kw,
                 ):
                     if ev_type == "done":
