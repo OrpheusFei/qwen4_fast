@@ -2046,7 +2046,8 @@ class ServerContext:
             gen = self.worker.stream_tokens(
                 prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
                 mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
-                img_lines=img_lines if not written else None,
+                # Each prefill consumes the queued media, including the thinking phase.
+                img_lines=img_lines,
                 **extra_pen,
             )
             try:
