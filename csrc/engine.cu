@@ -117,6 +117,8 @@ __global__ void k_set_spec_step_args(
     }                                                                    \
 } while (0)
 
+#include "prefix_cache.cuh"
+
 // Hardware Programmatic Dependent Launch (PDL) launcher for Hopper/Blackwell sm_120a!
 // Safe inside CUDA Graph stream capture; only used on downstream kernels that execute PDL_WAIT().
 template<typename KernelFn, typename... Args>
@@ -563,6 +565,13 @@ struct Qwen4Engine {
     // Persistent states
     int64_t* d_ple_prev_ctx = nullptr;         // [2]
     __nv_bfloat16* d_ple_conv_state = nullptr; // [9, 8192]
+    int prefix_cache_slots = 0;                // opt-in via --prefix-cache-slots (default 0 in CLI, auto 4 in serve.py)
+    uint64_t pf_last_reused = 0, pf_last_prefilled = 0;
+    q4iq::HybridPrefixCacheT<__nv_bfloat16, GDN_CONV_DIM, HC_DIM, 10, DFLASH_SLIDING_WIN, DFLASH_NUM_LAYERS> prefix_cache;
+    // Persistent incremental 4-gram index (avoids 25-200+ ms rebuild on follow-up turns at 128K-1M context)
+    struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
+    std::unordered_map<uint64_t, PosRing> persist_ngram4_pos;
+    std::vector<int64_t>                  persist_ngram4_toks;
 
     // 30 GDN layers (mapped by gdn_idx = l - l/4)
     __nv_bfloat16* d_gdn_conv_state[30];       // [3, 8192]
@@ -1766,30 +1775,21 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMalloc(&d_commit_path,   8 * sizeof(int8_t)));
         CUDA_CHECK(cudaMalloc(&d_tree_temp,     sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_suf_hint,      sizeof(SuffixHint)));
+        if (prefix_cache_slots > 0) {
+            prefix_cache.init(prefix_cache_slots, true);
+        }
     }
 
-    void reset_state() {
-        int64_t eos2[2] = {PLE_EOS_TOKEN_ID, PLE_EOS_TOKEN_ID};
-        CUDA_CHECK(cudaMemcpyAsync(d_ple_prev_ctx, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
+    void reset_scratch_only(int pos_val = 0) {
         int64_t mask_init[8] = {
             0, DFLASH_MASK_TOKEN_ID, DFLASH_MASK_TOKEN_ID, DFLASH_MASK_TOKEN_ID,
             DFLASH_MASK_TOKEN_ID, DFLASH_MASK_TOKEN_ID, DFLASH_MASK_TOKEN_ID, DFLASH_MASK_TOKEN_ID
         };
         CUDA_CHECK(cudaMemcpyAsync(d_df_mask_ids, mask_init, sizeof(mask_init), cudaMemcpyHostToDevice, stream));
         int zero_pos = 0;
-        CUDA_CHECK(cudaMemcpyAsync(d_pos, &zero_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_pos_commit, &zero_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos_val, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos_commit, &pos_val, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_num_extra, &zero_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
-        for (int i = 0; i < 30; ++i) {
-            CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state[i], 0, 3 * GDN_CONV_DIM * sizeof(__nv_bfloat16), stream));
-            CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float), stream));
-        }
-        if (qsa_sparse && kv_mode != 0) {
-            for (int i = 0; i < 10; ++i) {
-                CUDA_CHECK(cudaMemsetAsync(d_idx_tail[i], 0, 3 * QSA_INDEX_HEAD_DIM * sizeof(__nv_bfloat16), stream));
-            }
-        }
         // Zero all self-zeroing Split-K & MoE FP32 accumulators ONCE!
         for (int p = 0; p < 2; ++p) {
             CUDA_CHECK(cudaMemsetAsync(d_hc_down_f32[p], 0, MAX_B * HC_LOWRANK * sizeof(float), stream));
@@ -1811,6 +1811,23 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &tree_temp, sizeof(float), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHint), stream));
         k_set_linear_tree_spec<<<1, 1, 0, stream>>>(d_tree_spec);
+    }
+
+    void reset_state() {
+        prefix_cache.invalidate_all();
+        int64_t eos2[2] = {PLE_EOS_TOKEN_ID, PLE_EOS_TOKEN_ID};
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_prev_ctx, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
+        for (int i = 0; i < 30; ++i) {
+            CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state[i], 0, 3 * GDN_CONV_DIM * sizeof(__nv_bfloat16), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float), stream));
+        }
+        if (qsa_sparse && kv_mode != 0) {
+            for (int i = 0; i < 10; ++i) {
+                CUDA_CHECK(cudaMemsetAsync(d_idx_tail[i], 0, 3 * QSA_INDEX_HEAD_DIM * sizeof(__nv_bfloat16), stream));
+            }
+        }
+        reset_scratch_only(0);
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -4140,16 +4157,34 @@ struct Qwen4Engine {
                     prompt_ids.size(), max_new_tokens, max_seq, prompt_ids.size() + max_new_tokens);
             std::exit(1);
         }
-        reset_state();
+        pf_last_reused = 0;
+        pf_last_prefilled = 0;
         std::vector<int64_t> hist;
         hist.reserve(prompt_ids.size() + max_new_tokens);
 
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        const bool use_sampling = (enable_sampling && sample_cfg.needs_topk());
         std::mt19937_64 rng(sample_cfg.seed);
+        q4_sample::TokenTracker tracker;
+        if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         const bool use_short_graph = (qsa_sparse && kv_mode != 0 && (int)prompt_ids.size() + max_new_tokens <= QSA_TOKEN_BUDGET + 3);
         auto pt0 = std::chrono::high_resolution_clock::now();
-        int pos = 0;
+        int start_pos = 0;
+        int slot_idx = (use_chunked_prefill && (int)prompt_ids.size() > 32) ? prefix_cache.find_best_slot(prompt_ids, false) : -1;
+        if (slot_idx >= 0) {
+            start_pos = prefix_cache.restore_checkpoint(
+                slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev_ctx,
+                (qsa_sparse && kv_mode != 0) ? d_idx_tail : nullptr,
+                d_df_k_cache, d_df_v_cache, false, stream);
+            reset_scratch_only(start_pos);
+            prefix_cache.invalidate_after(start_pos);
+            hist.assign(prompt_ids.begin(), prompt_ids.begin() + start_pos);
+            pf_last_reused = (uint64_t)start_pos;
+        } else {
+            reset_state();
+        }
+        int pos = start_pos;
         int64_t next_tok = 0;
+        const int ckpt_target = prefix_cache.enabled ? ((((int)prompt_ids.size() - 1) / pf_max_c) * pf_max_c) : 0;
         if (use_chunked_prefill && (int)prompt_ids.size() > 32) {
             while (pos < (int)prompt_ids.size()) {
                 int chunk = std::min(pf_max_c, (int)prompt_ids.size() - pos);
@@ -4159,12 +4194,19 @@ struct Qwen4Engine {
                 forward_prefill_chunk(prompt_ids.data() + pos, chunk, pos, ple_a, ple_b, false, is_last);
                 for (int i = 0; i < chunk; ++i) hist.push_back(prompt_ids[pos + i]);
                 pos += chunk;
+                if (prefix_cache.enabled && pos == ckpt_target && pos > start_pos) {
+                    prefix_cache.save_checkpoint(
+                        pos, prompt_ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev_ctx,
+                        (qsa_sparse && kv_mode != 0) ? d_idx_tail : nullptr,
+                        d_df_k_cache, d_df_v_cache, false, stream);
+                }
                 if (is_last) {
                     if (use_sampling) {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
-                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
+                        tracker.on_emit(next_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4188,7 +4230,8 @@ struct Qwen4Engine {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         int off = (chunk - 1) * q4_sample::SAMPLE_TOPK;
-                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg), rng);
+                        next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg, &tracker), rng);
+                        tracker.on_emit(next_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4198,8 +4241,9 @@ struct Qwen4Engine {
             }
         }
         auto pt1 = std::chrono::high_resolution_clock::now();
+        pf_last_prefilled = (uint64_t)((int)prompt_ids.size() - start_pos);
         last_ttft_s = std::chrono::duration<double>(pt1 - pt0).count();
-        last_prefill_tps = (last_ttft_s > 0.0) ? ((double)prompt_ids.size() / last_ttft_s) : 0.0;
+        last_prefill_tps = (last_ttft_s > 0.0) ? ((double)pf_last_prefilled / last_ttft_s) : 0.0;
 
         std::vector<int64_t> gen;
         gen.push_back(next_tok);
@@ -4222,7 +4266,8 @@ struct Qwen4Engine {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
+                tracker.on_emit(next_tok);
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4252,17 +4297,35 @@ struct Qwen4Engine {
                     prompt_ids.size(), max_new_tokens, max_seq, prompt_ids.size() + max_new_tokens + 8);
             std::exit(1);
         }
-        reset_state();
+        pf_last_reused = 0;
+        pf_last_prefilled = 0;
         std::vector<int64_t> hist;
         hist.reserve(prompt_ids.size() + max_new_tokens + 16);
 
-        const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
+        const bool use_sampling = (enable_sampling && sample_cfg.needs_topk());
         std::mt19937_64 rng(sample_cfg.seed);
+        q4_sample::TokenTracker tracker;
+        if (use_sampling) tracker.init(prompt_ids, sample_cfg);
         const bool use_short_graph = (qsa_sparse && kv_mode != 0 && (int)prompt_ids.size() + max_new_tokens <= QSA_TOKEN_BUDGET + 3);
         auto pt0 = std::chrono::high_resolution_clock::now();
-        int pos = 0;
+        int start_pos = 0;
+        int slot_idx = (use_chunked_prefill && (int)prompt_ids.size() > 32) ? prefix_cache.find_best_slot(prompt_ids, true) : -1;
+        if (slot_idx >= 0) {
+            start_pos = prefix_cache.restore_checkpoint(
+                slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev_ctx,
+                (qsa_sparse && kv_mode != 0) ? d_idx_tail : nullptr,
+                d_df_k_cache, d_df_v_cache, true, stream);
+            reset_scratch_only(start_pos);
+            prefix_cache.invalidate_after(start_pos);
+            hist.assign(prompt_ids.begin(), prompt_ids.begin() + start_pos);
+            pf_last_reused = (uint64_t)start_pos;
+        } else {
+            reset_state();
+        }
+        int pos = start_pos;
         int64_t anchor_tok = 0;
-        const int df_win_start = std::max(0, (int)prompt_ids.size() - DFLASH_SLIDING_WIN);
+        const int ckpt_target = prefix_cache.enabled ? ((((int)prompt_ids.size() - 1) / pf_max_c) * pf_max_c) : 0;
+        const int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : (int)prompt_ids.size()) - DFLASH_SLIDING_WIN);
         if (use_chunked_prefill && (int)prompt_ids.size() > 32) {
             while (pos < (int)prompt_ids.size()) {
                 int chunk = std::min(pf_max_c, (int)prompt_ids.size() - pos);
@@ -4272,7 +4335,7 @@ struct Qwen4Engine {
                 bool is_last  = (pos + chunk == (int)prompt_ids.size());
                 forward_prefill_chunk(prompt_ids.data() + pos, chunk, pos, ple_a, ple_b, need_aux, is_last);
                 if (need_aux) {
-                    int skip = std::max(0, df_win_start - pos);
+                    int skip = std::max({0, df_win_start - pos, chunk - DFLASH_SLIDING_WIN});
                     for (int off = skip; off < chunk; off += 8) {
                         int n = std::min(8, chunk - off);
                         CUDA_CHECK(cudaMemcpyAsync(
@@ -4286,12 +4349,19 @@ struct Qwen4Engine {
                 }
                 for (int i = 0; i < chunk; ++i) hist.push_back(prompt_ids[pos + i]);
                 pos += chunk;
+                if (prefix_cache.enabled && pos == ckpt_target && pos > start_pos) {
+                    prefix_cache.save_checkpoint(
+                        pos, prompt_ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev_ctx,
+                        (qsa_sparse && kv_mode != 0) ? d_idx_tail : nullptr,
+                        d_df_k_cache, d_df_v_cache, true, stream);
+                }
                 if (is_last) {
                     if (use_sampling) {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
-                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
+                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg, &tracker), rng);
+                        tracker.on_emit(anchor_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4317,7 +4387,8 @@ struct Qwen4Engine {
                         CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)chunk * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         int off = (chunk - 1) * q4_sample::SAMPLE_TOPK;
-                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg), rng);
+                        anchor_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin + off, h_topk_i_pin + off, sample_cfg, &tracker), rng);
+                        tracker.on_emit(anchor_tok);
                     } else {
                         CUDA_CHECK(cudaMemcpyAsync(h_pred_pin, d_tok_out, chunk * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4327,8 +4398,9 @@ struct Qwen4Engine {
             }
         }
         auto pt1 = std::chrono::high_resolution_clock::now();
+        pf_last_prefilled = (uint64_t)((int)prompt_ids.size() - start_pos);
         last_ttft_s = std::chrono::duration<double>(pt1 - pt0).count();
-        last_prefill_tps = (last_ttft_s > 0.0) ? ((double)prompt_ids.size() / last_ttft_s) : 0.0;
+        last_prefill_tps = (last_ttft_s > 0.0) ? ((double)pf_last_prefilled / last_ttft_s) : 0.0;
 
         // Populate dynamic prompt+output token shortlist bonus (any unique token >= df_vocab_limit)
         std::unordered_set<int> seen_extra;
@@ -4362,12 +4434,12 @@ struct Qwen4Engine {
         uint64_t pending_path_packed = 0x0706050403020100ULL;
         const float eff_tree_temp = (tree_temp <= 0.0f)
             ? 0.0f
-            : (use_sampling
+            : ((sample_cfg.temp > 0.0f)
                 ? ((tree_temp_sample >= 0.0f) ? tree_temp_sample : std::max(tree_temp, sample_cfg.temp * 1.25f))
                 : tree_temp);
         // Wave 25: O(1) 4-gram hash ring for full-context (up to 1M) suffix matching & Lattice-DDTree grafting!
-        struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
-        std::unordered_map<uint64_t, PosRing> ngram4_pos;
+        // Persistent incremental index: on follow-up turns sharing a prefix, only index the newly appended tail.
+        auto& ngram4_pos = persist_ngram4_pos;
         auto hash4 = [](int64_t a, int64_t b, int64_t c, int64_t d) -> uint64_t {
             uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
             h ^= (uint64_t)b * 0xBF58476D1CE4E5B9ULL;
@@ -4382,8 +4454,20 @@ struct Qwen4Engine {
             ring.n++;
         };
         if (use_suffix) {
-            ngram4_pos.reserve(std::min<size_t>(hist.size(), 65536));
-            for (int i = 3; i < (int)hist.size(); ++i) insert4(i);
+            const int target_idx_len = (int)hist.size();
+            const bool prefix_match = !persist_ngram4_toks.empty()
+                && persist_ngram4_toks.size() <= (size_t)target_idx_len
+                && std::memcmp(persist_ngram4_toks.data(), hist.data(),
+                               persist_ngram4_toks.size() * sizeof(int64_t)) == 0;
+            int idx_start = 3;
+            if (prefix_match) {
+                idx_start = std::max(3, (int)persist_ngram4_toks.size());
+            } else {
+                ngram4_pos.clear();
+                ngram4_pos.reserve(std::min<size_t>((size_t)target_idx_len + 4096, 262144));
+            }
+            for (int i = idx_start; i < target_idx_len; ++i) insert4(i);
+            persist_ngram4_toks.assign(hist.begin(), hist.begin() + target_idx_len);
         }
 
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -4494,9 +4578,11 @@ struct Qwen4Engine {
                     auto dist = q4_sample::build_sample_dist(
                         h_topk_v_pin + cur * q4_sample::SAMPLE_TOPK,
                         h_topk_i_pin + cur * q4_sample::SAMPLE_TOPK,
-                        sample_cfg
+                        sample_cfg,
+                        &tracker
                     );
                     target_tok = q4_sample::sample_from_dist(dist, rng);
+                    tracker.on_emit(target_tok);
                 } else {
                     target_tok = target_preds[cur];
                 }
@@ -4528,7 +4614,13 @@ struct Qwen4Engine {
 
             for (int i = 0; i < acc_len; ++i) {
                 hist.push_back(accepted_toks[i]);
-                if (use_suffix) insert4((int)hist.size() - 1);
+                if (use_suffix) {
+                    const int new_idx = (int)hist.size() - 1;
+                    insert4(new_idx);
+                    if (persist_ngram4_toks.size() == (size_t)new_idx) {
+                        persist_ngram4_toks.push_back(hist[new_idx]);
+                    }
+                }
                 if (df_vocab_limit < VOCAB_SIZE && n_extra < 512 &&
                     accepted_toks[i] >= df_vocab_limit && accepted_toks[i] < VOCAB_SIZE &&
                     seen_extra.insert((int)accepted_toks[i]).second) {
@@ -5610,6 +5702,7 @@ int main(int argc, char** argv) {
     bool qsa_sparse          = true;
     bool no_chunked_prefill  = false;
     bool allow_sampling      = false;
+    int  prefix_cache_slots  = 0;
     q4_sample::SampleConfig sample_cfg;
 
     for (int i = 1; i < argc; ++i) {
@@ -5694,16 +5787,16 @@ int main(int argc, char** argv) {
         else if (a == "--top-p" && i + 1 < argc) sample_cfg.top_p = (float)atof(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) sample_cfg.top_k = atoi(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) sample_cfg.seed = (uint64_t)std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--presence-penalty" && i + 1 < argc)   { sample_cfg.presence_penalty = (float)atof(argv[++i]); if (sample_cfg.presence_penalty != 0.0f) allow_sampling = true; }
+        else if (a == "--frequency-penalty" && i + 1 < argc)  { sample_cfg.frequency_penalty = (float)atof(argv[++i]); if (sample_cfg.frequency_penalty != 0.0f) allow_sampling = true; }
+        else if (a == "--repetition-penalty" && i + 1 < argc) { sample_cfg.repetition_penalty = (float)atof(argv[++i]); if (sample_cfg.repetition_penalty != 1.0f) allow_sampling = true; }
+        else if (a == "--min-p" && i + 1 < argc) sample_cfg.min_p = (float)atof(argv[++i]);
+        else if (a == "--prefix-cache-slots" && i + 1 < argc) prefix_cache_slots = atoi(argv[++i]);
+        else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
     }
 
     auto parse_ids = [](const std::string& s) {
-        std::vector<int64_t> out;
-        std::stringstream ss(s);
-        std::string tok;
-        while (std::getline(ss, tok, ',')) {
-            if (!tok.empty()) out.push_back(std::stoll(tok));
-        }
-        return out;
+        return q4iq::parse_i64_csv_fast(s);
     };
 
     std::vector<std::vector<int64_t>> prompts;
@@ -5766,6 +5859,7 @@ int main(int argc, char** argv) {
     eng.qsa_sparse       = qsa_sparse;
     eng.use_chunked_prefill = !no_chunked_prefill;
     eng.enable_sampling  = allow_sampling;
+    eng.prefix_cache_slots = prefix_cache_slots;
     eng.sample_cfg       = sample_cfg;
     if (!stop_ids_str.empty()) {
         for (int64_t sid : parse_ids(stop_ids_str)) eng.stop_ids.insert(sid);
@@ -5796,57 +5890,163 @@ int main(int argc, char** argv) {
         const auto default_stops = eng.stop_ids;
         const auto default_sample = eng.sample_cfg;
 #if defined(SIGUSR1)
-        // Advertise cancellation so tools/serve.py knows SIGUSR1 is safe to send.
+        // Advertise cancellation + delta_prompt + sample_penalties IPC so tools/serve.py knows all are supported.
         std::signal(SIGUSR1, q4_on_cancel_signal);
-        printf("CAPS cancel_sigusr1\n");
+        printf("CAPS cancel_sigusr1 delta_prompt sample_penalties\n");
+        fflush(stdout);
+#else
+        printf("CAPS delta_prompt sample_penalties\n");
         fflush(stdout);
 #endif
         printf("READY\n");
         fflush(stdout);
+        std::ios::sync_with_stdio(false);
+        std::cin.tie(nullptr);
+        std::vector<int64_t> last_prompt_ids;
         std::string line;
         while (std::getline(std::cin, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (line == "QUIT") break;
-            std::istringstream iss(line);
-            std::string cmd, req_mode, req_stops, req_ids;
+            const char* p = line.data();
+            const char* end = p + line.size();
+            auto next_tok = [&]() -> std::pair<const char*, size_t> {
+                while (p < end && (*p == ' ' || *p == '\t')) ++p;
+                const char* s0 = p;
+                while (p < end && *p != ' ' && *p != '\t') ++p;
+                return {s0, (size_t)(p - s0)};
+            };
+            auto parse_i32_tok = [&](int& out_v) -> bool {
+                auto t = next_tok();
+                if (t.second == 0) return false;
+                auto r = std::from_chars(t.first, t.first + t.second, out_v);
+                return r.ec == std::errc{} && r.ptr == t.first + t.second;
+            };
+            auto parse_u64_tok = [&](uint64_t& out_v, int base = 10) -> bool {
+                auto t = next_tok();
+                if (t.second == 0) return false;
+                auto r = std::from_chars(t.first, t.first + t.second, out_v, base);
+                return r.ec == std::errc{} && r.ptr == t.first + t.second;
+            };
+            auto parse_f32_tok = [&](float& out_v) -> bool {
+                auto t = next_tok();
+                if (t.second == 0) return false;
+                std::string tmp(t.first, t.second);
+                char* ep = nullptr;
+                out_v = std::strtof(tmp.c_str(), &ep);
+                return ep == tmp.c_str() + tmp.size();
+            };
+
+            auto cmd_t = next_tok();
+            std::string cmd(cmd_t.first, cmd_t.second);
+            std::string req_mode, req_stops;
             int req_max_new = 512;
             eng.sample_cfg = default_sample;
-            if (!(iss >> cmd)) {
-                printf("ERR bad_request\n");
-                fflush(stdout);
-                continue;
-            }
-            if (cmd == "GEN_S") {
+            bool is_delta = false;
+            size_t delta_plen = 0;
+            uint32_t delta_crc = 0;
+
+            if (cmd == "GEN_S" || cmd == "GEN_DS" || cmd == "GEN_SP" || cmd == "GEN_DSP") {
+                is_delta = (cmd == "GEN_DS" || cmd == "GEN_DSP");
+                const bool has_pen = (cmd == "GEN_SP" || cmd == "GEN_DSP");
+                auto mode_t = next_tok();
                 float r_temp = 0.0f, r_top_p = 1.0f;
+                float r_pres = 0.0f, r_freq = 0.0f, r_rep = 1.0f, r_minp = 0.0f;
                 int r_top_k = 0;
                 uint64_t r_seed = 42ULL;
-                if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops >> req_ids)) {
+                if (mode_t.second == 0 || !parse_i32_tok(req_max_new) || !parse_f32_tok(r_temp) ||
+                    !parse_f32_tok(r_top_p) || !parse_i32_tok(r_top_k) || !parse_u64_tok(r_seed)) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
                 }
-                eng.sample_cfg.temp  = r_temp;
-                eng.sample_cfg.top_p = r_top_p;
-                eng.sample_cfg.top_k = r_top_k;
-                eng.sample_cfg.seed  = r_seed;
-            } else if (cmd == "GEN") {
-                if (!(iss >> req_mode >> req_max_new >> req_stops >> req_ids)) {
+                if (has_pen) {
+                    if (!parse_f32_tok(r_pres) || !parse_f32_tok(r_freq) ||
+                        !parse_f32_tok(r_rep) || !parse_f32_tok(r_minp)) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                }
+                req_mode.assign(mode_t.first, mode_t.second);
+                auto stops_t = next_tok();
+                if (stops_t.second == 0) { printf("ERR bad_request\n"); fflush(stdout); continue; }
+                req_stops.assign(stops_t.first, stops_t.second);
+                if (is_delta) {
+                    uint64_t plen_u = 0, crc_u = 0;
+                    if (!parse_u64_tok(plen_u, 10) || !parse_u64_tok(crc_u, 16)) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                    delta_plen = (size_t)plen_u;
+                    delta_crc  = (uint32_t)crc_u;
+                }
+                eng.sample_cfg.temp               = r_temp;
+                eng.sample_cfg.top_p              = r_top_p;
+                eng.sample_cfg.top_k              = r_top_k;
+                eng.sample_cfg.seed               = r_seed;
+                eng.sample_cfg.presence_penalty   = r_pres;
+                eng.sample_cfg.frequency_penalty  = r_freq;
+                eng.sample_cfg.repetition_penalty = r_rep;
+                eng.sample_cfg.min_p              = r_minp;
+            } else if (cmd == "GEN" || cmd == "GEN_D") {
+                is_delta = (cmd == "GEN_D");
+                auto mode_t = next_tok();
+                if (mode_t.second == 0 || !parse_i32_tok(req_max_new)) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
+                }
+                req_mode.assign(mode_t.first, mode_t.second);
+                auto stops_t = next_tok();
+                if (stops_t.second == 0) { printf("ERR bad_request\n"); fflush(stdout); continue; }
+                req_stops.assign(stops_t.first, stops_t.second);
+                if (is_delta) {
+                    uint64_t plen_u = 0, crc_u = 0;
+                    if (!parse_u64_tok(plen_u, 10) || !parse_u64_tok(crc_u, 16)) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                    delta_plen = (size_t)plen_u;
+                    delta_crc  = (uint32_t)crc_u;
                 }
             } else {
                 printf("ERR bad_request\n");
                 fflush(stdout);
                 continue;
             }
-            auto req_prompt = parse_ids(req_ids);
+            auto ids_t = next_tok();
+            if (ids_t.second == 0) {
+                printf("ERR bad_request\n");
+                fflush(stdout);
+                continue;
+            }
+            std::vector<int64_t> req_prompt;
+            if (is_delta) {
+                if (delta_plen > last_prompt_ids.size() ||
+                    q4iq::crc32_i64_prefix(last_prompt_ids.data(), delta_plen) != delta_crc) {
+                    printf("ERR prefix_mismatch\n");
+                    fflush(stdout);
+                    continue;
+                }
+                std::vector<int64_t> suf;
+                if (!(ids_t.second == 1 && ids_t.first[0] == '-')) {
+                    suf = q4iq::parse_i64_csv_fast(ids_t.first, ids_t.second);
+                }
+                req_prompt.reserve(delta_plen + suf.size());
+                req_prompt.assign(last_prompt_ids.begin(), last_prompt_ids.begin() + delta_plen);
+                req_prompt.insert(req_prompt.end(), suf.begin(), suf.end());
+            } else {
+                req_prompt = q4iq::parse_i64_csv_fast(ids_t.first, ids_t.second);
+            }
             if (req_prompt.empty()) {
                 printf("ERR empty_prompt\n");
                 fflush(stdout);
                 continue;
             }
+            last_prompt_ids = req_prompt;
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
                 printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
@@ -5871,6 +6071,11 @@ int main(int argc, char** argv) {
             } else {
                 bool use_sfx = (req_mode == "hybrid");
                 out = eng.generate_dflash2(req_prompt, req_max_new, tps, al, use_sfx, nullptr, nullptr, true);
+            }
+            if (eng.prefix_cache.enabled) {
+                fprintf(stderr, "[prefix-cache] reused=%llu prefilled=%llu\n",
+                        (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled);
+                fflush(stderr);
             }
             printf("DONE %zu %.1f %.1f %.3f\n", out.size(), eng.last_prefill_tps, tps, al);
             fflush(stdout);

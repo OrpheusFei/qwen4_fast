@@ -1,18 +1,18 @@
 #pragma once
 
-#include "model_format_iq.hpp"
-
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
-// Fallback so this header also builds standalone; engine_iq.cu defines
+// Fallback so this header also builds standalone; engine.cu / engine_iq.cu define
 // CUDA_CHECK before including it and the real macro wins there.
 #ifndef CUDA_CHECK
 #define CUDA_CHECK(call) do { \
@@ -26,30 +26,79 @@
 
 namespace q4iq {
 
-// Adapted from upstream qwen4_fast PR #8 (boxabirds) and PR #6 (antondziuin)
-// with opt-in slots. Hybrid adaptive DMA and
-// DFlash2 tree state are preserved at the call sites in engine_iq.cu.
+// ============================================================================
+// Fast zero-copy CSV int64 parser (std::from_chars) + IEEE CRC32 for GEN_D IPC
+// ============================================================================
+static inline std::vector<int64_t> parse_i64_csv_fast(const char* p, size_t len) {
+    std::vector<int64_t> v;
+    if (!p || len == 0) return v;
+    v.reserve(len / 5 + 8);
+    const char* cur = p;
+    const char* end = p + len;
+    while (cur < end) {
+        while (cur < end && (*cur == ',' || *cur == ' ' || *cur == '\t')) ++cur;
+        if (cur >= end) break;
+        const char* tok_end = cur;
+        while (tok_end < end && *tok_end != ',') ++tok_end;
+        int64_t val = 0;
+        auto res = std::from_chars(cur, tok_end, val);
+        if (res.ec == std::errc{}) {
+            v.push_back(val);
+        }
+        cur = (tok_end < end) ? (tok_end + 1) : end;
+    }
+    return v;
+}
+
+static inline std::vector<int64_t> parse_i64_csv_fast(const std::string& s) {
+    return parse_i64_csv_fast(s.data(), s.size());
+}
+
+// Standard IEEE 802.3 CRC32 over little-endian int64_t token bytes (matches Python zlib.crc32(array('q', ids))).
+static inline uint32_t crc32_i64_prefix(const int64_t* ids, size_t n) {
+    static uint32_t table[256];
+    static bool inited = false;
+    if (!inited) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        inited = true;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(ids);
+    const size_t nbytes = n * sizeof(int64_t);
+    for (size_t i = 0; i < nbytes; ++i) {
+        crc = table[(crc ^ bytes[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 // ============================================================================
 // Hybrid Prefix Cache for Qwen4-35B-A3B (30x GDN + PLE + 10x QSA tail + DF2)
+// Shared cleanly by both engine_iq.cu (GdnConvT=float, ~73.0 MiB/slot) and
+// Blackwell engine.cu (GdnConvT=__nv_bfloat16, ~71.6 MiB/slot).
 //
 // Checkpoints are strictly 64-token aligned (pos % 64 == 0), matching QSA's
-// compress_ratio=4. All QSA KV for tokens [0..pos-1] therefore stays valid
-// in-place in VRAM; only GDN/PLE/indexer/DFlash state is copied out.
-//
-// Host RAM footprint per slot (~73 MiB pinned):
-//   - 30 x GDN recurrent states : 30 * 32 * 128 * 128 * 4B = 60.00 MiB
-//   - 30 x GDN conv1d states    : 30 * 3 * 8192 * 4B       =  2.81 MiB
-//   - PLE conv + prev tokens    : 9 * 8192 * 2B + 16B      =  0.14 MiB
-//   - 10 x QSA indexer tail     : 10 * 3 * 128 * 2B        =  0.01 MiB
-//   - 5 x DFlash2 KV ring (2048): 5 * 2 * 2048 * 256 * 2B  = 10.00 MiB
+// compress_ratio=4 and GDN Chunk-64 WY. All QSA KV for tokens [0..pos-1] stays
+// valid in-place in VRAM; only GDN/PLE/indexer/DFlash state is copied out.
 // ============================================================================
-struct HybridPrefixCache {
-    static constexpr size_t GDN_STATE_BYTES = 32ULL * 128 * 128 * sizeof(float);       // 2 MiB
-    static constexpr size_t GDN_CONV_BYTES  = 3ULL * GDN_QKV_DIM * sizeof(float);      // 96 KiB
-    static constexpr size_t PLE_CONV_BYTES  = 9ULL * HC_DIM * sizeof(__nv_bfloat16);   // 144 KiB
-    static constexpr size_t PLE_PREV_BYTES  = 2ULL * sizeof(int64_t);                  // 16 B
-    static constexpr size_t IDX_TAIL_BYTES  = 3ULL * 128 * sizeof(__nv_bfloat16);      // 768 B
-    static constexpr size_t DF_KV_BYTES     = (size_t)DF_SLIDING_WIN * 2 * 128 * sizeof(__nv_bfloat16); // 1 MiB
+template<
+    typename GdnConvT = float,
+    int GDN_CONV_D    = 8192,
+    int HC_D          = 8192,
+    int NUM_QSA       = 10,
+    int DF_WIN        = 2048,
+    int DF_LAYERS     = 5
+>
+struct HybridPrefixCacheT {
+    static constexpr size_t GDN_STATE_BYTES = 32ULL * 128 * 128 * sizeof(float);              // 2 MiB
+    static constexpr size_t GDN_CONV_BYTES  = 3ULL * (size_t)GDN_CONV_D * sizeof(GdnConvT);   // 96 KiB (f32) / 48 KiB (bf16)
+    static constexpr size_t PLE_CONV_BYTES  = 9ULL * (size_t)HC_D * sizeof(__nv_bfloat16);    // 144 KiB
+    static constexpr size_t PLE_PREV_BYTES  = 2ULL * sizeof(int64_t);                         // 16 B
+    static constexpr size_t IDX_TAIL_BYTES  = 3ULL * 128 * sizeof(__nv_bfloat16);             // 768 B
+    static constexpr size_t DF_KV_BYTES     = (size_t)DF_WIN * 2 * 128 * sizeof(__nv_bfloat16); // 1 MiB
 
     struct Slot {
         int pos = 0; // token count captured (always > 0 and pos % 64 == 0 when valid)
@@ -95,10 +144,10 @@ struct HybridPrefixCache {
             s.off_gdn_conv  = cur; cur += align64(30ULL * GDN_CONV_BYTES);
             s.off_ple_conv  = cur; cur += align64(PLE_CONV_BYTES);
             s.off_ple_prev  = cur; cur += align64(PLE_PREV_BYTES);
-            s.off_idx_tail  = cur; cur += align64((size_t)NUM_QSA_LAYERS * IDX_TAIL_BYTES);
+            s.off_idx_tail  = cur; cur += align64((size_t)NUM_QSA * IDX_TAIL_BYTES);
             if (with_dflash) {
-                s.off_df_k = cur; cur += align64((size_t)DF_NUM_LAYERS * DF_KV_BYTES);
-                s.off_df_v = cur; cur += align64((size_t)DF_NUM_LAYERS * DF_KV_BYTES);
+                s.off_df_k = cur; cur += align64((size_t)DF_LAYERS * DF_KV_BYTES);
+                s.off_df_v = cur; cur += align64((size_t)DF_LAYERS * DF_KV_BYTES);
             }
             s.blob_bytes = cur;
             cudaError_t rc = cudaHostAlloc(&s.h_blob, s.blob_bytes, cudaHostAllocDefault);
@@ -130,7 +179,7 @@ struct HybridPrefixCache {
         enabled = false;
     }
 
-    ~HybridPrefixCache() { destroy(); }
+    ~HybridPrefixCacheT() { destroy(); }
 
     void invalidate_all() {
         for (auto& s : slots) {
@@ -152,13 +201,14 @@ struct HybridPrefixCache {
 
     // Find the deepest slot whose prefix_ids exactly match new_ids, with
     // pos < new_ids.size() so at least 1 token remains for prefill.
-    int find_best_slot(const std::vector<int64_t>& new_ids) const {
+    int find_best_slot(const std::vector<int64_t>& new_ids, bool need_df = false) const {
         if (!enabled || new_ids.size() <= 64) return -1;
         int best_idx = -1;
         int best_pos = 0;
         for (int i = 0; i < (int)slots.size(); ++i) {
             const Slot& s = slots[i];
             if (s.pos <= 0 || (size_t)s.pos >= new_ids.size()) continue;
+            if (need_df && !s.has_df) continue;
             if ((int)s.prefix_ids.size() != s.pos) continue;
             if (std::memcmp(s.prefix_ids.data(), new_ids.data(), (size_t)s.pos * sizeof(int64_t)) == 0) {
                 if (s.pos > best_pos) {
@@ -171,15 +221,12 @@ struct HybridPrefixCache {
     }
 
     int choose_victim_slot(int pos) const {
-        // Reuse existing slot at exact same pos if present
         for (int i = 0; i < (int)slots.size(); ++i) {
             if (slots[i].pos == pos) return i;
         }
-        // Otherwise pick an empty slot first
         for (int i = 0; i < (int)slots.size(); ++i) {
             if (slots[i].pos == 0) return i;
         }
-        // Otherwise evict LRU slot (keeping slot 0 if it's the earliest shared prefix? LRU naturally keeps hot ones)
         int victim = 0;
         uint64_t min_stamp = slots[0].stamp;
         for (int i = 1; i < (int)slots.size(); ++i) {
@@ -195,7 +242,7 @@ struct HybridPrefixCache {
         int pos,
         const int64_t* tokens_ptr,
         float* const* d_gdn_state,
-        float* const* d_gdn_conv_state,
+        GdnConvT* const* d_gdn_conv_state,
         const __nv_bfloat16* d_ple_conv_state,
         const int64_t* d_ple_prev,
         __nv_bfloat16* const* d_idx_tail,
@@ -209,6 +256,7 @@ struct HybridPrefixCache {
         Slot& s = slots[idx];
         s.pos = pos;
         s.stamp = ++clock_tick;
+        s.has_df = has_dflash && (s.off_df_k > 0 || s.off_df_v > 0);
         s.prefix_ids.assign(tokens_ptr, tokens_ptr + pos);
 
         for (int i = 0; i < 30; ++i) {
@@ -219,16 +267,24 @@ struct HybridPrefixCache {
         }
         CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_ple_conv, d_ple_conv_state, PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_ple_prev, d_ple_prev, PLE_PREV_BYTES, cudaMemcpyDeviceToHost, stream));
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
-                            d_idx_tail[q], IDX_TAIL_BYTES, cudaMemcpyDeviceToHost, stream));
+        if (d_idx_tail) {
+            for (int q = 0; q < NUM_QSA; ++q) {
+                if (d_idx_tail[q]) {
+                    CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
+                                    d_idx_tail[q], IDX_TAIL_BYTES, cudaMemcpyDeviceToHost, stream));
+                }
+            }
         }
-        if (has_dflash && s.has_df) {
-            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-                CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
-                                d_df_k_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
-                                d_df_v_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
+        if (has_dflash && s.has_df && d_df_k_cache && d_df_v_cache) {
+            for (int l = 0; l < DF_LAYERS; ++l) {
+                if (d_df_k_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
+                                    d_df_k_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
+                }
+                if (d_df_v_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
+                                    d_df_v_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
+                }
             }
         }
     }
@@ -236,7 +292,7 @@ struct HybridPrefixCache {
     int restore_checkpoint(
         int slot_idx,
         float* const* d_gdn_state,
-        float* const* d_gdn_conv_state,
+        GdnConvT* const* d_gdn_conv_state,
         __nv_bfloat16* d_ple_conv_state,
         int64_t* d_ple_prev,
         __nv_bfloat16* const* d_idx_tail,
@@ -255,20 +311,30 @@ struct HybridPrefixCache {
         }
         CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, s.h_blob + s.off_ple_conv, PLE_CONV_BYTES, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, s.h_blob + s.off_ple_prev, PLE_PREV_BYTES, cudaMemcpyHostToDevice, stream));
-        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
-            CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
-                            IDX_TAIL_BYTES, cudaMemcpyHostToDevice, stream));
+        if (d_idx_tail) {
+            for (int q = 0; q < NUM_QSA; ++q) {
+                if (d_idx_tail[q]) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
+                                    IDX_TAIL_BYTES, cudaMemcpyHostToDevice, stream));
+                }
+            }
         }
-        if (has_dflash && s.has_df) {
-            for (int l = 0; l < DF_NUM_LAYERS; ++l) {
-                CUDA_CHECK(cudaMemcpyAsync(d_df_k_cache[l], s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
-                                DF_KV_BYTES, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(d_df_v_cache[l], s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
-                                DF_KV_BYTES, cudaMemcpyHostToDevice, stream));
+        if (has_dflash && s.has_df && d_df_k_cache && d_df_v_cache) {
+            for (int l = 0; l < DF_LAYERS; ++l) {
+                if (d_df_k_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_df_k_cache[l], s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
+                                    DF_KV_BYTES, cudaMemcpyHostToDevice, stream));
+                }
+                if (d_df_v_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_df_v_cache[l], s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
+                                    DF_KV_BYTES, cudaMemcpyHostToDevice, stream));
+                }
             }
         }
         return s.pos;
     }
 };
+
+using HybridPrefixCache = HybridPrefixCacheT<float, 8192, 8192, 10, 2048, 5>;
 
 } // namespace q4iq

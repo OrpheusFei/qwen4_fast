@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace q4_sample {
 
@@ -14,10 +17,59 @@ static constexpr int SAMPLE_VOCAB_SIZE = 248320;
 static constexpr int SAMPLE_PART_LEN   = SAMPLE_VOCAB_SIZE / SAMPLE_TOPK_PARTS; // 3880
 
 struct SampleConfig {
-    float    temp  = 0.0f;  // <= 0.0f means bit-exact greedy argmax
-    float    top_p = 1.0f;
-    int      top_k = 0;     // 0 means all SAMPLE_TOPK (64) candidates; 1..64 exact top-k
-    uint64_t seed  = 42ULL;
+    float    temp               = 0.0f;  // <= 0.0f means bit-exact greedy argmax
+    float    top_p              = 1.0f;
+    int      top_k              = 0;     // 0 means all SAMPLE_TOPK (64) candidates; 1..64 exact top-k
+    uint64_t seed               = 42ULL;
+    float    presence_penalty   = 0.0f;  // OpenAI / Qwen4 [-2, 2]: subtract from logit if token appeared in output
+    float    frequency_penalty  = 0.0f;  // OpenAI [-2, 2]: subtract freq * count if token appeared in output
+    float    repetition_penalty = 1.0f;  // HF / vLLM (>0, 1.0=off): divide(+) or multiply(-) if token appeared in prompt+output
+    float    min_p              = 0.0f;  // [0, 1): drop tokens with p < min_p * p_max (always keeping top-1)
+
+    inline bool has_penalties() const {
+        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
+    }
+    inline bool needs_topk() const {
+        return temp > 0.0f || has_penalties();
+    }
+};
+
+// Lightweight per-request token occurrence tracker for exact penalty sampling.
+// Allocates zero memory when !cfg.has_penalties().
+struct TokenTracker {
+    bool track_gen = false;
+    bool track_all = false;
+    std::unordered_map<int, int> gen_counts;
+    std::unordered_set<int>      seen_all;
+
+    inline void init(const std::vector<int64_t>& prompt_ids, const SampleConfig& cfg) {
+        gen_counts.clear();
+        seen_all.clear();
+        track_gen = (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
+        track_all = (cfg.repetition_penalty != 1.0f);
+        if (track_gen) {
+            gen_counts.reserve(256);
+        }
+        if (track_all) {
+            seen_all.reserve(std::min<size_t>(prompt_ids.size() + 256, 65536));
+            for (int64_t t : prompt_ids) seen_all.insert((int)t);
+        }
+    }
+
+    inline void on_emit(int64_t tok) {
+        if (track_gen) gen_counts[(int)tok] += 1;
+        if (track_all) seen_all.insert((int)tok);
+    }
+
+    inline int gen_count(int tok) const {
+        if (!track_gen) return 0;
+        auto it = gen_counts.find(tok);
+        return (it != gen_counts.end()) ? it->second : 0;
+    }
+
+    inline bool seen_in_all(int tok) const {
+        return track_all && (seen_all.find(tok) != seen_all.end());
+    }
 };
 
 struct SampleDist {
@@ -311,35 +363,93 @@ __global__ void __launch_bounds__(256) k_logits_topk64_stage2(
     }
 }
 
-// Host: Exact Qwen4/vLLM/HF top_k -> temp -> softmax -> top_p nucleus distribution
-inline SampleDist build_sample_dist(const float* vals, const int* ids, const SampleConfig& cfg) {
+// Host: Exact Qwen4/vLLM/HF penalties -> top_k -> temp -> softmax -> min_p -> top_p nucleus distribution.
+// Bit-for-bit identical to the penalty-free path when presence/frequency=0, repetition=1, min_p=0.
+inline SampleDist build_sample_dist(
+    const float* vals, const int* ids, const SampleConfig& cfg,
+    const TokenTracker* tracker = nullptr
+) {
     SampleDist d;
+    const bool apply_pen = (tracker != nullptr) && cfg.has_penalties();
+    float pv[SAMPLE_TOPK];
+    int   pi[SAMPLE_TOPK];
+    const float* use_v = vals;
+    const int*   use_i = ids;
+
+    if (apply_pen) {
+        const bool do_rep  = (cfg.repetition_penalty != 1.0f && cfg.repetition_penalty > 0.0f);
+        const bool do_pres = (cfg.presence_penalty != 0.0f);
+        const bool do_freq = (cfg.frequency_penalty != 0.0f);
+        for (int i = 0; i < SAMPLE_TOPK; ++i) {
+            float v = vals[i];
+            int   id = ids[i];
+            if (do_rep && tracker->seen_in_all(id)) {
+                v = (v > 0.0f) ? (v / cfg.repetition_penalty) : (v * cfg.repetition_penalty);
+            }
+            if (do_pres || do_freq) {
+                int c = tracker->gen_count(id);
+                if (c > 0) {
+                    v -= cfg.presence_penalty + cfg.frequency_penalty * (float)c;
+                }
+            }
+            pv[i] = v;
+            pi[i] = id;
+        }
+        // Exact deterministic descending sort by (val, -id) on 64 candidates (~0.3 us).
+        for (int i = 1; i < SAMPLE_TOPK; ++i) {
+            float kv = pv[i];
+            int   ki = pi[i];
+            int   j  = i - 1;
+            while (j >= 0 && (pv[j] < kv || (pv[j] == kv && pi[j] > ki))) {
+                pv[j + 1] = pv[j];
+                pi[j + 1] = pi[j];
+                --j;
+            }
+            pv[j + 1] = kv;
+            pi[j + 1] = ki;
+        }
+        use_v = pv;
+        use_i = pi;
+    }
+
     if (cfg.temp <= 0.0f) {
         d.n = 1;
-        d.ids[0] = ids[0];
+        d.ids[0] = use_i[0];
         d.probs[0] = 1.0f;
         return d;
     }
     int K = (cfg.top_k > 0 && cfg.top_k < SAMPLE_TOPK) ? cfg.top_k : SAMPLE_TOPK;
     float inv_t = 1.0f / cfg.temp;
-    float vmax = vals[0];
+    float vmax = use_v[0];
     double sum = 0.0;
     double tmp[SAMPLE_TOPK];
     for (int i = 0; i < K; ++i) {
-        double p = std::exp((double)(vals[i] - vmax) * (double)inv_t);
+        double p = std::exp((double)(use_v[i] - vmax) * (double)inv_t);
         tmp[i] = p;
         sum += p;
     }
     if (sum <= 0.0) {
         d.n = 1;
-        d.ids[0] = ids[0];
+        d.ids[0] = use_i[0];
         d.probs[0] = 1.0f;
         return d;
     }
     int keep = K;
+    // min_p filter (relative to top-1 prob: since tmp[0] == 1.0, p / p_max == tmp[i]!)
+    if (cfg.min_p > 0.0f && cfg.min_p < 1.0f) {
+        const double thresh = (double)cfg.min_p * tmp[0];
+        int mp_keep = 1;
+        for (int i = 1; i < K; ++i) {
+            if (tmp[i] >= thresh) mp_keep = i + 1;
+            else break;
+        }
+        keep = mp_keep;
+        sum = 0.0;
+        for (int i = 0; i < keep; ++i) sum += tmp[i];
+    }
     if (cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
         double cum = 0.0;
-        for (int i = 0; i < K; ++i) {
+        for (int i = 0; i < keep; ++i) {
             cum += tmp[i] / sum;
             if (cum >= (double)cfg.top_p) {
                 keep = i + 1;
@@ -351,7 +461,7 @@ inline SampleDist build_sample_dist(const float* vals, const int* ids, const Sam
     for (int i = 0; i < keep; ++i) sum2 += tmp[i];
     d.n = keep;
     for (int i = 0; i < keep; ++i) {
-        d.ids[i] = ids[i];
+        d.ids[i] = use_i[i];
         d.probs[i] = (float)(tmp[i] / sum2);
     }
     return d;
