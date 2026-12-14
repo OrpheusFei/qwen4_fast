@@ -244,6 +244,33 @@ def _exe(path: Path) -> Path:
     return path
 
 
+IQ_MODEL_SUFFIXES = (".gguf", ".q4iq")
+IQ_MODEL_TRACKS = ("auto", "ud_iq4_xs", "iq3_xxs")
+
+
+def validate_iq_model(iq_model: Any, track: str) -> Path:
+    """Validate an explicit --iq-model override; returns the expanded path.
+
+    Only the CUDA IQ engine understands a direct trunk .gguf (its loader
+    auto-detects the --model file type) or a .q4iq pack, so Metal and the
+    Blackwell NVFP4 backend are rejected here instead of being launched
+    with a model they cannot load.
+    """
+    p = Path(iq_model).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"--iq-model file not found: {p}")
+    if p.suffix.lower() not in IQ_MODEL_SUFFIXES:
+        raise ValueError(f"--iq-model must be a .gguf or .q4iq file: {iq_model}")
+    if sys.platform == "darwin" or track == "metal":
+        raise ValueError("--iq-model is only supported on the CUDA IQ backend, not Metal (--track metal / macOS)")
+    if track not in IQ_MODEL_TRACKS:
+        raise ValueError(
+            f"--iq-model is incompatible with --track {track!r}; "
+            "use --track auto, ud_iq4_xs, or iq3_xxs (CUDA IQ tracks)"
+        )
+    return p
+
+
 def build_default_engine_cmd(
     repo_root: Path,
     models_dir: Path,
@@ -252,9 +279,11 @@ def build_default_engine_cmd(
     max_seq: Optional[int],
     kv_mode: Optional[str],
     expert_profile: Optional[str],
+    iq_model: Optional[Any] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
-    if sys.platform == "darwin" or track == "metal":
+    iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
+    if iq_model_path is None and (sys.platform == "darwin" or track == "metal"):
         chip, mem_gb = detect_apple_silicon()
         metal_bin = repo_root / "qwen4_fast_metal"
         if not metal_bin.exists():
@@ -287,7 +316,14 @@ def build_default_engine_cmd(
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
     iq_bin = _exe(repo_root / "qwen4_fast_iq")
 
-    if track == "auto":
+    if iq_model_path is not None:
+        # Explicit trunk override: always the CUDA IQ binary, whatever
+        # auto-detection would otherwise have picked (including Blackwell).
+        # Preserve an explicit ud_iq4_xs/iq3_xxs track (drives KV/profile
+        # defaults below); only `auto` gets the iq3_xxs default.
+        if track == "auto":
+            track = "iq3_xxs"
+    elif track == "auto":
         nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
         ud_iq4_weights = models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"
         iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
@@ -338,7 +374,7 @@ def build_default_engine_cmd(
     else:
         kv = "int8"
 
-    model_path = (
+    model_path = iq_model_path if iq_model_path is not None else (
         models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"
         if is_ud_iq4
         else models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
@@ -363,6 +399,8 @@ def build_default_engine_cmd(
     if prof:
         cmd.extend(["--expert-profile", prof])
     desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
+    if iq_model_path is not None:
+        desc = f"iq ({iq_model_path.name}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     return cmd, desc
 
 
@@ -3209,6 +3247,7 @@ def main() -> None:
     ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
     ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto", help="Weight track")
+    ap.add_argument("--iq-model", default=None, help="Explicit CUDA IQ trunk model path (.gguf or .q4iq); selects the CUDA IQ backend (requires --track auto/ud_iq4_xs/iq3_xxs)")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
@@ -3230,6 +3269,17 @@ def main() -> None:
     ap.add_argument("--thinking-budget-note", default=DEFAULT_THINK_BUDGET_NOTE, help="Sentence written at the end of thinking that the budget cuts short ('' = none)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
+
+    # Reject unsupported --iq-model combinations before any host/tokenizer/engine work.
+    if args.iq_model is not None:
+        if args.engine_cmd:
+            ap.error("--iq-model cannot be combined with --engine-cmd (pick one backend)")
+        if (args.fp4 or args.fp6):
+            ap.error("--iq-model is a CUDA IQ override; --fp4/--fp6 only apply to the Blackwell NVFP4 backend")
+        try:
+            args.iq_model = validate_iq_model(args.iq_model, args.track)
+        except (ValueError, FileNotFoundError) as e:
+            ap.error(str(e))
 
     bind_host = args.host
     if not args.api_key.strip():
@@ -3291,6 +3341,7 @@ def main() -> None:
             max_seq=args.max_seq,
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
+            iq_model=args.iq_model,
         )
 
     eff_max_seq = 65536
@@ -3300,7 +3351,9 @@ def main() -> None:
         except Exception:
             pass
     eff_track = args.track
-    if eff_track == "auto":
+    if args.iq_model is not None:
+        eff_track = "iq3_xxs" if args.track == "auto" else args.track
+    elif eff_track == "auto":
         bd = backend_desc.lower()
         eff_track = "metal" if "metal" in bd else ("nvfp4" if "nvfp4" in bd else ("ud_iq4_xs" if "ud_iq4_xs" in bd else "iq3_xxs"))
 

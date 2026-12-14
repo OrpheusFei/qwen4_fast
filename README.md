@@ -295,6 +295,8 @@ Tests (no GPU needed): `python3 tools/test_thinking_budget.py`.
 
 ## Hardware
 
+Already have a compatible Qwen4-35B-A3B GGUF? [Load it directly with CUDA IQ](docs/gguf-trunk.md) using `--iq-model` and the separate PLE and DFlash2 files.
+
 All pre-packed weights (`nvfp4/`, `ud_iq4_xs/`, `iq3_xxs/`, `tokenizer-compat/`) live in one Apache-2.0 repo: **[`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)**. On 24–48 GB cards, `qwen4_fast_iq` defaults to **4-bit `Unsloth UD-IQ4_XS`** (Apache-2.0 static weights packed losslessly into `.q4iq` running 100% on our native CUDA kernels — zero Unsloth runtime) and also supports `Q4_K`, `Q6_K`, and `Q8_0` via `tools/pack_gguf_iq.py`.
 
 | Memory Tier | Example Hardware | Track & Engine | Disk | Default KV & Max Context |

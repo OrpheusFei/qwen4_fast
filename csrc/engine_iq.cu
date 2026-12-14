@@ -129,6 +129,7 @@ struct WinMmapUVA {
 #include "ple_table_iq.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
+#include "gguf_trunk.hpp"
 #include "sampling.cuh"
 
 // ---------------------------------------------------------------------------------------
@@ -224,6 +225,74 @@ struct Q4IQFile {
     }
 
     void close() { if (fp) { fclose(fp); fp = nullptr; } }
+};
+
+// Same manifest surface as Q4IQFile, backed by a direct GGUF trunk
+// reader (auto-detected by magic). Entry bytes are pack-identical to
+// tools/pack_gguf_iq.py output, streamed per tensor / expert slice.
+struct TrunkView {
+    std::string path;
+    bool is_gguf = false;
+    Q4IQHeader hdr{};
+    std::unordered_map<std::string, Q4IQTensorEntry> map;
+    Q4IQFile q4iq;
+    gguf_trunk::TrunkReader gguf;
+
+    static bool has_gguf_magic(const std::string& p) {
+        FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) return false;
+        char m[4] = {0};
+        const size_t n = std::fread(m, 1, 4, f);
+        std::fclose(f);
+        return n == 4 && std::memcmp(m, "GGUF", 4) == 0;
+    }
+    void open(const std::string& p) {
+        path = p;
+        is_gguf = has_gguf_magic(p);
+        if (!is_gguf) {
+            q4iq.open(p);
+            hdr = q4iq.hdr; map = q4iq.map;
+            return;
+        }
+        std::string err;
+        if (!gguf.open(p, err)) {
+            fprintf(stderr, "ERROR: GGUF trunk load failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+        hdr.magic = Q4IQ_MAGIC; hdr.version = 1;
+        hdr.n_tensors = (uint32_t)gguf.entries.size();
+        for (const auto& e : gguf.entries) {
+            Q4IQTensorEntry te{};
+            std::memset(te.name, 0, sizeof(te.name));
+            std::snprintf(te.name, sizeof(te.name), "%s", e.name.c_str());
+            te.ggml_type = e.ggml_type; te.ndim = e.ndim; te.nbytes = e.nbytes;
+            for (int i = 0; i < 4; ++i) te.shape[i] = e.shape[i];
+            map[e.name] = te;
+        }
+        printf("Direct GGUF trunk: %s (%zu packed entries, pack-identical to .q4iq)\n",
+               p.c_str(), gguf.entries.size());
+    }
+    const Q4IQTensorEntry& entry(const std::string& name) const {
+        if (!is_gguf) return q4iq.entry(name);
+        auto it = map.find(name);
+        if (it == map.end()) {
+            fprintf(stderr, "Missing tensor '%s' in %s\n", name.c_str(), path.c_str());
+            std::exit(1);
+        }
+        return it->second;
+    }
+    bool has(const std::string& name) const {
+        return is_gguf ? (map.find(name) != map.end()) : q4iq.has(name);
+    }
+    void read_tensor_host(const std::string& name, void* dst) {
+        if (!is_gguf) { q4iq.read_tensor_host(name, dst); return; }
+        std::string err;
+        if (!gguf.read(name, dst, err)) {
+            fprintf(stderr, "ERROR: GGUF read of '%s' failed: %s\n", name.c_str(), err.c_str());
+            std::exit(1);
+        }
+    }
+    void close() { q4iq.close(); gguf.close(); }
 };
 
 // Lightweight tensor descriptor (device or zero-copy UVA pointer + GGML type + shape)
@@ -897,7 +966,7 @@ struct Qwen4IQEngine {
         printf("GPU: %s (sm_%d%d, %d SMs, %.2f GiB VRAM)\n",
                prop.name, prop.major, prop.minor, prop.multiProcessorCount, total_gib);
 
-        Q4IQFile mf;
+        TrunkView mf;
         mf.open(model_path);
 
         // Decide VRAM tier: 24GB+ gets full s8tc_packed + T=64 hybrid + pf_chunk=1024 + Q4_0 DF2 LM-head;
@@ -1008,7 +1077,7 @@ struct Qwen4IQEngine {
             const auto& e = mf.entry("embed_tokens");
 #ifdef _WIN32
             const void* dev_mapped = nullptr;
-            if (win_embed_mmap.open_and_pin(model_path, e.offset, e.nbytes, &dev_mapped)) {
+            if (!mf.is_gguf && win_embed_mmap.open_and_pin(model_path, e.offset, e.nbytes, &dev_mapped)) {
                 d_embed = reinterpret_cast<const __nv_bfloat16*>(dev_mapped);
                 printf("  embed_tokens (%.2f GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)\n", e.nbytes / 1073741824.0);
             } else
