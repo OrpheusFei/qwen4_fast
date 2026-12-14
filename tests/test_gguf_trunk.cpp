@@ -19,9 +19,9 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
+#include <chrono>
+#include <filesystem>
+#include <random>
 
 #include "../csrc/gguf_trunk.hpp"
 
@@ -30,6 +30,45 @@ using namespace q4iq;
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); ++g_fail; } } while (0)
+
+namespace fs = std::filesystem;
+
+// Unique private temp dir for synthetic fixtures; removes only the files
+// this test created (by name) and then the (now empty) directory.
+struct TempFixtureDir {
+    fs::path dir;
+    std::vector<fs::path> files;
+    bool ok = false;
+    TempFixtureDir() {
+        std::error_code ec;
+        const fs::path base = fs::temp_directory_path(ec);
+        if (ec) return;
+        std::mt19937_64 rng(std::random_device{}() ^
+            (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
+        for (int i = 0; i < 100 && !ok; ++i) {
+            dir = base / ("test_gguf_trunk_" + std::to_string(rng()));
+            ok = fs::create_directory(dir, ec);  // fails if it already exists
+        }
+        if (ok) {
+#ifndef _WIN32
+            fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+#endif
+            ok = !ec;
+        }
+    }
+    ~TempFixtureDir() {
+        std::error_code ec;
+        for (const auto& f : files) fs::remove(f, ec);
+        fs::remove(dir, ec);
+    }
+    TempFixtureDir(const TempFixtureDir&) = delete;
+    TempFixtureDir& operator=(const TempFixtureDir&) = delete;
+    std::string file(const char* name) {
+        const fs::path p = dir / name;
+        files.push_back(p);
+        return p.string();
+    }
+};
 
 // Portable >2GiB seek for the reference .q4iq read (mirrors gguf_trunk::seek64).
 static int seek64_test(FILE* fp, int64_t off) {
@@ -264,7 +303,9 @@ static const TensorDef* find_tensor(const std::vector<TensorDef>& v, const std::
 
 static int synthetic_main() {
     f16_checks();
-    const std::string path = "/tmp/test_gguf_trunk_synth.gguf";
+    TempFixtureDir tmp;
+    if (!tmp.ok) { std::fprintf(stderr, "FAIL: cannot create temp fixture dir\n"); return 1; }
+    const std::string path = tmp.file("synth.gguf");
     const auto tensors = tiny_tensors();
     if (!write_gguf(path, 3, tensors, false)) { std::fprintf(stderr, "FAIL: cannot write fixture\n"); return 1; }
 
@@ -409,19 +450,14 @@ static int synthetic_main() {
     // --- split-shard naming: bare filename must not double-open itself ---
     // (old code built "./<same>" candidates and compared strings: duplicate
     // tensors across shards). Two tiny shards split the tensor list; opens
-    // via bare name, absolute path and backslash form must all succeed.
+    // via bare name and absolute path must both succeed.
     {
         const auto all = tiny_tensors();
         const size_t half = all.size() / 2;
         std::vector<TensorDef> s1(all.begin(), all.begin() + (long)half);
         std::vector<TensorDef> s2(all.begin() + (long)half, all.end());
-        const std::string dir = "/tmp/test_gguf_trunk_split";
-#if !defined(_WIN32)
-        std::string mk = "mkdir -p " + dir;
-        (void)std::system(mk.c_str());
-#endif
-        const std::string p1 = dir + "/tiny-00001-of-00002.gguf";
-        const std::string p2 = dir + "/tiny-00002-of-00002.gguf";
+        const std::string p1 = tmp.file("tiny-00001-of-00002.gguf");
+        const std::string p2 = tmp.file("tiny-00002-of-00002.gguf");
         CHECK(write_gguf(p1, 3, s1, false), "write split shard 1");
         CHECK(write_gguf(p2, 3, s2, false), "write split shard 2");
         TrunkReader rs; std::string es;
@@ -435,25 +471,34 @@ static int synthetic_main() {
             }
         }
         rs.close();
-        // Bare filename: chdir into the dir, open without any separator.
-        std::string cwd;
-#if !defined(_WIN32)
+        // Bare filename: chdir into the fixture dir, open without any separator.
         {
-            char oldcwd[4096];
-            const bool have_old = ::getcwd(oldcwd, sizeof(oldcwd)) != nullptr;
-            CHECK(::chdir(dir.c_str()) == 0, "chdir split dir");
-            TrunkReader rb; std::string eb;
-            CHECK(rb.open_with_spec(tiny_spec(), "tiny-00001-of-00002.gguf", eb),
-                  "open split via bare filename (no ./ re-open)");
-            rb.close();
-            CHECK(::chdir(have_old ? oldcwd : "/") == 0, "chdir back");
+            std::error_code ec;
+            const fs::path oldcwd = fs::current_path(ec);
+            CHECK(!ec, "current_path for restore");
+            fs::current_path(tmp.dir, ec);
+            CHECK(!ec, "chdir split dir");
+            if (!ec) {
+                TrunkReader rb; std::string eb;
+                CHECK(rb.open_with_spec(tiny_spec(), "tiny-00001-of-00002.gguf", eb),
+                      "open split via bare filename (no ./ re-open)");
+                rb.close();
+                std::error_code ec2;
+                fs::current_path(oldcwd, ec2);
+                CHECK(!ec2, "chdir back");
+            }
+        }
+#ifdef _WIN32
+        // Backslash-separated path must resolve to the same shard files.
+        {
+            TrunkReader rw; std::string ew;
+            std::string win = p1;
+            std::replace(win.begin(), win.end(), '/', '\\');
+            CHECK(rw.open_with_spec(tiny_spec(), win, ew),
+                  "open split via backslash path");
+            rw.close();
         }
 #endif
-        // Backslash separator (Windows-style path) must parse shard index.
-        TrunkReader rw; std::string ew;
-        const std::string win = dir + "\\tiny-00001-of-00002.gguf";
-        CHECK(!rw.open_with_spec(tiny_spec(), win, ew) || rw.is_open(),
-              "backslash path handled (POSIX open may fail; naming must not crash)");
     }
 
     std::printf("synthetic: %s (%d failures)\n", g_fail ? "FAILED" : "OK", g_fail);
