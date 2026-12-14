@@ -1446,6 +1446,11 @@ def make_handler(ctx: ServerContext):
             ip = (self.client_address[0] if self.client_address else "") or ""
             return is_loopback_ip(ip)
 
+        def _has_valid_key(self) -> bool:
+            auth = self.headers.get("Authorization", "")
+            xkey = self.headers.get("x-api-key", "")
+            return bool(ctx.api_key.strip() and (auth == f"Bearer {ctx.api_key}" or xkey == ctx.api_key))
+
         def _check_auth(self) -> bool:
             origin = (self.headers.get("Origin") or "").strip()
             if origin and not self._is_allowed_origin(origin):
@@ -1453,9 +1458,7 @@ def make_handler(ctx: ServerContext):
                 return False
             if self._is_loopback():
                 return True
-            auth = self.headers.get("Authorization", "")
-            xkey = self.headers.get("x-api-key", "")
-            if ctx.api_key.strip() and (auth == f"Bearer {ctx.api_key}" or xkey == ctx.api_key):
+            if self._has_valid_key():
                 return True
             self._send_json(401, {"error": {"message": "Unauthorized — include Authorization: Bearer <token>", "type": "authentication_error"}})
             return False
@@ -1562,18 +1565,23 @@ def make_handler(ctx: ServerContext):
                 })
                 return
             if path in ("/health", "/v1/health"):
-                self._send_json(200, {
-                    "status": "ok",
-                    "service": "qwen4_fast",
-                    "model": ctx.model_id,
-                    "max_seq": ctx.max_seq,
-                    "track": ctx.track,
-                    "backend": ctx.backend_desc,
-                    "mode": getattr(ctx.worker, "default_mode", "hybrid"),
-                    "sampling_enabled": bool(getattr(ctx.worker, "sampling_enabled", False)),
-                    "features": ["search"],
-                    "pid": os.getpid(),
-                })
+                payload: Dict[str, Any] = {"status": "ok", "service": "qwen4_fast"}
+                # Full detail only for loopback or a valid key; remote clients
+                # without a key get bare liveness (no pid/backend/model info).
+                origin = (self.headers.get("Origin") or "").strip()
+                if not (origin and not self._is_allowed_origin(origin)):
+                    if self._is_loopback() or self._has_valid_key():
+                        payload.update({
+                            "model": ctx.model_id,
+                            "max_seq": ctx.max_seq,
+                            "track": ctx.track,
+                            "backend": ctx.backend_desc,
+                            "mode": getattr(ctx.worker, "default_mode", "hybrid"),
+                            "sampling_enabled": bool(getattr(ctx.worker, "sampling_enabled", False)),
+                            "features": ["search"],
+                            "pid": os.getpid(),
+                        })
+                self._send_json(200, payload)
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json"):
                 if not self._check_auth():
