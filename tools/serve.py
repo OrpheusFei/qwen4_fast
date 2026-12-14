@@ -1365,6 +1365,7 @@ class ServerContext:
         thinking_budget_note: str = "",
         thinking_loop_guard: bool = False,
         thinking_loop_note: str = DEFAULT_THINK_LOOP_NOTE,
+        thinking_answer_reserve: int = 0,
     ):
         self.worker = worker
         self.tokenizer = tokenizer
@@ -1419,6 +1420,7 @@ class ServerContext:
         # `<think>` + reasoning + `</think>` + content with nothing in between, so a forced close is the
         # optional note (as the last words of the reasoning) followed by `</think>` alone.
         self.thinking_budget = max(0, int(thinking_budget))
+        self.thinking_answer_reserve = max(0, int(thinking_answer_reserve))
         self.think_close_note_ids: List[int] = []
         if thinking_budget_note:
             self.think_close_note_ids = [int(x) for x in tokenizer.encode("\n\n" + thinking_budget_note, add_special_tokens=False)]
@@ -1598,7 +1600,13 @@ class ServerContext:
                 "min_p": min_p,
             }
         use_loop_guard = self.thinking_loop_guard and starts_in_think
-        if think_budget is None and not use_loop_guard:
+        use_answer_reserve = (
+            starts_in_think
+            and think_budget is None
+            and self.thinking_answer_reserve > 0
+            and max_tokens > 64
+        )
+        if think_budget is None and not use_loop_guard and not use_answer_reserve:
             return self.worker.stream_tokens(
                 prompt_ids, max_tokens, self.stop_ids,
                 mode=mode, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed,
@@ -1606,7 +1614,7 @@ class ServerContext:
             )
         return self._stream_reply_budgeted(
             prompt_ids, max_tokens, think_budget, mode, temperature, top_p, top_k, seed,
-            pen_kw=pen_kw, loop_guard=use_loop_guard,
+            pen_kw=pen_kw, loop_guard=use_loop_guard, answer_reserve=use_answer_reserve,
         )
 
     def _stream_reply_budgeted(
@@ -1621,6 +1629,7 @@ class ServerContext:
         seed: Optional[int],
         pen_kw: Optional[Dict[str, Any]] = None,
         loop_guard: bool = False,
+        answer_reserve: bool = False,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Generate at most `budget` tokens first (or watch for repeating loops inside `<think>` when
@@ -1641,6 +1650,10 @@ class ServerContext:
         room = min(max_tokens, max(1, self.max_seq - len(prompt_ids) - CONTEXT_MARGIN_TOKENS))
         if budget > 0:
             max_new = max(1, min(budget, max(room - THINK_BUDGET_MIN_ANSWER_TOKENS, room // 2)))
+        elif answer_reserve and room > 64:
+            reserve = min(self.thinking_answer_reserve, max(64, room // 3))
+            budget = max(1, room - reserve)
+            max_new = budget
         else:
             max_new = room
         written: List[int] = []  # Exactly the tokens yielded so far; the next generation's prompt ends with them
@@ -3693,6 +3706,7 @@ def main() -> None:
     ap.add_argument("--default-repetition-penalty", type=float, default=1.0, help="Default repetition_penalty when omitted by client (>0, 1.0=off)")
     ap.add_argument("--default-min-p", type=float, default=0.0, help="Default min_p when omitted by client (0..1, 0=off)")
     ap.add_argument("--thinking-budget", type=int, default=0, help="Thinking tokens allowed per reply before the server closes the thinking block and lets the model answer (default: 0 = off; a request can set its own with `thinking_budget`)")
+    ap.add_argument("--thinking-answer-reserve", type=int, default=512, help="Tokens reserved for the visible final answer when thinking is active without an explicit thinking_budget (prevents empty answers under tight max_tokens; 0 = off, default: 512)")
     ap.add_argument("--thinking-budget-note", default=DEFAULT_THINK_BUDGET_NOTE, help="Sentence written at the end of thinking that the budget cuts short ('' = none)")
     ap.add_argument("--no-thinking-loop-guard", action="store_true", help="Disable automatic detection/closure of degenerate repeating loops inside <think>")
     ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
@@ -3863,6 +3877,7 @@ def main() -> None:
         thinking_budget=args.thinking_budget,
         thinking_budget_note=args.thinking_budget_note,
         thinking_loop_guard=(not args.no_thinking_loop_guard),
+        thinking_answer_reserve=args.thinking_answer_reserve,
     )
     httpd.RequestHandlerClass = make_handler(ctx)
 
