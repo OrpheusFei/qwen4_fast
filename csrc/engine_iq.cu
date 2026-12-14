@@ -325,6 +325,21 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
 // Main Multi-Arch Qwen4 IQ Engine
 // ============================================================================
 struct Qwen4IQEngine {
+    // Vision teardown: the splice buffers, the IMROPE position buffers and the mmproj
+    // tower are only allocated on the vision path, so they are released here instead of
+    // leaking until process exit. Other engine allocations keep their existing lifetime.
+    ~Qwen4IQEngine() {
+        if (stream) cudaStreamSynchronize(stream);
+        if (d_vis_all) { cudaFree(d_vis_all); d_vis_all = nullptr; }
+        if (d_vis_map) { cudaFree(d_vis_map); d_vis_map = nullptr; }
+        if (d_pos4)    { cudaFree(d_pos4);    d_pos4 = nullptr; }
+        if (d_pos_off) { cudaFree(d_pos_off); d_pos_off = nullptr; }
+        delete vt; vt = nullptr;
+        vis_cache.clear();
+        pending_groups.clear();
+        cur_groups.clear();
+    }
+
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
     cudaStream_t stream_copy = nullptr;
@@ -420,6 +435,10 @@ struct Qwen4IQEngine {
     int  pos4_cap = 0;
     int  vis_pos_off = 0;   // physical slot - logical position (vision pads)
     int* d_pos_off = nullptr;  // device mirror of vis_pos_off (read by the rope kernel)
+    // IMROPE cursor: build_pos4() runs once per prefill chunk, so the pad-run state
+    // must survive chunk boundaries (an image can straddle a pf_chunk boundary).
+    struct Pos4State { int run = 0, k = 0; bool in_run = false; int resume_base = -1, post_text = 0; };
+    Pos4State pos4_state;
     // image geometry of the current request (llama.cpp / rustingstrata semantics):
     // the image pad expands to nx*ny tokens; token i gets (t=p0, h=p0+i/nx, w=p0+i%nx, z=0)
     int  img_pad_id = -1;      // token id of <|image_pad|> (-1 = no image)
@@ -2329,8 +2348,8 @@ struct Qwen4IQEngine {
         // 1. Embed + widen to 4 streams [B, 8192]
         k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
         // vision splice: overwrite pad-token rows with the stacked vision embeddings
-        if (vis_splice_active && d_vis_map != nullptr && d_vis_all != nullptr) {
-            const int base = pos_ptr ? pos_ptr[0] : pos_imm;
+        if (vis_splice_active && pos_ptr == nullptr && d_vis_map != nullptr && d_vis_all != nullptr) {
+            const int base = pos_imm;
             qvision::k_vision_splice_map<<<B, 256, 0, stream>>>((__nv_bfloat16*)d_hyper, d_vis_all,
                                                        d_vis_map, base, B, (int)HC_DIM, vis_map_cap);
         }
@@ -3177,55 +3196,55 @@ struct Qwen4IQEngine {
             PoolGuard _pg(cpu_pool, hybrid_offload);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             ple_stage_batch(dummy, 1, nullptr);
-            forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, d_pos_off);
+            forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off);
             ple_stage_done();
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         reset_state();
 
-        graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-        graph_t1_sparse = cap([&]() { forward_target_body(1, false, true, d_pos, 0, true, false, nullptr, d_pos_off); });
+        graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+        graph_t1_sparse = cap([&]() { forward_target_body(1, false, true, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
         if (has_dflash && df_conf_thresh > 0.0f) {
-            graph_t2_dense  = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t2_sparse = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t3_dense  = cap([&]() { forward_target_body(3, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t3_sparse = cap([&]() { forward_target_body(3, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t4_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t4_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t5_dense  = cap([&]() { forward_target_body(5, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t5_sparse = cap([&]() { forward_target_body(5, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t6_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t6_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t2_dense  = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t2_sparse = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t3_dense  = cap([&]() { forward_target_body(3, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t3_sparse = cap([&]() { forward_target_body(3, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t4_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t4_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t5_dense  = cap([&]() { forward_target_body(5, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t5_sparse = cap([&]() { forward_target_body(5, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t6_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t6_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
         }
-        graph_t8_dense  = cap([&]() { forward_target_body(8, true,  false, d_pos, 0, true, false, nullptr, d_pos_off); });
-        graph_t8_sparse = cap([&]() { forward_target_body(8, true,  true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+        graph_t8_dense  = cap([&]() { forward_target_body(8, true,  false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+        graph_t8_sparse = cap([&]() { forward_target_body(8, true,  true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
         if (max_verify_T >= 16) {
-            graph_t16_dense  = cap([&]() { forward_target_body(16, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t16_sparse = cap([&]() { forward_target_body(16, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t16_dense  = cap([&]() { forward_target_body(16, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t16_sparse = cap([&]() { forward_target_body(16, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
         }
         if (max_verify_T >= 32) {
-            graph_t32_dense  = cap([&]() { forward_target_body(32, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t32_sparse = cap([&]() { forward_target_body(32, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t32_dense  = cap([&]() { forward_target_body(32, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t32_sparse = cap([&]() { forward_target_body(32, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
         }
         if (max_verify_T >= 64) {
-            graph_t64_dense  = cap([&]() { forward_target_body(64, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t64_sparse = cap([&]() { forward_target_body(64, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t64_dense  = cap([&]() { forward_target_body(64, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t64_sparse = cap([&]() { forward_target_body(64, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
         }
         if (max_verify_T >= 128) {
-            graph_t128_dense  = cap([&]() { forward_target_body(128, true, false, d_pos, 0, true, false, nullptr, d_pos_off); });
-            graph_t128_sparse = cap([&]() { forward_target_body(128, true, true,  d_pos, 0, true, false, nullptr, d_pos_off); });
+            graph_t128_dense  = cap([&]() { forward_target_body(128, true, false, d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
+            graph_t128_sparse = cap([&]() { forward_target_body(128, true, true,  d_pos, 0, true, false, nullptr, nullptr, d_pos_off); });
         }
         if (has_dflash) {
             const float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
             const bool tree_mega = (use_tree && df_conf_thresh <= 0.0f && eff_sp <= 0.0f);
             graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
             if (use_tree && df_conf_thresh <= 0.0f && (eff_sp > 0.0f || ple_direct_mode)) {
-                graph_t4_tree_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true, nullptr, d_pos_off); });
-                graph_t4_tree_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, true, nullptr, d_pos_off); });
-                graph_t6_tree_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true, nullptr, d_pos_off); });
-                graph_t6_tree_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, true, nullptr, d_pos_off); });
-                graph_t8_tree_dense  = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true, nullptr, d_pos_off); });
-                graph_t8_tree_sparse = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true, true, nullptr, d_pos_off); });
+                graph_t4_tree_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true, nullptr, nullptr, d_pos_off); });
+                graph_t4_tree_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, true, nullptr, nullptr, d_pos_off); });
+                graph_t6_tree_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true, nullptr, nullptr, d_pos_off); });
+                graph_t6_tree_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, true, nullptr, nullptr, d_pos_off); });
+                graph_t8_tree_dense  = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true, nullptr, nullptr, d_pos_off); });
+                graph_t8_tree_sparse = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true, true, nullptr, nullptr, d_pos_off); });
             }
             graph_df_verify_dense = cap([&]() {
                 dflash2_draft_body(d_df_ctx_len, 0);
@@ -3237,7 +3256,7 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
                     CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream_aux));
                 }
-                forward_target_body(8, true, false, d_pos, 0, true, tree_mega, nullptr, d_pos_off);
+                forward_target_body(8, true, false, d_pos, 0, true, tree_mega, nullptr, nullptr, d_pos_off);
             });
             graph_df_verify_sparse = cap([&]() {
                 dflash2_draft_body(d_df_ctx_len, 0);
@@ -3248,7 +3267,7 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
                     CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream_aux));
                 }
-                forward_target_body(8, true, true, d_pos, 0, true, tree_mega, nullptr, d_pos_off);
+                forward_target_body(8, true, true, d_pos, 0, true, tree_mega, nullptr, nullptr, d_pos_off);
             });
         }
         for (int n_acc = 1; n_acc <= 8; ++n_acc) {
@@ -3263,13 +3282,39 @@ struct Qwen4IQEngine {
                (has_dflash && use_tree && df_conf_thresh <= 0.0f) ? ", Lattice-DDTree ON" : "");
     }
 
+    // Drop queued vision groups when a request is aborted before prefill, so a stale
+    // image can never be spliced into the next request.
+    void drop_pending_vision() {
+        pending_groups.clear();
+        img_pad_id = -1;
+    }
+
+    // The prompt must carry exactly nx*ny pad tokens per queued group: the per-run
+    // cursor in build_pos4()/vmap advances only on a full run, so a short or long pad
+    // run would silently wrap into the wrong geometry. Report and refuse to splice.
+    bool vision_groups_match(const std::vector<int64_t>& ids, int N) const {
+        size_t cells = 0;
+        for (const VGroup& g : pending_groups) cells += (size_t)g.nx * g.ny;
+        size_t pads = 0;
+        for (int i = 0; i < N; ++i) if ((int)ids[(size_t)i] == img_pad_id) ++pads;
+        if (pads != cells) {
+            fprintf(stderr, "[vis] WARN: %zu pad tokens in prompt but %zu cells queued (%zu groups, ids=%d) -> vision splice disabled\n",
+                    pads, cells, pending_groups.size(), N);
+            fflush(stderr);
+        }
+        return pads == cells;
+    }
+
     // ids, so it counts the pad tokens it walks over.
     void build_pos4(const int64_t* ids, int n_tok, int base_pos, int* out) {
-        // per-group IMROPE geometry: pads form contiguous runs, one run per group
-        int run = 0;                       // current pad-run index
-        int k = 0;                         // index within the current run
-        bool in_run = false;
-        int resume_base = -1, post_text = 0;
+        // per-group IMROPE geometry: pads form contiguous runs, one run per group.
+        // The cursor lives in pos4_state: build_pos4 is called once per prefill chunk
+        // and an image (or the text after it) may start in a later chunk.
+        int& run = pos4_state.run;               // current pad-run index
+        int& k = pos4_state.k;                   // index within the current run
+        bool& in_run = pos4_state.in_run;
+        int& resume_base = pos4_state.resume_base;
+        int& post_text = pos4_state.post_text;
         for (int i = 0; i < n_tok; ++i) {
             bool is_pad = (img_pad_id >= 0 && (int)ids[i] == img_pad_id);
             if (is_pad) {
@@ -3291,7 +3336,7 @@ struct Qwen4IQEngine {
                 out[i * 4 + 0] = p; out[i * 4 + 1] = p; out[i * 4 + 2] = p; out[i * 4 + 3] = p;
                 ++post_text;
             } else {
-                int p = base_pos + i - vis_pos_off;   // plain text: physical slot minus the vision offset
+                int p = base_pos + i;   // text before the first image: logical == physical
                 out[i * 4 + 0] = p; out[i * 4 + 1] = p; out[i * 4 + 2] = p; out[i * 4 + 3] = p;
             }
         }
@@ -3349,7 +3394,8 @@ struct Qwen4IQEngine {
         // vision: encode every pending group (multi-image), stack the embeddings
         // and build the per-row splice map
         vis_encode_s = 0.0;
-        if (vt != nullptr && !pending_groups.empty()) {
+        const bool vis_ok = (vt != nullptr && !pending_groups.empty() && vision_groups_match(ids, N));
+        if (vis_ok) {
             cur_groups = pending_groups;
             pending_groups.clear();
             std::vector<size_t> off(cur_groups.size() + 1, 0);
@@ -3369,8 +3415,11 @@ struct Qwen4IQEngine {
                 const int npx = gr.w / 16, npy = gr.h / 16;
                 const size_t rows = (size_t)gr.nx * gr.ny;
                 const uint8_t* r1 = gr.rgb1.empty() ? gr.rgb0.data() : gr.rgb1.data();
-                // FNV-1a over the rgb bytes as cache key (both frames for video pairs)
+                // FNV-1a over the geometry + rgb bytes as cache key (both frames for video
+                // pairs): the cached rows are laid out on this group's nx*ny grid, so
+                // identical bytes at a different aspect ratio must not reuse the entry.
                 uint64_t h = 1469598103934665603ull;
+                for (int gv : {gr.w, gr.h, gr.nx, gr.ny}) { h ^= (uint64_t)(uint32_t)gv; h *= 1099511628211ull; }
                 for (uint8_t b : gr.rgb0) { h ^= b; h *= 1099511628211ull; }
                 if (!gr.rgb1.empty()) for (uint8_t b : gr.rgb1) { h ^= b; h *= 1099511628211ull; }
                 auto cit = vis_cache.find(h);
@@ -3415,18 +3464,12 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_vis_map, vmap.data(), (size_t)N * 4, cudaMemcpyHostToDevice, stream));
             vis_pad_id = img_pad_id;
             vis_splice_active = true;
-            {
-                int pads_in_ids = 0;
-                for (int i = 0; i < N; ++i) if ((int)ids[(size_t)i] == img_pad_id) ++pads_in_ids;
-                size_t cells_total = 0;
-                for (size_t g = 0; g < cur_groups.size(); ++g) cells_total += (size_t)(cur_groups[g].nx / 2) * (cur_groups[g].ny / 2);
-                fprintf(stderr, "[vis] prefill groups=%zu cells=%zu pads_in_ids=%d ids=%d\n",
-                        cur_groups.size(), cells_total, pads_in_ids, N);
-                fflush(stderr);
-            }
+            fprintf(stderr, "[vis] prefill groups=%zu cells=%zu ids=%d\n", cur_groups.size(), total, N);
+            fflush(stderr);
         } else if (vt != nullptr) {
             vis_splice_active = false;
             cur_groups.clear();
+            pending_groups.clear();  // a mismatched set must not leak into the next request
             img_pad_id = -1;
             // defensive: pads in the prompt without any IMG line = serve-side loss
             int pads_seen = 0;
@@ -3455,6 +3498,11 @@ struct Qwen4IQEngine {
                 if (vis_pos_off < 0) vis_pos_off = 0;
             }
         }
+        // Publish the offset here, once per prefill: every decode path (nospec, spec and
+        // dump_logits) launches graphed kernels that read d_pos_off[0] at launch time and
+        // would otherwise keep a stale offset from an older request.
+        CUDA_CHECK(cudaMemcpyAsync(d_pos_off, &vis_pos_off, sizeof(int), cudaMemcpyHostToDevice, stream));
+        pos4_state = Pos4State{};
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
@@ -4136,7 +4184,7 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (p + C > 2051);
             ple_stage_batch(pr.data() + p, C, nullptr);
-            forward_target_body(C, false, sparse, d_pos, p, false, false, nullptr, d_pos_off);
+            forward_target_body(C, false, sparse, d_pos, p, false, false, nullptr, nullptr, d_pos_off);
             ple_stage_done();
             if (C >= 2) { h_ple_prev_cpu[0] = pr[p + C - 2]; h_ple_prev_cpu[1] = pr[p + C - 1]; }
             else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = pr[p]; }
@@ -4376,6 +4424,27 @@ int main(int argc, char** argv) {
 #endif
         printf("READY\n");
         fflush(stdout);
+        // A rejected IMG line poisons the request it belongs to: the image set is
+        // incomplete, so the GEN that follows must NOT run. The protocol gets exactly
+        // one answer per request (the detail goes to stderr), otherwise a client that
+        // stops reading on the first ERR would leave a stale response in the pipe and
+        // read it as the answer to its next request. Cleared when the next request line
+        // arrives, so the following request runs normally.
+        bool req_poisoned = false;
+        std::string poison_reason;
+        auto poison = [&](const char* reason) {
+            eng.drop_pending_vision();
+            req_poisoned = true;
+            if (poison_reason.empty()) poison_reason = reason;
+            fprintf(stderr, "[vis] rejected IMG line: %s\n", reason);
+        };
+        auto emit_poisoned = [&]() {
+            eng.drop_pending_vision();
+            printf("ERR vision_rejected%s%s\n", poison_reason.empty() ? "" : " ", poison_reason.c_str());
+            fflush(stdout);
+            req_poisoned = false;
+            poison_reason.clear();
+        };
         std::string line;
         while (std::getline(std::cin, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -4386,8 +4455,14 @@ int main(int argc, char** argv) {
             int req_max_new = 512;
             eng.sample_cfg = default_sample;
             if (!(iss >> cmd)) {
+                if (req_poisoned) { emit_poisoned(); continue; }
+                eng.drop_pending_vision();
                 printf("ERR bad_request\n");
                 fflush(stdout);
+                continue;
+            }
+            if (req_poisoned && cmd != "IMG" && cmd != "IMG2") {
+                emit_poisoned();
                 continue;
             }
             if (cmd == "GEN_S") {
@@ -4395,6 +4470,7 @@ int main(int argc, char** argv) {
                 int r_top_k = 0;
                 uint64_t r_seed = 42ULL;
                 if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops_str >> req_ids_str)) {
+                    eng.drop_pending_vision();
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
@@ -4405,6 +4481,7 @@ int main(int argc, char** argv) {
                 eng.sample_cfg.seed  = r_seed;
             } else if (cmd == "GEN") {
                 if (!(iss >> req_mode >> req_max_new >> req_stops_str >> req_ids_str)) {
+                    eng.drop_pending_vision();
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
@@ -4413,37 +4490,60 @@ int main(int argc, char** argv) {
                 const bool two = (cmd == "IMG2");
                 int iw = 0, ih = 0, ipad = 0, inx = 0, iny = 0, ip0 = 0;
                 std::string b64, b64b;
-                if (!(iss >> iw >> ih >> ipad >> inx >> iny >> ip0 >> b64)) { printf("ERR bad_image\n"); fflush(stdout); continue; }
-                if (two && !(iss >> b64b)) { printf("ERR bad_image2\n"); fflush(stdout); continue; }
-                if (iw % 32 || ih % 32 || iw <= 0 || ih <= 0 || (long long)iw * ih > 1024LL * 1024LL) {
-                    printf("ERR bad_image_size %d %d\n", iw, ih); fflush(stdout); continue;
+                if (!(iss >> iw >> ih >> ipad >> inx >> iny >> ip0 >> b64)) {
+                    poison("bad_image"); continue;
                 }
-                if (eng.vt == nullptr) { printf("ERR no_mmproj\n"); fflush(stdout); continue; }
+                if (two && !(iss >> b64b)) {
+                    poison("bad_image2"); continue;
+                }
+                if (iw % 32 || ih % 32 || iw <= 0 || ih <= 0 || (long long)iw * ih > 1024LL * 1024LL) {
+                    char why[64];
+                    snprintf(why, sizeof(why), "bad_image_size %d %d", iw, ih);
+                    poison(why); continue;
+                }
+                // nx/ny must be the merged grid of this image: the engine reads nx*ny rows
+                // back from the tower, which allocates (w/32)*(h/32) -> a larger nx*ny
+                // would read past the end of the tower's embedding buffer.
+                if (inx <= 0 || iny <= 0 || inx * 32 != iw || iny * 32 != ih || ip0 < 0) {
+                    char why[96];
+                    snprintf(why, sizeof(why), "bad_image_grid %d %d %d %d %d", iw, ih, inx, iny, ip0);
+                    poison(why); continue;
+                }
+                if (eng.vt == nullptr) {
+                    poison("no_mmproj"); continue;
+                }
                 Qwen4IQEngine::VGroup g;
                 g.w = iw; g.h = ih; g.nx = inx; g.ny = iny; g.p0 = ip0;
                 g.rgb0.resize((size_t)iw * ih * 3);
-                if (qvision::b64_decode(b64.c_str(), g.rgb0.data()) != (size_t)iw * ih * 3) { printf("ERR bad_image_b64\n"); fflush(stdout); continue; }
+                if (qvision::b64_decode(b64.c_str(), g.rgb0.data()) != (size_t)iw * ih * 3) {
+                    poison("bad_image_b64"); continue;
+                }
                 if (two) {
                     g.rgb1.resize((size_t)iw * ih * 3);
-                    if (qvision::b64_decode(b64b.c_str(), g.rgb1.data()) != (size_t)iw * ih * 3) { printf("ERR bad_image_b64b\n"); fflush(stdout); continue; }
+                    if (qvision::b64_decode(b64b.c_str(), g.rgb1.data()) != (size_t)iw * ih * 3) {
+                        poison("bad_image_b64b"); continue;
+                    }
                 }
                 eng.vt->pad_id = ipad;
                 eng.img_pad_id = ipad;
                 eng.pending_groups.push_back(std::move(g));
                 continue;  // silent: GEN line follows and carries the response
             } else {
+                eng.drop_pending_vision();
                 printf("ERR bad_request\n");
                 fflush(stdout);
                 continue;
             }
             auto req_prompt = parse_i64_csv(req_ids_str);
             if (req_prompt.empty()) {
+                eng.drop_pending_vision();
                 printf("ERR empty_prompt\n");
                 fflush(stdout);
                 continue;
             }
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
+                eng.drop_pending_vision();
                 printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
                 fflush(stdout);
                 continue;

@@ -449,6 +449,22 @@ struct VisionTower {
     std::map<std::string, __half*> d_b16;
     std::map<std::string, float*> d_b32;
 
+    ~VisionTower() {
+        auto free_h = [](__half*& p)  { if (p) { cudaFree(p); p = nullptr; } };
+        auto free_f = [](float*& p)   { if (p) { cudaFree(p); p = nullptr; } };
+        auto free_u = [](uint8_t*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        free_h(d_img0); free_h(d_img1); free_h(d_patch0); free_h(d_patch1);
+        free_h(d_h1); free_h(d_h2); free_h(d_qkv); free_h(d_attn); free_h(d_p16);
+        free_h(d_cells); free_h(d_mm1); free_h(d_vis); free_h(d_pos); free_h(d_scratch);
+        free_h(d_hq); free_h(d_hk); free_h(d_hv); free_h(d_ho);
+        free_f(d_P); free_f(d_P2); free_f(d_rope_cs); free_f(d_scores);
+        free_u(d_rgb); free_u(d_rgb1);
+        for (auto& kv : d_b16) if (kv.second) cudaFree(kv.second);
+        for (auto& kv : d_b32) if (kv.second) cudaFree(kv.second);
+        d_b16.clear(); d_b32.clear();
+        if (cb) { cublasDestroy(cb); cb = nullptr; }
+    }
+
     static size_t tbytes(const GgufTensor& gt) { size_t n = 1; for (auto d : gt.dims) n *= (size_t)d; return n; }
 
     bool load(const std::string& p, cudaStream_t s, bool gpu_bufs = true) {
