@@ -230,6 +230,14 @@ class TestServeQuality(unittest.TestCase):
         para = list(range(200, 240))
         self.assertEqual(detect_thinking_loop([99, 98, 97] + para * 4), 40)
 
+    def test_thinking_budget_replays_media_for_answer(self):
+        worker = _LoopingWorker()
+        ctx = ServerContext(worker, _SimpleTok(), "qwen4", "high", 256, "test")
+        media = ["IMG first\n", "IMG2 second\n"]
+        prompt = [248056, 248056, TOK_THINK_START]
+        list(ctx.stream_reply(prompt, 256, (16, 0.0), img_lines=media, starts_in_think=True))
+        self.assertEqual([call["kw"]["img_lines"] for call in worker.calls], [media, media])
+
     def test_thinking_loop_guard_breaks_loop_and_answers(self):
         worker = _LoopingWorker(loop=True)
         ctx = ServerContext(
@@ -271,6 +279,48 @@ class TestServeQuality(unittest.TestCase):
                 out2.extend(payload)
         self.assertEqual(len(clean_worker.calls), 1)
         self.assertIn("Done.", _SimpleTok().decode(out2))
+
+    def test_thinking_answer_reserve_prevents_empty_answers(self):
+        class _LongThinkWorker:
+            def __init__(self):
+                self.sampling_enabled = True
+                self.default_mode = "hybrid"
+                self.calls = []
+
+            def stream_tokens(self, prompt_ids, max_new, stop_ids, **kw):
+                self.calls.append(max_new)
+                if prompt_ids and prompt_ids[-1] == TOK_THINK_END:
+                    ans = [ord(c) for c in "Reserved answer OK."] + [STOP_TOKEN_IM_END]
+                    yield ("tokens", ans)
+                    yield ("done", {"completion_tokens": len(ans), "prefill_tps": 1000.0, "decode_tps": 200.0, "avg_accept": 3.0})
+                    return
+                # Non-repeating thinking tokens filling phase-1 budget cleanly
+                out = [65 + (i % 26) + (32 if (i // 26) % 2 else 0) for i in range(max_new)]
+                yield ("tokens", out)
+                yield ("done", {"completion_tokens": len(out), "prefill_tps": 1000.0, "decode_tps": 200.0, "avg_accept": 3.0})
+
+        worker = _LongThinkWorker()
+        ctx = ServerContext(
+            worker=worker,
+            tokenizer=_SimpleTok(),
+            model_id="qwen4",
+            default_reasoning_effort="high",
+            default_max_tokens=1536,
+            backend_desc="test",
+            thinking_answer_reserve=512,
+        )
+        prompt = [ord("Q"), TOK_THINK_START]
+        out = []
+        for ev_type, payload in ctx.stream_reply(prompt, 1536, None, temperature=0.0, starts_in_think=True):
+            if ev_type == "tokens":
+                out.extend(payload)
+
+        # Phase 1 gets 1536 - 512 = 1024 thinking tokens; closes </think> and reserves 512 for visible answer
+        self.assertEqual(worker.calls[0], 1024)
+        self.assertEqual(len(worker.calls), 2)
+        self.assertIn(TOK_THINK_END, out)
+        after = _SimpleTok().decode(out[out.index(TOK_THINK_END) + 1:])
+        self.assertIn("Reserved answer OK.", after)
 
 
 if __name__ == "__main__":
