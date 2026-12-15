@@ -79,7 +79,6 @@ VALID_DECODE_MODES = ("hybrid", "dflash2", "nospec")
 # content position (each 2-frame group preceded by its midpoint timestamp).
 VISION_ALIGN = 32  # patch 16 * spatial merge 2
 VISION_PAD_TOKEN = "<|image_pad|>"
-MMPROJ_PATH: Optional[str] = None  # set from --mmproj; appended to the IQ engine cmd
 VISION_MIN_PIXELS = 8 * 32 * 32
 VISION_MAX_PIXELS = 4096 * 32 * 32
 VISION_ENGINE_MAX_PIXELS = 1024 * 1024  # engine buffer cap for the vision tower
@@ -715,6 +714,7 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
+    mmproj: Optional[str] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
@@ -744,8 +744,6 @@ def build_default_engine_cmd(
                 prof = str(cand_b)
         if prof:
             cmd.extend(["--expert-profile", prof])
-    if MMPROJ_PATH:
-        cmd.extend(["--mmproj", MMPROJ_PATH])
         desc = f"metal iq3_xxs (kv={kv}, max_seq={seq}, chip={chip} {mem_gb} GB)"
         return cmd, desc
 
@@ -835,6 +833,8 @@ def build_default_engine_cmd(
             prof = str(cand_b)
     if prof:
         cmd.extend(["--expert-profile", prof])
+    if mmproj:
+        cmd.extend(["--mmproj", mmproj])
     desc = f"{'ud_iq4_xs' if is_ud_iq4 else 'iq3_xxs'} (kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
     if iq_model_path is not None:
         desc = f"iq ({iq_model_path.name}, kv={kv}, max_seq={seq}, gpu={gpu_name or 'CUDA'})"
@@ -4272,8 +4272,8 @@ def main() -> None:
     ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
-    global MMPROJ_PATH
-    MMPROJ_PATH = args.mmproj
+    if args.mmproj and args.engine_cmd:
+        ap.error("with --engine-cmd, put --mmproj in the engine command")
 
     # Reject unsupported --iq-model combinations before any host/tokenizer/engine work.
     if args.iq_model is not None:
@@ -4347,7 +4347,10 @@ def main() -> None:
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
             iq_model=args.iq_model,
+            mmproj=args.mmproj,
         )
+        if args.mmproj and "--mmproj" not in cmd:
+            ap.error("--mmproj requires the CUDA IQ backend")
 
     eff_max_seq = 65536
     if "--max-seq" in cmd:
