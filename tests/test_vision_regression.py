@@ -4,9 +4,8 @@ Two failure modes are covered:
 
 1. A prefix-cache checkpoint must never be shared between two different images.
    Pad token IDs are identical for different pixels, so a blue image could
-   otherwise resume from a red image's checkpoint. The engine captures
-   ``prefix_cache.enabled && pending_groups.empty()`` before the pending vision
-   groups are consumed and uses it for both the lookup and the save.
+   otherwise resume from a red image's checkpoint. Checkpoints covering pads
+   require identical image inputs and IMROPE origins.
 
 2. The KV slots of the vision pads must not be overwritten by the decode phase.
    The pads occupy physical slots but advance the logical (RoPE) position by
