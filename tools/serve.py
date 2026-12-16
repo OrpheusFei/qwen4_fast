@@ -99,6 +99,12 @@ def _smart_resize(w: int, h: int, max_pix: Optional[int] = None):
         beta = math.sqrt(VISION_MIN_PIXELS / (w * h))
         wb = max(f, math.ceil(w * beta / f) * f)
         hb = max(f, math.ceil(h * beta / f) * f)
+    # Minimum side alignment can push very thin images past the engine cap.
+    if wb * hb > max_pix:
+        if wb >= hb:
+            wb = max_pix // hb // f * f
+        else:
+            hb = max_pix // wb // f * f
     return wb, hb
 
 
@@ -222,16 +228,20 @@ def _decode_image_to_768_rgb(b64str: str):
     import io
     try:
         from PIL import Image
+        from PIL.Image import DecompressionBombError
     except ImportError:
         return None
-    raw = base64.b64decode(b64str)
-    im = Image.open(io.BytesIO(raw))
-    im = im.convert("RGB")
-    w, h = im.size
-    wb, hb = _smart_resize(w, h)
-    if (wb, hb) != (w, h):
-        im = im.resize((wb, hb), Image.BILINEAR)
-    return wb, hb, base64.b64encode(im.tobytes()).decode()
+    try:
+        raw = base64.b64decode(b64str)
+        im = Image.open(io.BytesIO(raw))
+        im = im.convert("RGB")
+        w, h = im.size
+        wb, hb = _smart_resize(w, h)
+        if (wb, hb) != (w, h):
+            im = im.resize((wb, hb), Image.BILINEAR)
+        return wb, hb, base64.b64encode(im.tobytes()).decode()
+    except DecompressionBombError as e:
+        raise ValueError(f"image too large: {e}") from e
 
 
 def _walk_media_parts(obj, out=None):
@@ -358,12 +368,18 @@ def _expand_media_pads(prompt_ids, media, pad_id, tokenizer):
     queue = []
     for kind, payload in media:
         if kind == "img":
-            d = _decode_image_to_768_rgb(payload)  # smart-resized (w, h, b64)
+            try:
+                d = _decode_image_to_768_rgb(payload)  # smart-resized (w, h, b64)
+            except (ValueError, OSError, TypeError):
+                return prompt_ids, lines, "Invalid image data"
             if d is None:
                 return prompt_ids, lines, "image input requires Pillow on the server (pip install pillow)"
             queue.append(("img", d))
         else:
-            dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
+            try:
+                dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
+            except (ValueError, OSError, TypeError, subprocess.TimeoutExpired):
+                dec = None
             if dec is None:
                 return prompt_ids, lines, "video decode failed (ffmpeg required)"
             vw, vh, frames, fps_eff = dec
@@ -2938,77 +2954,10 @@ def make_handler(ctx: ServerContext):
             pad_id = ctx.image_pad_id()
             lines = []
             if media:
-                import base64 as _b64
-                queue = []
-                for kind, payload in media:
-                    if kind == "img":
-                        d = _decode_image_to_768_rgb(payload)  # smart-resized (w, h, b64)
-                        if d is None:
-                            self._send_json(400, {"error": {"message": "image input requires Pillow on the server (pip install pillow)", "type": "invalid_request_error"}})
-                            return
-                        queue.append(("img", d))
-                    else:
-                        dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
-                        if dec is None:
-                            self._send_json(400, {"error": {"message": "video decode failed (ffmpeg required)", "type": "invalid_request_error"}})
-                            return
-                        vw, vh, frames, fps_eff = dec
-                        groups = []
-                        step = 2.0 / fps_eff  # seconds per sampled frame
-                        fi = 0
-                        gj = 0
-                        while fi < len(frames):
-                            f0 = frames[fi]
-                            f1 = frames[fi + 1] if fi + 1 < len(frames) else f0
-                            groups.append((vw, vh, f0, f1, gj * step + step / 2))
-                            gj += 1
-                            fi += 2
-                        queue.append(("vid", groups))
-                # expand each single-pad run in place, in content order
-                out = []
-                qi = 0
-                i = 0
-                n_ids = len(prompt_ids)
-                while i < n_ids:
-                    if prompt_ids[i] == pad_id:
-                        j = i
-                        while j < n_ids and prompt_ids[j] == pad_id:
-                            j += 1
-                        if qi >= len(queue):
-                            self._send_json(400, {"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
-                            return
-                        kind, payload = queue[qi]
-                        qi += 1
-                        if kind == "img":
-                            w, h, b = payload
-                            cells = (w // 32) * (h // 32)
-                            p0 = len(out)
-                            out.extend([pad_id] * cells)
-                            lines.append(f"IMG {w} {h} {pad_id} {w // 32} {h // 32} {p0} {b}\n")
-                        else:
-                            for (vw, vh, f0, f1, mid) in payload:
-                                ts_tok = ctx.tokenizer.encode(f"<{mid:.1f} seconds>", add_special_tokens=False)
-                                cells = (vw // 32) * (vh // 32)
-                                p0 = len(out) + len(ts_tok)
-                                out.extend(ts_tok)
-                                out.extend([pad_id] * cells)
-                                lines.append(f"IMG2 {vw} {vh} {pad_id} {vw // 32} {vh // 32} {p0} "
-                                             f"{_b64.b64encode(f0).decode()} {_b64.b64encode(f1).decode()}\n")
-                        i = j
-                        continue
-                    out.append(prompt_ids[i])
-                    i += 1
-                if qi != len(queue):
-                    self._send_json(400, {"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
+                prompt_ids, lines, media_err = _expand_media_pads(prompt_ids, media, pad_id, ctx.tokenizer)
+                if media_err:
+                    self._send_json(400, {"error": {"message": media_err, "type": "invalid_request_error"}})
                     return
-                prompt_ids = out
-                import sys as _sys
-                try:
-                    print(f"[media] queue={[(k, (len(p) if k == 'vid' else 1)) for k, p in queue]} "
-                          f"runs_expanded={qi} lines={len(lines)} ids={len(prompt_ids)}",
-                          file=_sys.stderr, flush=True)
-                except Exception:
-                    pass  # logging must never break the request path
             # (lines are passed per-request to stream_tokens; no shared state)
 
             req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
