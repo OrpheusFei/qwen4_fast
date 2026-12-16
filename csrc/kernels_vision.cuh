@@ -884,9 +884,11 @@ struct VisionTower {
             for (int tx = 0; tx < npx; ++tx) {
                 float sy = ((ty + 0.5f) * src / npy) - 0.5f;
                 float sx = ((tx + 0.5f) * src / npx) - 0.5f;
+                // Clamp before computing weights so upsampling replicates the top and left edges.
+                sy = std::clamp(sy, 0.f, float(src - 1));
+                sx = std::clamp(sx, 0.f, float(src - 1));
                 int y0 = (int)floorf(sy), x0 = (int)floorf(sx);
                 float fy = sy - y0, fx = sx - x0;
-                y0 = std::max(0, std::min(src - 1, y0)); x0 = std::max(0, std::min(src - 1, x0));
                 int y1 = std::min(src - 1, y0 + 1), x1 = std::min(src - 1, x0 + 1);
                 for (int o = 0; o < EDIM; ++o) {
                     float a = cpu_pos[((size_t)y0 * src + x0) * EDIM + o];
