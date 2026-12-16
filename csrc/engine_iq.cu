@@ -529,11 +529,16 @@ struct Qwen4IQEngine {
     bool vis_splice_active = false;
     __half* d_vis_all = nullptr;         // stacked per-group embeddings [total_cells, PDIM]
     size_t d_vis_all_cap = 0;
-    // vision-encode observability + embedding cache (history images are re-sent by
-    // chat UIs every turn; hashing the rgb bytes skips re-encoding them)
     double vis_encode_s = 0.0;
     size_t vis_cache_hits = 0, vis_cache_miss = 0;
-    std::unordered_map<uint64_t, std::vector<__half>> vis_cache;
+    struct VisEntry {
+        VGroup input;
+        std::vector<__half> emb;
+        uint64_t serial;
+        uint64_t stamp;
+    };
+    std::vector<VisEntry> vis_cache;
+    uint64_t vis_clock = 0;
     std::vector<uint8_t> pending_img;
     bool pending_img_valid = false;
     int vis_pad_id = -1;
@@ -3437,15 +3442,116 @@ struct Qwen4IQEngine {
         int N = (int)ids.size();
         pf_last_reused = 0;
         pf_last_prefilled = 0;
-        // PR #8/#6 (opt-in): resume from the deepest checkpoint still resident in KV.
-        // A hit also needs to restore the DFlash anchor and reset the tree state.
+        std::vector<q4iq::VisRec> images;
+        if (ple_debug) {
+            ple_pf = {};
+            ple_dec = {};
+            ple_prefetch_wait_ms = ple_sync_io_ms = 0;
+            ple_prefetch_batches = 0;
+            ple_direct.stats = &ple_pf;
+        }
+        // vision: encode every pending group (multi-image), stack the embeddings
+        // and build the per-row splice map
+        vis_encode_s = 0.0;
+        const bool vis_ok = (vt != nullptr && !pending_groups.empty() && vision_groups_match(ids, N));
+        bool cache_ok = prefix_cache.enabled && (pending_groups.empty() || vis_ok);
+        if (vis_ok) {
+            cur_groups = std::move(pending_groups);
+            pending_groups.clear();
+            std::vector<size_t> off(cur_groups.size() + 1, 0);
+            for (size_t g = 0; g < cur_groups.size(); ++g) {
+                const VGroup& gr = cur_groups[g];
+                off[g + 1] = off[g] + (size_t)gr.nx * gr.ny;  // nx/ny are already the MERGED grid
+            }
+            const size_t total = off.back();
+            if (d_vis_all_cap < total) {
+                if (d_vis_all) cudaFree(d_vis_all);
+                d_vis_all = nullptr;
+                CUDA_CHECK(cudaMalloc(&d_vis_all, total * qvision::PDIM * 2));
+                d_vis_all_cap = total;
+            }
+            for (size_t g = 0; g < cur_groups.size(); ++g) {
+                const VGroup& gr = cur_groups[g];
+                const int npx = gr.w / 16, npy = gr.h / 16;
+                const size_t rows = (size_t)gr.nx * gr.ny;
+                const uint8_t* r1 = gr.rgb1.empty() ? gr.rgb0.data() : gr.rgb1.data();
+                const auto te0 = std::chrono::steady_clock::now();
+                // Compare both frames exactly. A re-encode after eviction gets a fresh identity.
+                auto entry = std::find_if(vis_cache.begin(), vis_cache.end(), [&](const VisEntry& e) {
+                    return e.input.w == gr.w && e.input.h == gr.h &&
+                           e.input.nx == gr.nx && e.input.ny == gr.ny &&
+                           e.input.rgb0 == gr.rgb0 && e.input.rgb1 == gr.rgb1;
+                });
+                ++vis_clock;
+                if (entry == vis_cache.end()) {
+                    if (vision_cpu) vt->forward_cpu(gr.rgb0.data(), r1, npx, npy);
+                    else vt->forward_pair(gr.rgb0.data(), r1, stream, npx, npy);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (vis_cache.size() < 12) {
+                        vis_cache.emplace_back();
+                        entry = vis_cache.end() - 1;
+                    } else {
+                        entry = std::min_element(vis_cache.begin(), vis_cache.end(),
+                            [](const VisEntry& a, const VisEntry& b) { return a.stamp < b.stamp; });
+                    }
+                    entry->input = gr;
+                    entry->serial = vis_clock;
+                    entry->emb.resize(rows * qvision::PDIM);
+                    CUDA_CHECK(cudaMemcpyAsync(entry->emb.data(), vt->d_vis, entry->emb.size() * 2,
+                                               cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    vis_cache_miss++;
+                } else {
+                    vis_cache_hits++;
+                }
+                entry->stamp = vis_clock;
+                images.push_back({-1, entry->serial, gr.p0});
+                CUDA_CHECK(cudaMemcpyAsync(d_vis_all + off[g] * qvision::PDIM, entry->emb.data(),
+                                           entry->emb.size() * 2, cudaMemcpyHostToDevice, stream));
+                const auto te1 = std::chrono::steady_clock::now();
+                vis_encode_s += std::chrono::duration<double>(te1 - te0).count();
+            }
+            std::vector<int> vmap((size_t)N, -1);
+            {
+                int run = 0, k = 0;
+                for (int i = 0; i < N; ++i) {
+                    if ((int)ids[(size_t)i] == img_pad_id && run < (int)cur_groups.size()) {
+                        if (k == 0) images[run].first = i;
+                        vmap[(size_t)i] = (int)(off[run] + k);
+                        ++k;
+                        if (k == cur_groups[run].nx * cur_groups[run].ny) { ++run; k = 0; }
+                    } else if (k != 0) {
+                        cache_ok = false;  // fragmented pad run
+                    }
+                }
+            }
+            if (vis_map_cap < N) {
+                if (d_vis_map) cudaFree(d_vis_map);
+                CUDA_CHECK(cudaMalloc(&d_vis_map, (size_t)N * 4));
+                vis_map_cap = N;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_vis_map, vmap.data(), (size_t)N * 4, cudaMemcpyHostToDevice, stream));
+            vis_pad_id = img_pad_id;
+            vis_splice_active = true;
+            fprintf(stderr, "[vis] prefill groups=%zu cells=%zu ids=%d\n", cur_groups.size(), total, N);
+            fflush(stderr);
+        } else if (vt != nullptr) {
+            vis_splice_active = false;
+            cur_groups.clear();
+            pending_groups.clear();  // a mismatched set must not leak into the next request
+            img_pad_id = -1;
+            // defensive: pads in the prompt without any IMG line = serve-side loss
+            int pads_seen = 0;
+            for (int i = 0; i < N; ++i) if ((int)ids[(size_t)i] == vt->pad_id) ++pads_seen;
+            if (pads_seen > 0) {
+                fprintf(stderr, "[vis] WARN: %d pad tokens in prompt but no IMG line received (ids=%d)\n", pads_seen, N);
+                fflush(stderr);
+            }
+        }
+
+        // Resolve image identities before deciding which KV checkpoint is safe.
         int start_pos = 0;
-        // Vision safety: a checkpoint is only reusable when the prompt has no pending
-        // vision groups. Pad token IDs are identical for different pixels, so a blue
-        // image could otherwise resume from a red image's checkpoint. Capture the flag
-        // BEFORE the pending groups are consumed and use it for both lookup and save.
-        const bool cache_ok = prefix_cache.enabled && pending_groups.empty();
-        int slot_idx = cache_ok ? prefix_cache.find_best_slot(ids) : -1;
+        int slot_idx = cache_ok ? prefix_cache.find_best_slot(ids, has_dflash, images) : -1;
         if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -3472,105 +3578,10 @@ struct Qwen4IQEngine {
         } else {
             reset_state();
         }
-        if (ple_debug) {
-            ple_pf = {};
-            ple_dec = {};
-            ple_prefetch_wait_ms = ple_sync_io_ms = 0;
-            ple_prefetch_batches = 0;
-            ple_direct.stats = &ple_pf;
-        }
-        // vision: encode every pending group (multi-image), stack the embeddings
-        // and build the per-row splice map
-        vis_encode_s = 0.0;
-        const bool vis_ok = (vt != nullptr && !pending_groups.empty() && vision_groups_match(ids, N));
-        if (vis_ok) {
-            cur_groups = pending_groups;
-            pending_groups.clear();
-            std::vector<size_t> off(cur_groups.size() + 1, 0);
-            for (size_t g = 0; g < cur_groups.size(); ++g) {
-                const VGroup& gr = cur_groups[g];
-                off[g + 1] = off[g] + (size_t)gr.nx * gr.ny;  // nx/ny are already the MERGED grid
-            }
-            const size_t total = off.back();
-            if (d_vis_all_cap < total) {
-                if (d_vis_all) cudaFree(d_vis_all);
-                d_vis_all = nullptr;
-                CUDA_CHECK(cudaMalloc(&d_vis_all, total * qvision::PDIM * 2));
-                d_vis_all_cap = total;
-            }
-            for (size_t g = 0; g < cur_groups.size(); ++g) {
-                VGroup& gr = cur_groups[g];
-                const int npx = gr.w / 16, npy = gr.h / 16;
-                const size_t rows = (size_t)gr.nx * gr.ny;
-                const uint8_t* r1 = gr.rgb1.empty() ? gr.rgb0.data() : gr.rgb1.data();
-                // FNV-1a over the geometry + rgb bytes as cache key (both frames for video
-                // pairs): the cached rows are laid out on this group's nx*ny grid, so
-                // identical bytes at a different aspect ratio must not reuse the entry.
-                uint64_t h = 1469598103934665603ull;
-                for (int gv : {gr.w, gr.h, gr.nx, gr.ny}) { h ^= (uint64_t)(uint32_t)gv; h *= 1099511628211ull; }
-                for (uint8_t b : gr.rgb0) { h ^= b; h *= 1099511628211ull; }
-                if (!gr.rgb1.empty()) for (uint8_t b : gr.rgb1) { h ^= b; h *= 1099511628211ull; }
-                auto cit = vis_cache.find(h);
-                const bool hit = (cit != vis_cache.end() && cit->second.size() == rows * (size_t)qvision::PDIM);
-                const auto te0 = std::chrono::steady_clock::now();
-                if (hit) {
-                    CUDA_CHECK(cudaMemcpyAsync(d_vis_all + off[g] * qvision::PDIM, cit->second.data(),
-                        rows * qvision::PDIM * 2, cudaMemcpyHostToDevice, stream));
-                    vis_cache_hits++;
-                } else {
-                    if (vision_cpu) vt->forward_cpu(gr.rgb0.data(), r1, npx, npy);
-                    else vt->forward_pair(gr.rgb0.data(), r1, stream, npx, npy);
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    std::vector<__half> host(rows * (size_t)qvision::PDIM);
-                    CUDA_CHECK(cudaMemcpyAsync(host.data(), vt->d_vis, host.size() * 2, cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                    if (vis_cache.size() >= 12) vis_cache.clear();
-                    vis_cache[h] = host;
-                    CUDA_CHECK(cudaMemcpyAsync(d_vis_all + off[g] * qvision::PDIM, host.data(),
-                        host.size() * 2, cudaMemcpyHostToDevice, stream));
-                    vis_cache_miss++;
-                }
-                const auto te1 = std::chrono::steady_clock::now();
-                vis_encode_s += std::chrono::duration<double>(te1 - te0).count();
-            }
-            std::vector<int> vmap((size_t)N, -1);
-            {
-                int run = 0, k = 0;
-                for (int i = 0; i < N; ++i) {
-                    if ((int)ids[(size_t)i] == img_pad_id && run < (int)cur_groups.size()) {
-                        vmap[(size_t)i] = (int)(off[run] + k);
-                        ++k;
-                        if (k == cur_groups[run].nx * cur_groups[run].ny) { ++run; k = 0; }
-                    }
-                }
-            }
-            if (vis_map_cap < N) {
-                if (d_vis_map) cudaFree(d_vis_map);
-                CUDA_CHECK(cudaMalloc(&d_vis_map, (size_t)N * 4));
-                vis_map_cap = N;
-            }
-            CUDA_CHECK(cudaMemcpyAsync(d_vis_map, vmap.data(), (size_t)N * 4, cudaMemcpyHostToDevice, stream));
-            vis_pad_id = img_pad_id;
-            vis_splice_active = true;
-            fprintf(stderr, "[vis] prefill groups=%zu cells=%zu ids=%d\n", cur_groups.size(), total, N);
-            fflush(stderr);
-        } else if (vt != nullptr) {
-            vis_splice_active = false;
-            cur_groups.clear();
-            pending_groups.clear();  // a mismatched set must not leak into the next request
-            img_pad_id = -1;
-            // defensive: pads in the prompt without any IMG line = serve-side loss
-            int pads_seen = 0;
-            for (int i = 0; i < N; ++i) if ((int)ids[(size_t)i] == vt->pad_id) ++pads_seen;
-            if (pads_seen > 0) {
-                fprintf(stderr, "[vis] WARN: %d pad tokens in prompt but no IMG line received (ids=%d)\n", pads_seen, N);
-                fflush(stderr);
-            }
-        }        if (hybrid_offload) {
+        if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
-        // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
-        // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
+        // Save at existing chunk boundaries so a resumed suffix uses the same chunking.
         // Vision position model: the pad tokens occupy PHYSICAL KV slots (one slot per
         // vision patch) but advance the LOGICAL (RoPE) position by only max(nx,ny) per
         // group. cur_pos therefore stays at the physical end of the prompt, and the
@@ -3591,8 +3602,15 @@ struct Qwen4IQEngine {
         // would otherwise keep a stale offset from an older request.
         CUDA_CHECK(cudaMemcpyAsync(d_pos_off, &vis_pos_off, sizeof(int), cudaMemcpyHostToDevice, stream));
         pos4_state = Pos4State{};
-        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
-        int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        // Replay only the host IMROPE cursor, including a partly consumed image.
+        if (!images.empty() && start_pos > images.front().first) {
+            std::vector<int> scratch((size_t)pf_chunk * 4);
+            for (int p = 0; p < start_pos; p += pf_chunk)
+                build_pos4(ids.data() + p, std::min(pf_chunk, start_pos - p), p, scratch.data());
+        }
+        const int ckpt_target = cache_ok ? ((N - 1) / pf_chunk) * pf_chunk : 0;
+        const int pre_target = cache_ok && !images.empty() && prefix_cache.slots.size() >= 2
+                             ? (images.front().first / pf_chunk) * pf_chunk : 0;
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
@@ -3659,6 +3677,9 @@ struct Qwen4IQEngine {
             if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
             else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = ids[p]; }
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
+            // Keep the DFlash window for the next checkpoint or the end of prefill.
+            const int target = p < pre_target ? pre_target : (p < ckpt_target ? ckpt_target : N);
+            const int df_win_start = std::max(0, target - DF_SLIDING_WIN);
             if (has_dflash && p + B > df_win_start) {
                 // PR #8/#6: commit chunk tail in place via tap_row0 (overlapping D2D copy was unsafe);
                 // cap at DF_SLIDING_WIN so each chunk commits its own window tail only.
@@ -3666,10 +3687,10 @@ struct Qwen4IQEngine {
                 dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
             }
             cur_pos = p + B;
-            if (cache_ok && cur_pos == ckpt_target && cur_pos > start_pos) {
+            if (cache_ok && (cur_pos == ckpt_target || cur_pos == pre_target) && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
-                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream, images);
             }
         }
         // cur_pos stays at the PHYSICAL end of the prompt: the KV slots of the vision
